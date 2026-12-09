@@ -1,0 +1,48 @@
+# XBulk test input: fcc gold written as a hexagonal cell with 3 atoms (ABC stacking),
+# as in Au_Interface/bulk_hex. Every option is explained in Au_fcc.yaml; here only
+# what is special about this case.
+#
+# Why this test: the hex cell cannot see the cubic symmetry, so XBulk does not know
+# that c/a is fixed. With initial_vc_relax the first vc-relax (cell_dofree = 'all')
+# must find c/a = sqrt(6) = 2.449 by itself (start from a wrong c to test it), the
+# E(V) points (vc-relax with cell_dofree = 'shape') must keep it, and the fit must
+# give the same a0 and B0 as the fcc cell (same V0 per atom).
+
+prefix: Au_hex
+
+structure:
+  bravais: hex
+  a: 2.94443                   # Angstrom (old input: celldm(1) = 5.56416 bohr)
+  c: 7.21234                   # Angstrom: c / a = sqrt(6), the ideal fcc value
+  # The atoms in Angstrom, to show this option. Axes of the hex cell (lattice.py):
+  # a1 = (a, 0, 0), a2 = (-a/2, a*sqrt(3)/2, 0), a3 = (0, 0, c). The A, B, C layers
+  # are at crystal coordinates (0,0,0), (1/3,2/3,1/3), (2/3,1/3,2/3), that is:
+  #   B = (0, a/sqrt(3), c/3)      C = (a/2, a/(2*sqrt(3)), 2c/3)
+  # XBulk converts them back to crystal coordinates (structure.build_atoms).
+  positions_angstrom:
+    - [Au, 0.000000, 0.000000, 0.000000]
+    - [Au, 0.000000, 1.699967, 2.404113]
+    - [Au, 1.472215, 0.849984, 4.808227]
+
+pseudo_dir: ../../pseudopots
+pseudos: {Au: Au.upf}
+
+convergence:
+  ecutwfc: {start: 50, step: 10, nstep: 5}     # Ry
+  # hex: the first two numbers must be equal (XBulk checks)
+  kpoints: {start: [16, 16, 6], step: 1, nstep: 8}
+
+cluster:
+  partition: TODO
+  ntasks: 32
+
+# vc-relax ('all') after the k-points, then vc-relax ('shape') at each volume
+initial_vc_relax: true
+
+# collinear = nspin 2: it needs a starting magnetization
+spin: collinear
+starting_magnetization: {Au: 0.01}
+
+qe_overrides:
+  system: {smearing: mv, degauss: 0.015}
+  electrons: {conv_thr: 1e-9}

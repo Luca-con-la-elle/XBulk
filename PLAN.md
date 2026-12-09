@@ -1,0 +1,524 @@
+# XBulk — Project plan
+
+XBulk is a Python tool that finds the equilibrium structure of a bulk crystal with
+Quantum ESPRESSO (`pw.x`). It works in four steps:
+
+1. find a good plane-wave cutoff;
+2. find a good k-point grid;
+3. compute the energy at several volumes and fit the Birch–Murnaghan equation of state (EOS);
+4. repeat the EOS with stricter parameters, to check the result.
+
+All DFT calculations run on a SLURM cluster.
+
+---
+
+## 1. Constraints (cluster)
+
+- Scheduler: **SLURM**. No calculation may run on the login node: every `pw.x` run goes through `sbatch`.
+- The Python driver runs on the login node **only for short operations** (writing inputs, calling `sbatch`/`sacct`, parsing). No long polling loops.
+- Hence the CLI is made of commands that finish immediately:
+  - `submit`: prepares and submits the **next phase** (initial relax if requested → cutoff → kpoints → eos → verify), saves the job IDs and exits
+  - `status`: reads the job state with `sacct` and updates the state file
+  - `collect`: parses the outputs, chooses the converged value (or prepares one more point), writes results (CSV/JSON) and plots
+- The state (current phase, jobs, chosen values) lives in a file inside the run folder (JSON or SQLite), never only in memory. Everything can be restarted, and finished calculations are skipped.
+- Sweeps (cutoff, k-points, volumes) are submitted as **job arrays** (`sbatch --array=0-N`), where each task picks its input from `$SLURM_ARRAY_TASK_ID`.
+- Optional: an analysis job chained with `--dependency=afterok:<jobid>`, so the fit also runs inside SLURM.
+- Code is developed locally, pushed to a private git remote, and pulled on the cluster (`git pull`).
+
+---
+
+## 2. Physics workflow
+
+### Sequence of calculations (decision of 2026-12-05)
+
+| Step | Calculation | When | Values |
+|---|---|---|---|
+| 1 | cutoff sweep: `scf` | always | starting structure, middle k-grid of the sweep |
+| 2 | k-point sweep: `scf` | always | starting structure, converged cutoff |
+| 3 | `vc-relax`, `cell_dofree = 'all'` (kind `vc-relax`) | `initial_vc_relax` | converged cutoff and grid |
+| 4 | `relax` | `initial_relax` | in the cell of step 3 if present, else the user's |
+| 5 | E(V) sweep: `vc-relax`, `cell_dofree = 'shape'` (kind `vc-relax-shape`) | `initial_vc_relax` | one per volume |
+| 5 | E(V) sweep: `scf` | otherwise | one per volume |
+| 6 | Birch–Murnaghan fit | always | no pw.x run |
+| 7 | final `relax` at the minimum (structure at V₀) | `initial_relax` | converged cutoff and grid |
+
+- Steps 3, 4 and 7 come **after** the k-point sweep, so they use converged parameters (a vc-relax with an
+  unconverged cutoff suffers from Pulay stress, see the explanation of vc-relax).
+- The result of steps 3 and 4 replaces the structure for all later steps (`structure.relaxed_structure`;
+  for step 3 the cell is written again as lattice parameters by `lattice.parameters_from_vectors`).
+  pw.x keeps the symmetry in a vc-relax, so the lattice type does not change.
+- In every relax / vc-relax the atoms are free.
+- `examples/write_test_input.py` writes the whole sequence for a YAML (one folder per step), using the
+  starting structure where the real run would use a previous result.
+- Phase C (verification) comes after step 6.
+- **Why the convergence can be done before the geometry is right.** What is converged is the *error* of a
+  parameter, not the energy itself: E(ecut) − E(∞) and P(ecut) − P(∞), and the same for k.
+  - Cutoff: the error comes from the short-wavelength part of the wavefunctions near the cores, a property
+    of the pseudopotentials, which barely changes when the cell changes by a few %. The Au data of
+    `step_1` show it: the pressure at one volume and a₀ from the full E(V) converge at the same cutoff
+    (80 and 70 Ry, table below).
+  - k-points: at fixed grid the k-spacing scales as V^(−1/3), so a 5 % volume change moves it by ~1.7 %;
+    the sampling error changes little. A change of shape (c/a) changes the spacing along each axis
+    differently: XBulk prints the spacings, and phase C checks the final result.
+  - This holds while the geometry stays close to the starting one. Hence the safety check: right after
+    the vc-relax of step 3, if its volume differs from the user's by more than 5 % (or the k-spacings
+    change by more than 5 %), repeat the cutoff and k-point sweeps at the vc-relaxed cell before step 4.
+    Phase C repeats the same test on V₀.
+
+### Phase A: computational parameters
+Done at one fixed lattice: the user's initial guess (e.g. experimental).
+
+1. **Cutoff.** Sweep `ecutwfc`, with `ecutrho = dual * ecutwfc`. Use the middle grid of the initial k-point sweep:
+   the cutoff error depends little on the k-grid.
+2. **K-points.** Sweep the k-grid at the chosen cutoff. `degauss` is fixed by the user.
+   If the user changes it, the k-point sweep must be repeated.
+
+Each sweep is given as a start, a step size and a number of steps (section 4). `nstep` steps give `nstep + 1` calculations.
+
+**Convergence rule** (the same for cutoff and k-points). A point is converged if:
+- at least **3 later points** have been computed, and
+- that point and *all* later ones agree: (largest − smallest) energy < `energy_meV_atom` (default 1 meV/atom),
+  and (largest − smallest) pressure < `pressure_kbar` (default 0.5 kbar).
+
+Take the first point that satisfies this.
+
+**If no point is converged:** `collect` adds **one** point to the sweep, and the next `submit` runs it.
+Repeat until the rule is satisfied. `max_extra` (default 10) stops a sweep that never converges.
+
+Pressure is the more useful test, because the EOS minimum depends on dE/dV.
+
+Why not compare neighbours? In the Au data (`Au_Interface/step_2`) the pressure changes by only 0.05 kbar
+from k = 16 to k = 18, but at k = 18 it is still 0.59 kbar away from k = 32.
+On the same data, the rule above (step +1) chooses k = 19 and stops at k = 22.
+On the cutoff data it chooses 80 Ry and stops at 110 Ry.
+
+### Phase B: equation of state
+- `n_points` volumes (default 9), equally spaced from (1 − `volume_range`) to (1 + `volume_range`) times
+  the starting volume V_s: the one of the vc-relax (step 3) if present, else the user's
+  (`Config.volume_factors`). Parameters and k-grid fixed.
+- **How each volume is made**: the three primitive vectors of the starting cell are all multiplied by
+  s = (V / V_s)^(1/3). Then V scales by s³ (V = |a₁ · (a₂ × a₃)|), all lengths by s, the angles and the
+  crystal coordinates do not change: the starting shape at a new volume. This is the same for every
+  lattice, whatever its number of degrees of freedom; what happens to the other degrees of freedom
+  depends on the calculation at each point:
+  - `initial_vc_relax: true` → `vc-relax` with `cell_dofree = 'shape'`: pw.x starts from the scaled cell
+    and relaxes shape (c/a, b/a, angles) and atoms at that fixed volume. The energy is the minimum over
+    all other degrees of freedom: E_min(V). Use the energy of pw.x's final scf.
+  - `initial_vc_relax: false` → `scf`: shape and atoms stay as scaled. Exact for cubic crystals
+    with atoms fixed by symmetry; for the others see the limit below.
+- Fit the third-order Birch–Murnaghan:
+
+  E(V) = E₀ + (9 V₀ B₀ / 16) · { [(V₀/V)^(2/3) − 1]³ B₀′ + [(V₀/V)^(2/3) − 1]² [6 − 4 (V₀/V)^(2/3)] }
+
+  - initial guess from a parabolic fit (`numpy.polyfit`) of E vs V
+  - fit with `scipy.optimize.curve_fit`, errors from the covariance matrix
+  - output: V₀, E₀, B₀ (GPa), B₀′, the lattice parameters at V₀
+  - cross-check: QE's `ev.x`; and P(V) = −dE/dV of the fit against the pressure printed by pw.x at
+    each point (for a shape vc-relax this holds by step 1 of the derivation below)
+- Lattice parameters at V₀:
+  - scf sweep: the starting ones times (V₀ / V_s)^(1/3);
+  - vc-relax-shape sweep: each relaxed parameter (a, c, angles, from `lattice.parameters_from_vectors`)
+    interpolated as a function of V (e.g. a low-order polynomial over the points) and taken at V₀.
+- Check that V₀ is inside the sampled range; otherwise warn and suggest shifting the sweep.
+- **Why the shape must relax at each volume (non-cubic).** Write the energy as E(V, η), with η the shape
+  (e.g. c/a), and η*(V) the best shape at each volume. The true bulk modulus uses E_min(V) = E(V, η*(V)):
+  1. dE_min/dV = ∂E/∂V + (∂E/∂η)(dη*/dV) = ∂E/∂V, because ∂E/∂η = 0 at η*;
+  2. differentiate again: d²E_min/dV² = ∂²E/∂V² + (∂²E/∂V∂η)(dη*/dV);
+  3. from ∂E/∂η = 0 at every V: ∂²E/∂η∂V + (∂²E/∂η²)(dη*/dV) = 0, so dη*/dV = −(∂²E/∂V∂η)/(∂²E/∂η²);
+  4. so B_relaxed = V d²E_min/dV² = B_fixed − V (∂²E/∂V∂η)² / (∂²E/∂η²) ≤ B_fixed.
+  The vc-relax-shape sweep gives E_min(V), hence B_relaxed. The scf sweep gives E(V, η fixed), hence
+  B_fixed, **too large** when c/a changes with pressure (e.g. Zn, Cd). For cubic crystals
+  ∂²E/∂V∂η = 0 and the two are equal. The same argument holds for free atomic positions.
+
+### Atomic positions
+- Input in crystal coordinates of the primitive cell (`positions_crystal`) or Cartesian Angstrom in the axes of
+  the cell (`positions_angstrom`); Angstrom are converted to crystal coordinates with the starting cell.
+- `initial_relax: true`: one `relax` (cell fixed, atoms free) after the k-points (and after the vc-relax, in its
+  cell, if present), and one more at the structure of the minimum after the fit.
+- With `initial_vc_relax: true` the atoms also relax in the first vc-relax and at every E(V) point.
+- Otherwise the positions are the user's responsibility and keep their crystal coordinates along E(V).
+- Limit (scf sweep only): if symmetry does not fix the positions (e.g. wurtzite), keeping them fixed at every
+  volume makes the energies away from the relaxed geometry too high: B₀ too large, V₀ slightly shifted.
+  If symmetry fixes them (fcc, bcc, hcp, diamond), there is no error.
+
+### Phase C: verification
+Phase A tests one geometry only, so the final result is tested directly:
+- repeat the EOS once with the next cutoff of the sweep, and once with the next k-grid;
+- accept if V₀ changes by less than 0.1 % and B₀ by less than 1 %;
+- otherwise raise the parameter that failed, and repeat;
+- if V₀ is more than 5 % away from the volume where phase A was done, repeat phase A at V₀
+  (the same check is done earlier, right after the vc-relax of step 3).
+
+### Why this order
+A full E(V) curve for every cutoff is **not** needed. Existing Au data (`Au_Interface/step_1`):
+
+| ecutwfc (Ry) | a₀ (bohr) | P at alat = 7.727 bohr (kbar) |
+|---|---|---|
+| 50 | 7.75892 | −208.87 |
+| 60 | 7.75722 | −18.82 |
+| 70 | 7.75666 | 16.88 |
+| 80 | 7.75668 | 19.48 |
+| 150 | 7.75665 | 19.44 |
+
+a₀ stops changing at 70 Ry. The pressure at one fixed volume stops changing at 80 Ry: it is the safer test,
+and it needs only one `scf` per cutoff. With 11 cutoffs, 12 k-grids and 9 volumes:
+- this plan: 11 + 12 + 9 + 18 (verification) = 50 calculations
+- E(V) for every cutoff: 11 × 9 + 12 + 9 = 120 calculations
+
+Optimizing the structure first would not work either: it already needs reliable parameters.
+
+---
+
+## 3. Lattice input (generic structure)
+
+The user gives **one** of two options:
+
+**(a) Bravais lattice + only the required parameters**
+
+| Crystal system | Lattices (name) | Required parameters |
+|---|---|---|
+| Cubic | `sc`, `bcc`, `fcc` | a |
+| Tetragonal | `tet`, `bct` | a, c |
+| Orthorhombic | `ortho`, `ortho_c` (C-centred), `ortho_bc`, `ortho_fc` | a, b, c |
+| Hexagonal | `hex` | a, c |
+| Rhombohedral | `rhombo` | a, alpha |
+| Monoclinic | `mono`, `mono_c` (C-centred) | a, b, c, beta (unique axis b) |
+| Triclinic | `tric` | a, b, c, alpha, beta, gamma |
+
+These names are lattices, not full structures: hcp is `hex` with 2 atoms, diamond is `fcc` with 2 atoms.
+
+Validation: exactly the required parameters, no missing ones and no extra ones; angles in degrees, lengths in Å.
+
+**(b) Explicit primitive vectors** (`cell_vectors`, 3×3, Å).
+
+**From parameters to vectors.** The user writes only the essential parameters; XBulk builds the vectors:
+1. `ase.cell.Cell.fromcellpar` gives the conventional cell.
+2. A centring matrix gives the primitive cell: `primitive = matrix @ conventional`.
+
+| Centring | Matrix (rows are primitive vectors) |
+|---|---|
+| primitive (`sc`, `tet`, `ortho`, `hex`, `rhombo`, `mono`, `tric`) | identity |
+| body-centred (`bcc`, `bct`, `ortho_bc`) | (−½, ½, ½), (½, −½, ½), (½, ½, −½) |
+| face-centred (`fcc`, `ortho_fc`) | (0, ½, ½), (½, 0, ½), (½, ½, 0) |
+| C-centred (`ortho_c`, `mono_c`) | (½, −½, 0), (½, ½, 0), (0, 0, 1) |
+
+The `ase.lattice` classes are not used: they reject valid inputs. For example `MCL` wants alpha and b ≤ c,
+`ORCF` wants a < b < c, and `TRI` restricts the angles.
+
+**QE input.** Always `ibrav = 0` + `CELL_PARAMETERS angstrom`. There is one code path for all lattices.
+
+**Volume.** V = |a₁ · (a₂ × a₃)|. Scaling all vectors by s scales V by s³, so s = (V_target / V_ref)^(1/3).
+
+**Atomic positions.** Crystal coordinates of the **primitive** cell (`positions_crystal`), or Cartesian
+coordinates in Å (`positions_angstrom`) in the axes of the cell: ASE puts a along x and b in the xy plane of
+the conventional cell. They are converted to crystal coordinates once, with the starting cell.
+
+**Tests:**
+- volume from the vectors vs the analytic formula, for each lattice
+- comparison with `ase.lattice` where its restrictions allow it
+- comparison with the `crystal axes` printed by `pw.x` for the matching `ibrav` (up to orientation)
+
+---
+
+## 4. K-points
+
+The user gives the first grid `[n1, n2, n3]` (one integer per reciprocal vector of the **primitive** cell), `step` and `nstep`.
+Each step adds `step` to all three numbers: `start: [12, 12, 6]`, `step: 1`, `nstep: 15` gives 16 grids,
+from 12 12 6 to 27 27 21. With `step: 2` the last grid is 42 42 36.
+
+Any three integers are commensurate with the lattice. What can go wrong is **symmetry**:
+equivalent axes need compatible numbers.
+
+| Lattice | Grid |
+|---|---|
+| `sc`, `bcc`, `fcc`, `rhombo` | n n n |
+| `tet`, `hex`, `ortho_c`, `mono_c` | n n m |
+| `bct`, `ortho_bc`, `ortho_fc` | n n n (primitive axes are not the conventional ones) |
+| `ortho`, `mono`, `tric` | any three numbers |
+
+- Shift is always `0 0 0`: the grid contains Γ, which `hex` needs.
+- The same grid is used for all volumes of one EOS.
+- **Type check:** three positive integers; `step` is an integer ≥ 1; `nstep` is an integer ≥ 0.
+- **Symmetry check**, done on the cell built by XBulk:
+  1. choose the shortest possible reciprocal vectors (ASE `minkowski_reduce`) and build their metric G = B Bᵀ
+     (B has the vectors as rows; G holds all lengths and angles);
+  2. find all integer matrices R (elements −1, 0, 1) with R G Rᵀ = G: these are the lattice symmetries.
+     Then rewrite them for the user's vectors, so skewed cells work too;
+  3. for every R, all `N_j R_ij / N_i` must be integers (row i of R says where b_i goes). This means that the symmetry sends the grid to itself.
+- The check runs on **every** grid: on the whole sweep at the start, and again in `qe_input.py` each time an input is written. With user-given vectors, the first grid may pass
+  and a later one fail: for the C-centred vectors (3,0,0), (1.5,2,0), (0,0,5), grid 4 8 8 passes and 5 9 9 does not.
+- If it fails, XBulk stops before submitting and prints the grid, the axes in conflict and a valid grid.
+- It is stricter than needed when the atoms break the lattice symmetry. That is safe.
+- The check cannot see a bad but symmetric choice, e.g. too few points along one axis.
+  XBulk therefore prints the k-spacing along each axis (Å⁻¹).
+
+---
+
+## 5. Writing the QE input with ASE
+
+essential parameters → cell → `Atoms` → `ase.io.espresso.write_espresso_in`
+
+- ASE writes cell, species, masses, positions and k-points. `qe_input.py` is a thin layer on top.
+- Settings go in an `input_data` dictionary, as in `Bulk_Code/tools/io.py`.
+- **Check of the pw.x settings** against the database `XBulk/data/pw_input.yaml` (hand-maintained, part
+  of the package; format and sources in its header):
+  - *keys*: the 205 keys of the five namelists (QE 7.5) with type, default (when it is one fixed value),
+    allowed values and range (`ge/gt/le/lt`). Each list/range says where it comes from: pw.x stops,
+    INPUT_PW, or physical meaning. Where pw.x's code and INPUT_PW differ the code wins (`ppcg` refused,
+    `davidson` / `rmm-diis` accepted); `disk_io` and `verbosity`, which pw.x silently replaces when unknown,
+    are refused when unknown.
+  - *relations* (38): `when` conditions → `then` conditions (or a forbidden combination), each with a
+    message and the place in the pw.x source (`input.f90`, `read_namelists.f90`, `set_occupations.f90`, ...):
+    calculation ↔ ion/cell dynamics, smearing ↔ degauss, spin ↔ magnetization keys, cutoffs, exact
+    exchange, vdW, fields/gates/Berry phase, BFGS line search, and XBulk's own rule `tstress = true`.
+  - `pw_keys.check_entry` (one entry: name, namelist, index, type, values, range) runs on every
+    `qe_overrides` entry in `config._overrides`; `pw_keys.check_settings` (every entry + relations) runs
+    in `qe_input._settings` on the complete settings of each calculation (defaults + overrides + XBulk's
+    keys), so a relation broken only in, e.g., the vc-relax inputs is caught; `load_config` calls it for
+    every kind through `qe_input.check_config`, so the error comes when the YAML is read.
+  - Not checked: keys of the cards (ATOMIC_SPECIES, ...), written by ASE, and rules that need the atoms
+    or the pseudopotentials (number of electrons, `nbnd`, ...).
+- Lengths are written in Å. `ecutwfc`, `ecutrho` and `degauss` stay in Ry, as QE wants them.
+- **Spin** (`spin` option, default `noncollinear`): `none` → nothing (nspin = 1); `collinear` → `nspin = 2`;
+  `noncollinear` → `noncolin = .true.` + `lspinorb = .true.`, and XBulk stops if no pseudopotential is fully
+  relativistic (`relativistic="full"` / `has_so` in the UPF header). These keys cannot be set in `qe_overrides`.
+- **`starting_magnetization` is always the user's choice**, one value per species, from −1 to 1. XBulk never invents one.
+  Not allowed with `spin: none`; with `spin: collinear` XBulk stops if both it and `tot_magnetization` are missing;
+  optional with `noncollinear`.
+- **Calculation names** (`qe_input.calculation_name`): `<prefix>_ecut_<ecutwfc>_<cell>_k_<n1>_<n2>_<n3>`, plus
+  `_relax` / `_vc-relax` / `_vc-relax-shape`. `<cell>` = lattice parameters at that volume (lengths 4 decimals, angles 3), or
+  `V_<volume>_cell_<hash>` for `cell_vectors`. `prefix` is set in the YAML (default: the YAML file name).
+  The name is the pw.x prefix and the file name: the orchestrator will skip a calculation whose output
+  with the same name is already good. Positions, spin, pseudopotentials and `qe_overrides` are not in the name:
+  changing them needs a new prefix (the orchestrator could store a fingerprint of the input to check this).
+- **ASE problem (checked with 3.29):** ASE silently replaces `starting_magnetization` with 0.0.
+  `qe_input.py` must write the user's value into the generated text, and a test must check it.
+
+---
+
+## 6. Architecture
+
+```
+XBulk/
+├── XBulk/
+│   ├── __init__.py
+│   ├── __main__.py      # python -m XBulk {submit,status,collect} config.yaml
+│   ├── cli.py           # command-line interface
+│   ├── config.py        # load and validate the YAML input, defaults
+│   ├── lattice.py       # parameters → primitive vectors; volume; scaling
+│   ├── structure.py     # cell + species + positions → ASE Atoms; volume scaling; crystal symmetry
+│   ├── kpoints.py       # symmetry check of the grids, k-spacing
+│   ├── qe_input.py      # thin layer over ASE that writes the pw.x input (scf, relax, vc-relax, vc-relax-shape)
+│   ├── pw_keys.py       # checks pw.x settings against data/pw_input.yaml (entries and relations)
+│   ├── data/
+│   │   └── pw_input.yaml  # pw.x database: keys, types, defaults, values, ranges, relations (QE 7.5)
+│   ├── slurm.py         # sbatch (also arrays, dependencies), sacct; job script templates
+│   ├── orchestrator.py  # run folders, state file, phases, skip finished jobs
+│   ├── parser.py        # parse pw.x outputs (energy, pressure, volume, convergence, JOB DONE)
+│   ├── convergence.py   # sweeps, convergence rule, verification
+│   ├── eos.py           # Birch–Murnaghan fit, errors, a(V₀)
+│   └── plotting.py      # convergence plots, E(V) + fit
+├── tests/
+│   └── data/                # real pw.x outputs used by test_parser.py (origin in its README.md)
+├── examples/
+│   ├── Au_fcc.yaml          # test input, every option explained
+│   ├── Au_hex.yaml          # fcc gold as a hex cell with 3 atoms
+│   ├── input_template.yaml  # the same entries as Au_fcc.yaml, empty: copy and fill in
+│   ├── write_test_input.py  # any YAML → the whole sequence of .pwi files, one folder per step
+│   └── read_test_output.py  # any .pwo → what the parser reads (options: --help)
+├── runs/                # calculation outputs (git-ignored)
+├── CLAUDE.md
+├── PLAN.md
+├── .gitignore
+├── .venv/               # virtual environment (git-ignored)
+└── pyproject.toml       # package description, dependencies, pytest settings
+```
+
+Libraries: numpy, scipy, pyyaml, matplotlib, ase, pytest.
+
+Parser: regex on the text output (no ASE reader: we choose each line, and ASE does not report the
+failure flags). `JOB DONE` alone is not success: pw.x prints it also after `convergence NOT achieved`.
+A run is accepted only if `PwOutput.problems` is empty (JOB DONE, every scf converged, bfgs converged
+for relax/vc-relax, no time limit, no pw.x error, energy and pressure present).
+The XML output (`data-file-schema.xml`) is a more robust alternative to adopt later.
+
+---
+
+## 7. Example input
+
+Only the uncommented part is required.
+
+```yaml
+structure:
+  bravais: fcc                 # or give cell_vectors instead of bravais and a
+  a: 4.08                      # Å
+  positions_crystal:           # or positions_angstrom (Cartesian, Å)
+    - [Au, 0.0, 0.0, 0.0]
+pseudo_dir: ./pseudo
+pseudos: {Au: Au.upf}
+
+convergence:
+  ecutwfc: {start: 50, step: 10, nstep: 5}         # Ry: 50, 60, ..., 100
+  kpoints: {start: [12, 12, 12], step: 1, nstep: 8}   # 12 12 12, 13 13 13, ..., 20 20 20
+
+cluster:
+  partition: ...
+  nodes: 1
+  ntasks: 32
+  walltime: "01:00:00"
+  modules: [quantum-espresso/7.3]
+  pw_command: "srun pw.x -nk 4"
+
+# Optional, with defaults:
+# prefix: Au                   # default: the YAML file name
+# spin: noncollinear           # none | collinear | noncollinear (with spin-orbit)
+# dual: 8                      # default from the UPF header: 4 for NC, 8 for US/PAW
+# tolerances: {energy_meV_atom: 1.0, pressure_kbar: 0.5}
+# initial_relax: false         # true: relax the atoms once, before the sweeps
+# initial_vc_relax: false      # true: vc-relax 'all' after the k-points, vc-relax 'shape' at each volume
+# max_extra: 10                # most points that can be added to one sweep
+# eos: {n_points: 9, volume_range: 0.05}   # ±5 %
+
+# Optional, no default: needed if spin = collinear
+# starting_magnetization: {Au: 0.1}
+
+# Optional, passed to pw.x as they are:
+# qe_overrides:
+#   system: {smearing: mv, degauss: 0.02, vdw_corr: dft-d3}
+```
+
+Every option, with syntax, allowed values and what XBulk does with it: `examples/Au_fcc.yaml`.
+
+Defaults (`qe_input.DEFAULTS`, every calculation):
+- `&CONTROL`: `restart_mode = 'from_scratch'`, `disk_io = 'low'`, `max_seconds = 6300` (below the walltime),
+  `tstress` and `tprnfor` on;
+- `&SYSTEM`: `occupations = 'smearing'`, `smearing = 'gauss'`, `degauss = 0.02` Ry, `vdw_corr = 'dft-d3'`,
+  `dftd3_version = 4`, `dftd3_threebody = .true.`; `noncolin` + `lspinorb` from the default `spin: noncollinear`;
+- `&ELECTRONS`: `diagonalization = 'david'`, `electron_maxstep = 200`, `mixing_mode = 'local-TF'`,
+  `mixing_beta = 0.33`, `conv_thr = 1e-10`.
+
+Added only where they are used (`qe_input.RELAX_DEFAULTS`, keyed by the pw.x calculation):
+- relax and both vc-relax kinds: `nstep = 200`, `etot_conv_thr = 1e-4` Ry, `forc_conv_thr = 1e-3` Ry/bohr,
+  `ion_dynamics = 'bfgs'`;
+- both vc-relax kinds: `cell_dynamics = 'bfgs'`, `press_conv_thr = 0.5` kbar.
+
+`qe_overrides` replaces any of them. Values taken from the user's hand-written inputs. Masses come from ASE.
+
+---
+
+## 8. Development stages
+
+Each stage is tested before moving on. Section 9 says which stages are done. Stages 1–6 need no cluster, except the optional `pw.x` comparison in stage 3.
+
+1. Repository, virtual environment, git, `.gitignore`, CLAUDE.md, PLAN.md
+2. `config.py`: load the YAML, check required fields and lattice parameters
+3. `lattice.py` + `structure.py`
+4. `kpoints.py`: symmetry check on all grids, k-spacing
+5. `qe_input.py`: scf, relax and vc-relax; compare with a hand-written input known to work; `starting_magnetization` test
+6. `parser.py`: tested on `Au_Interface/step_1` and `step_2`; `eos.py`: tested on synthetic E(V) data with
+   known parameters plus noise (the fit must recover them)
+7. `slurm.py` + `orchestrator.py`: first with tiny calculations (Si or Au, low cutoff)
+8. `convergence.py`: cutoff and k-point phases, one-point extension
+9. Optional vc-relax / relax, E(V) sweep (scf or vc-relax-shape), fit, final relax, verification:
+   cubic first, then non-cubic
+10. End-to-end validation: a₀ and B₀ for Au (`fcc`) and Si (`fcc`, 2 atoms), plus a hexagonal case (e.g. Mg or Zn),
+    compared with PBE literature values
+
+---
+
+## 9. Status (last update: 2026-12-09)
+
+### Done (not committed yet: the git repository has no commits)
+| Stage | Files | Notes |
+|---|---|---|
+| 1 | CLAUDE.md, PLAN.md, `.gitignore`, `pyproject.toml`, `.venv` | `pip install -e ".[dev]"` in `.venv` (ASE 3.30 installed there: tests pass) |
+| 2 | `config.py` | all sections, defaults, clear error messages; `prefix`, `spin`, `initial_vc_relax`, positions in crystal or Å; empty entries = not given; `Config.volume_factors` |
+| 3 | `lattice.py`, `structure.py` | 14 lattices; volume scaling; symmetry of cell + atoms; Å → crystal; `parameters_from_vectors` and `relaxed_structure` (cell of a vc-relax → new parameters). Not compared with `pw.x` yet |
+| 4 | `kpoints.py` | symmetry check, suggested grid, k-spacing |
+| 5 | `qe_input.py`, `pw_keys.py`, `data/pw_input.yaml` | kinds scf, relax, vc-relax (`'all'`), vc-relax-shape (`'shape'`), atoms always free; spin settings; magnetization fix; `calculation_name`; defaults of the user's inputs (`DEFAULTS`, `RELAX_DEFAULTS`); every setting checked against the pw.x 7.5 database (name, type, values, range, relations between keys) |
+| 6a | `parser.py` | energy, pressure, volume, cell, final positions (→ crystal), run health, `guess_calculation`; tested on real outputs |
+
+- Tests: 375, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
+  (skipped where that folder does not exist) and check the pressures quoted in section 2.
+- Example inputs: `python examples/write_test_input.py <file.yaml>` writes the whole sequence in
+  `<prefix>_inputs/<n>_<step>/<calculation name>.pwi` (git-ignored); `--ecutwfc`, `--kpoints` set the
+  "converged" values, `--outdir` the folder. Results of earlier steps are replaced by the starting structure.
+- Outputs: `python examples/read_test_output.py run.pwo [...] [--short] [--calculation KIND]`.
+- Template: `examples/input_template.yaml` (empty entries; a test fills it in and loads it).
+- The `scf` input matches the hand-written one in `Au_Interface/step_1`, apart from cell format
+  (`ibrav = 0`), `prefix`, `outdir`, `pseudo_dir` and `verbosity` (QE default). Since 2026-12-09 the
+  defaults are those of the user's inputs (section 7): gauss smearing, D3, local-TF mixing, spin noncollinear.
+
+### To check with pw.x (on the cluster)
+- `Au_hex_inputs/3_vc-relax`: c/a must stay √6 (it is fcc gold). Stronger: start from a wrong c/a
+  (e.g. `c: 7.0`): it must go back to √6, and V/atom to the fcc value. Then check that
+  `structure.relaxed_structure` on the parsed output gives a, c with c/a = √6.
+- `Au_hex_inputs/4_eos` (vc-relax-shape): the volume must not change, c/a must stay √6, and E/atom
+  must match the fcc scf at the same V/atom. If a point converges at once, check whether pw.x still runs
+  the final scf (cost of vc-relax-shape vs scf for cubic crystals).
+- With `spin: noncollinear` and a fully relativistic pseudopotential, the output must say
+  "Noncollinear calculation with spin-orbit".
+- Reproduce `step_1` (a = 4.0889322 Å, ecut 100, k 16): E = −295.45056554 Ry, P = 19.49 kbar,
+  349 k-points, 16 Sym. Ops. This checks that `ibrav = 0` equals the old `ibrav = 2`.
+- The example inputs run without errors.
+- Keep one real `vc-relax` output in `tests/data`: it replaces the synthetic text in `test_parser.py`.
+
+### Next step
+Stage 6b: `eos.py` (Birch–Murnaghan fit), tested on synthetic E(V) data with known parameters plus noise.
+Also compare P(V) = −dE/dV from the fit with the pressures printed by pw.x at each volume.
+Output of the fit: V₀, E₀, B₀ (GPa), B₀′ with errors, and the lattice parameters at V₀.
+
+### Known limits (to fix later)
+- The pw.x database is for QE 7.5; the cluster runs 7.3/7.4: a key or value new in 7.5 passes the check
+  and pw.x refuses it. Fix if it happens: edit `XBulk/data/pw_input.yaml`. Rules that need the atoms or the
+  pseudopotentials (e.g. `nbnd`, number of electrons) are left to pw.x.
+- The ranges marked "physical meaning" in the database are stricter than pw.x (e.g. `mixing_beta > 0`):
+  change the database if a legitimate value is refused.
+- `cluster` is read but not checked: `slurm.py` will do it.
+- `pseudo_dir` is written as an absolute path of the machine that writes the input:
+  inputs for the cluster must be written on the cluster.
+- `shape_is_fixed` ignores the magnetization. With `noncolin` and a magnetization, pw.x uses fewer
+  symmetries (16 instead of 48 for fcc Au): a magnetic cubic crystal could distort, but XBulk would use `scf`.
+- ASE 3.29 writes empty `&FCP` and `&RISM` namelists: check that the QE version on the cluster accepts them.
+- `parser.py` reads positions in `alat` units with the starting alat (XBulk always writes crystal).
+- Without `initial_vc_relax`, non-cubic lattices: B₀ from the fixed-shape E(V) is an upper bound of the true
+  (shape-relaxed) bulk modulus (derivation in section 2, Phase B).
+- `write_test_input.py` writes the final relax at the starting structure (placeholder: the real one is at V₀).
+- Calculation names do not contain positions, spin or overrides: a new input needs a new prefix.
+
+### Decisions taken in the discussion (also written in the sections above)
+- Order: cutoff → k-points → E(V) → verification. A full E(V) for every cutoff is not needed
+  (Au data in section 2).
+- Convergence: a point is converged when it and all later points agree within the tolerances, with
+  at least 3 later points. If none is, one point at a time is added, at most `max_extra`.
+- K-points: start grid + `step` + `nstep`. The correct test is `N_j R_ij / N_i` integer.
+  An earlier version said `N_i R_ij / N_j`: that was wrong.
+- Lattice names: sc, bcc, fcc, tet, bct, ortho, ortho_c, ortho_bc, ortho_fc, hex, rhombo, mono, mono_c, tric.
+- Atoms move in every relax and vc-relax; in the scf sweep they keep their crystal coordinates.
+- `starting_magnetization` is always set by the user; `spin` (none / collinear / noncollinear with
+  spin-orbit) is an input option.
+- Sequence (2026-12-05, final): cutoff → k-points → [vc-relax 'all'] → [relax] → E(V) sweep → fit →
+  [final relax at V₀]. E(V) points: `vc-relax` 'shape' if `initial_vc_relax`, else `scf`. Volumes by
+  isotropic scaling of the primitive vectors. Table in section 2.
+- Each calculation is named `<prefix>_ecut_..._<cell>_k_...`, so finished ones can be skipped.
+  Lengths with 4 decimals (10⁻⁴ Å): two volumes of one E(V) curve differ by far more, so names never clash.
+- An empty YAML entry counts as not given (template `examples/input_template.yaml`).
+- Atoms can be given in crystal coordinates or in Å.
+- Pseudopotentials and their cutoffs are the user's choice: no library (e.g. SSSP) is read.
+  The user gives the cutoff sweep; `dual` is still taken from the UPF header if not given.
+- The orchestrator is our own (`orchestrator.py` + `slurm.py`), with no external workflow tool.
+- Parser: regex only; the caller says which calculation it asked for (`read_output(path, calculation)`).
+- 2026-12-09: pw.x defaults taken from the user's inputs (gauss, D3 v4 + three-body, local-TF, david,
+  disk_io low, max_seconds 6300; bfgs and thresholds only in relax / vc-relax); `spin` defaults to
+  noncollinear. pw.x settings checked against a hand-maintained database included in XBulk
+  (`XBulk/data/pw_input.yaml`): name, type, values, ranges, relations between keys, with the sources
+  (INPUT_PW and the pw.x 7.5 code). Not generated at run time.
+
+---
+
+## 10. Open decisions
+
+- State file format: JSON or SQLite (section 1).
+- Lattice parameters at V₀ after a vc-relax-shape sweep: which interpolation (polynomial order) of a, c, ... vs V.
+- Cubic crystals with `initial_vc_relax`: the shape vc-relax at each volume is useless (symmetry fixes the
+  shape); use scf there to save time?

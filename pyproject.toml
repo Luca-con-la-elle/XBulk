@@ -1,0 +1,56 @@
+# pyproject.toml: the description of XBulk as a Python package (standard format, PEP 621).
+# It tells pip (1) how to build/install the package, (2) which libraries it needs,
+# (3) settings of the tools, here pytest.
+#
+# Install for development, inside the virtual environment (see CLAUDE.md, "Commands"):
+#     python -m venv .venv
+#     .venv/bin/pip install -e ".[dev]"
+# -e (editable): pip does not copy the code, it points to this folder. Every change to
+# XBulk/*.py is used immediately, without reinstalling.
+
+# ------------------------------------------------------------------ build-system
+# Which tool turns this folder into an installable package. setuptools is the
+# classic one; version 64 or later is needed for editable installs from pyproject.toml.
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+# ----------------------------------------------------------------------- project
+[project]
+name = "xbulk"                      # name for pip; the import name stays "XBulk" (folder name)
+version = "0.1.0"
+description = "Bulk structure optimization with Quantum ESPRESSO on a SLURM cluster"
+readme = "PLAN.md"
+# 3.10: the code uses "X | None" in type annotations of the dataclasses
+requires-python = ">=3.10"
+# Installed automatically by pip. Lower bounds = versions known to work.
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",                  # curve_fit for the EOS (planned)
+    "pyyaml>=6.0",                  # reads the input file
+    "matplotlib>=3.7",              # plots (planned)
+    # qe_input.py works around an ASE behaviour checked with 3.29 (starting_magnetization),
+    # and the tests check the exact text ASE writes: run pytest after any ASE upgrade
+    "ase>=3.29",
+]
+
+# Extra groups, installed only on request: pip install -e ".[dev]"
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+# ---------------------------------------------------------------------- setuptools
+# Only the XBulk folder is the package: examples/ and tests/ are not installed.
+[tool.setuptools]
+packages = ["XBulk"]
+
+# Non-Python files installed with the package: the pw.x input database read by
+# XBulk/pw_keys.py (without this line a normal, non-editable install would miss it)
+[tool.setuptools.package-data]
+XBulk = ["data/*.yaml"]
+
+# ------------------------------------------------------------------------- pytest
+# Plain "pytest" from the XBulk folder looks in tests/ only, and imports XBulk
+# from this folder (pythonpath), so the tests also run without installing.
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
