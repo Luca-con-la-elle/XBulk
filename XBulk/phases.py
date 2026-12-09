@@ -1,0 +1,487 @@
+"""The phases of a run: which calculations each one needs, and what to decide
+when they have all ended (PLAN.md, section 2).
+
+    cutoff    scf per cutoff at the middle k-grid -> convergence rule
+    kpoints   scf per grid at the chosen cutoff   -> convergence rule
+    vc-relax  (initial_vc_relax) cell_dofree 'all' -> the relaxed structure is the new start
+    relax     (initial_relax) atoms only           -> the relaxed structure is the new start
+    eos       one point per volume (vc-relax-shape if initial_vc_relax, else scf)
+              -> Birch-Murnaghan fit; V0 outside the volumes -> one more point on that side
+    verify    (verification.enabled) E(V) at (ecut + step, k) and (ecut, k + step):
+              V0 and B0 within the tolerances -> accepted; else the failing parameter
+              is raised and the check repeated (phase C)
+    final     (initial_vc_relax or initial_relax) one calculation AT V0:
+              vc-relax-shape from the shape interpolated from the E(V) points
+              (eos.shape_at_volume, "A"), or relax of the structure scaled to V0
+then "done".
+
+orchestrator.py owns the files (state.json, inputs, outputs, SLURM): it calls
+start() to begin a phase and decide() when every calculation of the current
+phase has ended well. Both only change the state dictionary.
+
+State entries used here (besides "calculations", "phase", "chosen"):
+    structures    {"vc-relax" | "relax" | "final_start" | "final": Structure as dict}
+    eos           {sweep key: {"ecutwfc", "kpoints", "fit": {...} or None, "deviation"}}
+    main          {"ecutwfc", "kpoints", "sweep", "round", "factors", "targets"}
+    verification  [one entry per round: the comparisons and their result]
+"""
+
+import logging
+from dataclasses import replace
+
+import numpy as np
+from ase.units import Bohr
+
+from .config import ANGLES, Structure
+from .convergence import converged_index, next_step
+from .eos import EosError, fit_eos, pressure_deviation, scaled_parameters, shape_at_volume
+from .lattice import volume as cell_volume
+from .qe_input import calculation_name
+from .structure import build_atoms, relaxed_structure
+
+log = logging.getLogger("XBulk")
+
+
+# --------------------------------------------------------------- the phases
+
+def phase_list(config):
+    """The phases of this run, in order (they depend on the YAML options)."""
+    phases = ["cutoff", "kpoints"]
+    if config.initial_vc_relax:
+        phases.append("vc-relax")
+    if config.initial_relax:
+        phases.append("relax")
+    phases.append("eos")
+    if config.verification.enabled:
+        phases.append("verify")
+    if config.initial_vc_relax or config.initial_relax:
+        phases.append("final")
+    return phases
+
+
+def phase_folder(config, phase):
+    """Folder name of a phase, numbered among the phases present: "3_eos"."""
+    return f"{phase_list(config).index(phase) + 1}_{phase}"
+
+
+def eos_kind(config):
+    """The calculation of an E(V) point: the shape relaxes at fixed volume if
+    initial_vc_relax (PLAN.md, phase B), otherwise a plain scf."""
+    return "vc-relax-shape" if config.initial_vc_relax else "scf"
+
+
+def phase_calculations(state, phase):
+    """The calculations of a phase, in order (sweep, then index)."""
+    calcs = [c for c in state["calculations"].values() if c["phase"] == phase]
+    return sorted(calcs, key=lambda c: (c.get("sweep") or "", c["index"]))
+
+
+def describe(calc):
+    """Short label of a calculation for logs and status: '50 Ry', '8x8x8',
+    'V x 0.9625 (e70_k8x8x8)', 'vc-relax'."""
+    if calc["phase"] == "cutoff":
+        return f"{calc['ecutwfc']:g} Ry"
+    if calc["phase"] == "kpoints":
+        return "x".join(str(n) for n in calc["kpoints"])
+    if calc.get("sweep"):
+        return f"V x {calc['volume_factor']:.4f} ({calc['sweep']})"
+    return calc["kind"]
+
+
+# --------------------------------------------------------------- structures
+
+def structure_to_dict(structure):
+    """A config.Structure as plain JSON data (for state.json)."""
+    return {"bravais": structure.bravais, "parameters": dict(structure.parameters),
+            "cell_vectors": [list(v) for v in structure.cell_vectors] if structure.cell_vectors
+            else None,
+            "positions": [[s, list(x)] for s, x in structure.positions],
+            "units": structure.units}
+
+
+def structure_from_dict(data):
+    """The way back from structure_to_dict."""
+    vectors = data["cell_vectors"]
+    return Structure(bravais=data["bravais"], parameters=dict(data["parameters"]),
+                     cell_vectors=tuple(tuple(v) for v in vectors) if vectors else None,
+                     positions=tuple((s, tuple(x)) for s, x in data["positions"]),
+                     units=data["units"])
+
+
+def get_structure(config, state, key):
+    """The structure called `key` in the state; None is the user's (the YAML)."""
+    if key is None:
+        return config.structure
+    return structure_from_dict(state["structures"][key])
+
+
+def config_for(config, state, key):
+    """The Config with structure `key` in place of the user's: then
+    qe_input.pw_input and calculation_name work unchanged, and the names of
+    the files show the relaxed parameters. dataclasses.replace copies the
+    (frozen) Config with one field changed. Used here and by orchestrator._submit."""
+    return config if key is None else replace(config, structure=get_structure(config, state, key))
+
+
+def base_key(state):
+    """The starting structure of the E(V) sweep: the result of the relax if
+    present, else of the vc-relax, else the user's (None)."""
+    for key in ("relax", "vc-relax"):
+        if key in state["structures"]:
+            return key
+    return None
+
+
+def _relaxed(config, state, calc):
+    """Structure from the output of a relax / vc-relax (stored in calc by
+    orchestrator._collect), with the parameters of the structure it started from."""
+    start = get_structure(config, state, calc["structure"])
+    positions = tuple((label, tuple(x)) for label, x in calc["positions"])
+    return relaxed_structure(start, np.array(calc["cell"]), positions)
+
+
+# ------------------------------------------------------- adding calculations
+
+def add_calculation(config, state, phase, index, kind, ecutwfc, kpoints, volume_factor=1.0,
+                    structure=None, sweep=None):
+    """Add one calculation to be submitted. Its name (qe_input.calculation_name)
+    is computed with the structure it will use; the key in the state is
+    "<phase>/<name>", because the same name can appear in two phases."""
+    name = calculation_name(config_for(config, state, structure), kind, ecutwfc, kpoints,
+                            volume_factor)
+    state["calculations"][f"{phase}/{name}"] = {
+        "phase": phase, "index": index, "name": name, "kind": kind, "ecutwfc": ecutwfc,
+        "kpoints": list(kpoints), "volume_factor": volume_factor, "structure": structure,
+        "sweep": sweep, "status": "pending", "restarts": 0, "job": None,
+        "energy": None, "pressure": None, "problems": []}
+
+
+def _sweep_key(ecutwfc, kpoints):
+    return f"e{ecutwfc:g}_k{'x'.join(str(n) for n in kpoints)}"
+
+
+def _add_eos_sweep(config, state, phase, ecutwfc, kpoints, factors):
+    """An E(V) sweep: one point per volume factor, at the starting structure
+    of the E(V) (base_key), with the given cutoff and grid. Returns its key."""
+    key = _sweep_key(ecutwfc, kpoints)
+    state["eos"][key] = {"ecutwfc": ecutwfc, "kpoints": list(kpoints), "fit": None,
+                         "deviation": None}
+    for index, factor in enumerate(factors):
+        add_calculation(config, state, phase, index, eos_kind(config), ecutwfc, kpoints,
+                        factor, base_key(state), key)
+    return key
+
+
+def sweep_calculations(state, key):
+    """The points of an E(V) sweep, by volume factor (they may be in two phases)."""
+    calcs = [c for c in state["calculations"].values() if c.get("sweep") == key]
+    return sorted(calcs, key=lambda c: c["volume_factor"])
+
+
+# ------------------------------------------------------------ start, decide
+
+def start(config, state, phase):
+    """Begin a phase: add its calculations (pending) and make it current."""
+    state["phase"] = phase
+    if phase in ("cutoff", "kpoints"):
+        sweep = config.ecutwfc if phase == "cutoff" else config.kpoints
+        for index in range(sweep.nstep + 1):
+            _add_convergence_point(config, state, phase, index)
+    elif phase == "vc-relax":
+        add_calculation(config, state, phase, 0, "vc-relax", *current_parameters(state))
+    elif phase == "relax":
+        add_calculation(config, state, phase, 0, "relax", *current_parameters(state),
+                        structure=base_key(state))
+    elif phase == "eos":
+        ecutwfc, kpoints = current_parameters(state)
+        key = _add_eos_sweep(config, state, phase, ecutwfc, kpoints, config.volume_factors)
+        state["main"] = {"ecutwfc": ecutwfc, "kpoints": list(kpoints), "sweep": key,
+                         "round": 0, "factors": None, "targets": None}
+    elif phase == "verify":
+        _start_round(config, state)
+    elif phase == "final":
+        _start_final(config, state)
+    log.info("%s: started (%d calculation(s))", phase, len(phase_calculations(state, phase)))
+
+
+def decide(config, state, phase):
+    """Every calculation of the phase has ended well: decide what comes next.
+    Returns a message if the run must stop, else None (points were added,
+    or the next phase was started, or the run is done)."""
+    if phase in ("cutoff", "kpoints"):
+        return _decide_convergence(config, state, phase)
+    if phase in ("vc-relax", "relax"):
+        calc = phase_calculations(state, phase)[0]
+        relaxed = _relaxed(config, state, calc)
+        state["structures"][phase] = structure_to_dict(relaxed)
+        log.info("%s: new starting structure %s, V = %.4f A^3", phase,
+                 relaxed.parameters or "(cell vectors)", calc["volume"])
+        return _next_phase(config, state, phase)
+    if phase == "eos":
+        status, message = _fit_or_extend(config, state, state["main"]["sweep"])
+        if status != "ok":
+            return message
+        state["main"]["factors"] = [c["volume_factor"]
+                                    for c in sweep_calculations(state, state["main"]["sweep"])]
+        return _next_phase(config, state, phase)
+    if phase == "verify":
+        return _decide_round(config, state)
+    if phase == "final":
+        calc = phase_calculations(state, phase)[0]
+        state["structures"]["final"] = structure_to_dict(_relaxed(config, state, calc))
+        log.info("final: structure at V0 computed")
+        return _next_phase(config, state, phase)
+    raise ValueError(f"unknown phase {phase!r}")
+
+
+def _next_phase(config, state, phase):
+    phases = phase_list(config)
+    position = phases.index(phase)
+    if position == len(phases) - 1:
+        state["phase"] = "done"
+        log.info(done_message(config, state))
+    else:
+        start(config, state, phases[position + 1])
+    return None
+
+
+def current_parameters(state):
+    """(ecutwfc, kpoints) in use: the converged ones, or those raised by the
+    verification (state["main"])."""
+    main = state.get("main")
+    if main:
+        return main["ecutwfc"], tuple(main["kpoints"])
+    return state["chosen"]["ecutwfc"], tuple(state["chosen"]["kpoints"])
+
+
+# ------------------------------------------------------- cutoff and k-points
+
+def _add_convergence_point(config, state, phase, index):
+    """Point `index` of a convergence sweep: cutoff value(index) at the middle
+    grid (as examples/write_test_input.py), or grid(index) at the chosen cutoff."""
+    if phase == "cutoff":
+        grids = config.kpoints.grids
+        ecutwfc, grid = config.ecutwfc.value(index), grids[len(grids) // 2]
+    else:
+        ecutwfc, grid = state["chosen"]["ecutwfc"], config.kpoints.grid(index)
+    add_calculation(config, state, phase, index, "scf", ecutwfc, grid)
+
+
+def _decide_convergence(config, state, phase):
+    """The convergence rule (convergence.py) on a finished sweep."""
+    calcs = phase_calculations(state, phase)
+    sweep = config.ecutwfc if phase == "cutoff" else config.kpoints
+    index = converged_index([c["energy"] * 1000 for c in calcs],      # meV/atom
+                            [c["pressure"] for c in calcs],
+                            config.energy_tol, config.pressure_tol)
+    action, value = next_step(index, len(calcs), sweep.nstep + 1, config.max_extra)
+    if action == "extend":
+        _add_convergence_point(config, state, phase, value)
+        log.info("%s: not converged yet, adding point %d", phase, value)
+        return None
+    if action == "failed":
+        return f"{phase}: {value}"
+    chosen, last = calcs[value], calcs[-1]
+    if phase == "cutoff":
+        state["chosen"]["ecutwfc"] = chosen["ecutwfc"]
+    else:
+        state["chosen"]["kpoints"] = chosen["kpoints"]
+    log.info("%s: %s converged (computed up to %s)", phase, describe(chosen), describe(last))
+    return _next_phase(config, state, phase)
+
+
+# ------------------------------------------------------------------- E(V)
+
+def fit_sweep(state, key):
+    """Birch-Murnaghan fit (eos.fit_eos) of a finished E(V) sweep: volume and
+    total energy of each point (per cell, as pw.x prints them; for a
+    vc-relax-shape the energy of the final scf). Raises eos.EosError."""
+    calcs = sweep_calculations(state, key)
+    return fit_eos([c["volume"] for c in calcs], [c["energy_total"] for c in calcs]), calcs
+
+
+def _fit_or_extend(config, state, key):
+    """Fit an E(V) sweep whose points have all ended. Returns
+      ("ok", None)        fitted, V0 inside: the fit is stored in state["eos"][key];
+      ("extend", None)    V0 outside: one more volume added on that side;
+      ("stop", message)   the fit failed, or max_extra points already added."""
+    try:
+        fit, calcs = fit_sweep(state, key)
+    except EosError as error:
+        return "stop", f"E(V) {key}: {error}"
+    if not fit.inside:
+        added = len(calcs) - config.eos_points
+        if added >= config.max_extra:
+            return "stop", (f"E(V) {key}: V0 = {fit.v0:.4f} A^3 is still outside the volumes "
+                            f"after {added} added points (max_extra): change volume_range")
+        factors = [c["volume_factor"] for c in calcs]
+        step = 2 * config.volume_range / (config.eos_points - 1)
+        factor = max(factors) + step if fit.v0 > fit.volumes[-1] else min(factors) - step
+        if factor <= 0:
+            return "stop", f"E(V) {key}: V0 = {fit.v0:.4f} A^3 is far below the sampled volumes"
+        add_calculation(config, state, state["phase"], len(calcs), eos_kind(config),
+                        calcs[0]["ecutwfc"], calcs[0]["kpoints"], factor, calcs[0]["structure"],
+                        key)
+        log.info("E(V) %s: V0 = %.4f A^3 outside the volumes, adding V x %.4f",
+                 key, fit.v0, factor)
+        return "extend", None
+    deviation = pressure_deviation(fit, [c["volume"] for c in calcs],
+                                   [c["pressure"] for c in calcs])
+    state["eos"][key]["fit"] = fit_summary(fit)
+    state["eos"][key]["deviation"] = [float(d) for d in deviation]
+    log.info("E(V) %s: V0 = %.4f +- %.4f A^3, B0 = %.2f +- %.2f GPa, B0' = %.3f +- %.3f, "
+             "rms %.3f meV, |P_pw.x - P_fit| <= %.2f kbar", key, fit.v0, fit.v0_error, fit.b0,
+             fit.b0_error, fit.b0_prime, fit.b0_prime_error, fit.rms, np.abs(deviation).max())
+    return "ok", None
+
+
+def fit_summary(fit):
+    """The numbers of an eos.EosFit as JSON data (plain float and bool: the
+    json module does not know numpy's types)."""
+    summary = {k: float(getattr(fit, k)) for k in ("e0", "v0", "b0", "b0_prime", "e0_error",
+                                                    "v0_error", "b0_error", "b0_prime_error",
+                                                    "rms")}
+    summary["inside"] = bool(fit.inside)
+    return summary
+
+
+# ------------------------------------------------------------ verification
+
+def _start_round(config, state):
+    """One round of phase C around the current main values (e, k): the E(V)
+    sweeps at (e, k), (e + step, k), (e, k + step), at the volume factors of
+    the first E(V) sweep. Sweeps already computed (e.g. in an earlier round)
+    are reused, not computed again."""
+    main = state["main"]
+    ecutwfc, kpoints = main["ecutwfc"], tuple(main["kpoints"])
+    higher_k = tuple(n + config.kpoints.step for n in kpoints)
+    targets = {"main": (ecutwfc, kpoints), "ecutwfc": (ecutwfc + config.ecutwfc.step, kpoints),
+               "kpoints": (ecutwfc, higher_k)}
+    main["targets"] = {}
+    for role, (e, k) in targets.items():
+        key = _sweep_key(e, k)
+        if key not in state["eos"]:
+            _add_eos_sweep(config, state, "verify", e, k, main["factors"])
+        main["targets"][role] = key
+    main["sweep"] = main["targets"]["main"]
+
+
+def _decide_round(config, state):
+    """All sweeps of the round have ended: fit them (adding points if needed),
+    then compare V0 and B0 with those of the main sweep."""
+    main, settings = state["main"], config.verification
+    for key in main["targets"].values():
+        if state["eos"][key]["fit"] is None:
+            status, message = _fit_or_extend(config, state, key)
+            if status == "stop":
+                return message
+            if status == "extend":
+                return None                      # wait for the added point
+    reference = state["eos"][main["targets"]["main"]]["fit"]
+    result = {"round": main["round"], "main": main["targets"]["main"]}
+    failed = []
+    for role in ("ecutwfc", "kpoints"):
+        other = state["eos"][main["targets"][role]]["fit"]
+        dv = abs(other["v0"] - reference["v0"]) / reference["v0"] * 100
+        db = abs(other["b0"] - reference["b0"]) / reference["b0"] * 100
+        passed = bool(dv < settings.volume_tol and db < settings.bulk_tol)
+        result[role] = {"sweep": main["targets"][role], "dV0_percent": dv, "dB0_percent": db,
+                        "passed": passed}
+        log.info("verify %s: %s vs %s: dV0 = %.4f %%, dB0 = %.3f %% -> %s", role,
+                 main["targets"][role], main["targets"]["main"], dv, db,
+                 "ok" if passed else "NOT converged")
+        if not passed:
+            failed.append(role)
+    state["verification"].append(result)
+    if not failed:
+        return _next_phase(config, state, "verify")
+    main["round"] += 1
+    if main["round"] >= settings.max_rounds:
+        return (f"verify: not converged after {settings.max_rounds} round(s) "
+                f"({', '.join(failed)} still change V0 or B0 too much): raise the sweeps, or "
+                "the tolerances in the verification section")
+    if "ecutwfc" in failed:
+        main["ecutwfc"] += config.ecutwfc.step
+    if "kpoints" in failed:
+        main["kpoints"] = [n + config.kpoints.step for n in main["kpoints"]]
+    log.info("verify: raising %s; new main values %s Ry, %s", " and ".join(failed),
+             f"{main['ecutwfc']:g}", "x".join(str(n) for n in main["kpoints"]))
+    _start_round(config, state)
+    return None
+
+
+# ------------------------------------------------------- final calculation
+
+def main_fit(state):
+    """The accepted E(V) fit (dict of fit_summary) and the points of its sweep."""
+    key = state["main"]["sweep"]
+    return state["eos"][key]["fit"], sweep_calculations(state, key)
+
+
+def _start_final(config, state):
+    """One calculation at V0 with the accepted cutoff and grid (option "B"):
+    - initial_vc_relax: vc-relax-shape (volume fixed at V0, shape and atoms
+      free), starting from the cell interpolated from the relaxed cells of the
+      E(V) points (eos.shape_at_volume), with the positions of the point
+      nearest to V0. Its result gives the lattice parameters at V0;
+    - only initial_relax: relax of the starting structure scaled to V0."""
+    fit, calcs = main_fit(state)
+    ecutwfc, kpoints = current_parameters(state)
+    base = get_structure(config, state, base_key(state))
+    if config.initial_vc_relax:
+        cell = shape_at_volume(base.bravais, [np.array(c["cell"]) for c in calcs], fit["v0"])
+        nearest = min(calcs, key=lambda c: abs(c["volume"] - fit["v0"]))
+        positions = tuple((label, tuple(x)) for label, x in nearest["positions"])
+        state["structures"]["final_start"] = structure_to_dict(
+            relaxed_structure(base, cell, positions))
+        add_calculation(config, state, "final", 0, "vc-relax-shape", ecutwfc, kpoints,
+                        structure="final_start")
+    else:
+        factor = fit["v0"] / cell_volume(build_atoms(base).cell.array)
+        add_calculation(config, state, "final", 0, "relax", ecutwfc, kpoints, factor,
+                        base_key(state))
+
+
+# ------------------------------------------------------------------ summary
+
+def final_parameters(config, state):
+    """Lattice parameters at V0 (Angstrom, degrees), or the cell vectors:
+    from the final calculation if there is one, else the starting ones scaled
+    to V0 (scf E(V): the shape does not change). Also the interpolated ones
+    ("A") when a final vc-relax-shape was run, as a cross-check.
+    Returns {"parameters": ..., "interpolated": ... or None, "source": ...}."""
+    fit, _ = main_fit(state)
+    if "final" in state["structures"]:
+        final = structure_from_dict(state["structures"]["final"])
+        start = state["structures"].get("final_start")
+        interpolated = structure_from_dict(start) if start else None
+        return {"parameters": final.parameters or final.cell_vectors,
+                "interpolated": (interpolated.parameters or interpolated.cell_vectors)
+                if interpolated else None,
+                "source": "final calculation at V0"}
+    base = get_structure(config, state, base_key(state))
+    v_base = cell_volume(build_atoms(base).cell.array)
+    if base.bravais is not None:
+        parameters = scaled_parameters(base.parameters, v_base, fit["v0"])
+    else:
+        s = (fit["v0"] / v_base) ** (1 / 3)
+        parameters = tuple(tuple(x * s for x in v) for v in base.cell_vectors)
+    return {"parameters": parameters, "interpolated": None,
+            "source": "starting structure scaled to V0"}
+
+
+def done_message(config, state):
+    """One-line result of a finished run."""
+    fit, _ = main_fit(state)
+    ecutwfc, kpoints = current_parameters(state)
+    atoms = len(config.structure.positions)
+    result = final_parameters(config, state)
+    if isinstance(result["parameters"], dict):
+        cell = ", ".join(f"{k} = {v:.3f} deg" if k in ANGLES else
+                         f"{k} = {v:.4f} A ({v / Bohr:.4f} bohr)"
+                         for k, v in result["parameters"].items())
+    else:
+        cell = "cell vectors in results"
+    return (f"done: ecutwfc = {ecutwfc:g} Ry, k-points = {'x'.join(str(n) for n in kpoints)}; "
+            f"V0 = {fit['v0'] / atoms:.4f} A^3/atom, B0 = {fit['b0']:.1f} +- {fit['b0_error']:.1f} "
+            f"GPa, B0' = {fit['b0_prime']:.2f} +- {fit['b0_prime_error']:.2f}; {cell}")

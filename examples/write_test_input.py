@@ -1,45 +1,51 @@
 """Write the whole sequence of pw.x inputs for any XBulk YAML file.
 
-It shows how the modules work together, before orchestrator.py exists, and lets
-you run the calculations by hand. The order is the one of PLAN.md, section 2:
+It shows every input a run would need, without SLURM ("XBulk run" does the
+real thing, phase by phase), e.g. to check the inputs or run some by hand.
+The phases and folders are those of the orchestrator (phases.phase_list,
+PLAN.md, section 2):
 
-    1 cutoff sweep    scf, one per cutoff, at the starting cell, middle k-grid
-    2 k-point sweep   scf, one per grid, at the "converged" cutoff
-    3 vc-relax        only if initial_vc_relax: cell_dofree = 'all' (shape, volume, atoms)
-    4 relax           only if initial_relax: atoms only
-    5 E(V) sweep      one per volume, primitive vectors scaled isotropically:
-                      vc-relax-shape (cell_dofree = 'shape') if initial_vc_relax, else scf
-    -  fit            Birch-Murnaghan (planned: eos.py): no pw.x input
-    6 final relax     only if initial_relax: atoms only, at the minimum of the fit
+    cutoff     scf, one per cutoff, at the starting cell, middle k-grid
+    kpoints    scf, one per grid, at the "converged" cutoff
+    vc-relax   only if initial_vc_relax: cell_dofree = 'all' (shape, volume, atoms)
+    relax      only if initial_relax: atoms only
+    eos        one per volume, primitive vectors scaled isotropically:
+               vc-relax-shape (cell_dofree = 'shape') if initial_vc_relax, else scf
+               (then the Birch-Murnaghan fit: no pw.x input)
+    verify     if verification is enabled: the same E(V) with cutoff + step and
+               with k-grid + step
+    final      if initial_vc_relax: vc-relax-shape at V0; else if initial_relax:
+               relax at V0
 
-The numbers of the folders follow the steps that are present (e.g. 3_relax if
+The numbers of the folders follow the phases that are present (e.g. 3_relax if
 there is no vc-relax).
 
 What this script CANNOT know, because the calculations have not been run:
 - the converged cutoff and grid: it uses the LAST cutoff and the LAST grid of
   the sweeps, or the values given with --ecutwfc / --kpoints;
-- the result of the vc-relax and of the relax: steps 4, 5 and 6 use the
+- the result of the vc-relax and of the relax: the later phases use the
   starting structure of the YAML, so the E(V) sweep is centred on the initial
   lattice parameters;
-- the minimum of the fit: step 6 is written at the starting structure, as a
-  placeholder that shows what the input looks like.
-The orchestrator (planned) will take each of these from the previous results.
+- the minimum of the fit: the final calculation is written at the starting
+  structure, as a placeholder that shows what the input looks like;
+- whether the verification raises cutoff or grid: only its first round is written.
+The orchestrator takes each of these from the previous results.
 
 Usage (from any folder, once XBulk is installed in the venv; see pyproject.toml):
 
     python examples/write_test_input.py path/to/system.yaml [options]
 
 Options (all optional):
-    --ecutwfc 100        "converged" cutoff (Ry) for steps 2-6 (default: last of the sweep)
-    --kpoints 16 16 16   "converged" grid for steps 3-6 (default: last of the sweep)
+    --ecutwfc 100        "converged" cutoff (Ry) after the cutoff sweep (default: last of it)
+    --kpoints 16 16 16   "converged" grid after the k-point sweep (default: last of it)
     --outdir DIR         where to write (default: <prefix>_inputs next to the YAML)
 
 Files: DIR/<step>/<calculation name>.pwi, where the name is made by
 qe_input.calculation_name, e.g. 1_cutoff/Au_ecut_50_a_4.0800_k_16_16_16.pwi.
 
-Uses: config.load_config (and Config.volume_factors), structure.build_atoms and
-shape_is_fixed, kpoints.check_sweep and spacings, qe_input.pw_input and
-calculation_name. Nothing else uses this script.
+Uses: config.load_config (and Config.volume_factors), phases.phase_list and
+eos_kind, structure.build_atoms and shape_is_fixed, kpoints.check_sweep and
+spacings, qe_input.pw_input and calculation_name. Nothing else uses this script.
 """
 
 import argparse
@@ -48,6 +54,7 @@ from pathlib import Path
 
 from XBulk.config import ConfigError, load_config
 from XBulk.kpoints import check_sweep, spacings
+from XBulk.phases import eos_kind, phase_list
 from XBulk.qe_input import calculation_name, pw_input
 from XBulk.structure import build_atoms, shape_is_fixed
 
@@ -72,27 +79,31 @@ def parse_arguments(argv=None):
 
 
 def sequence(config, ecutwfc, kpoints):
-    """The list of calculations, in order: (step, kind, ecutwfc, kpoints, volume_factor).
+    """The list of calculations, in order: (folder, kind, ecutwfc, kpoints, volume_factor).
 
-    step is the folder name, e.g. "2_kpoints". ecutwfc and kpoints are the
-    "converged" values used after the sweeps. The orchestrator (planned) will
-    follow the same order, taking each value from the results.
+    folder is the phase folder, e.g. "2_kpoints", numbered as in a real run
+    (phases.phase_folder). ecutwfc and kpoints are the "converged" values used
+    after the sweeps.
     """
     grids = config.kpoints.grids
     middle = grids[len(grids) // 2]            # // : division without decimals
-    groups = [("cutoff", [("scf", e, middle, 1.0) for e in config.ecutwfc.values]),
-              ("kpoints", [("scf", ecutwfc, g, 1.0) for g in grids])]
-    if config.initial_vc_relax:
-        groups.append(("vc-relax", [("vc-relax", ecutwfc, kpoints, 1.0)]))
-    if config.initial_relax:
-        groups.append(("relax", [("relax", ecutwfc, kpoints, 1.0)]))
-    eos_kind = "vc-relax-shape" if config.initial_vc_relax else "scf"
-    groups.append(("eos", [(eos_kind, ecutwfc, kpoints, f) for f in config.volume_factors]))
-    if config.initial_relax:
-        groups.append(("final_relax", [("relax", ecutwfc, kpoints, 1.0)]))
-    # enumerate(..., start=1) numbers the groups that are present: 1, 2, 3, ...
-    return [(f"{n}_{name}", *calc) for n, (name, calcs) in enumerate(groups, start=1)
-            for calc in calcs]
+    eos = eos_kind(config)
+    factors = config.volume_factors
+    higher_k = tuple(n + config.kpoints.step for n in kpoints)
+    final = "vc-relax-shape" if config.initial_vc_relax else "relax"
+    calculations = {
+        "cutoff": [("scf", e, middle, 1.0) for e in config.ecutwfc.values],
+        "kpoints": [("scf", ecutwfc, g, 1.0) for g in grids],
+        "vc-relax": [("vc-relax", ecutwfc, kpoints, 1.0)],
+        "relax": [("relax", ecutwfc, kpoints, 1.0)],
+        "eos": [(eos, ecutwfc, kpoints, f) for f in factors],
+        "verify": [(eos, ecutwfc + config.ecutwfc.step, kpoints, f) for f in factors]
+                  + [(eos, ecutwfc, higher_k, f) for f in factors],
+        "final": [(final, ecutwfc, kpoints, 1.0)],
+    }
+    # enumerate(..., start=1) numbers the phases that are present: 1, 2, 3, ...
+    return [(f"{n}_{phase}", *calc) for n, phase in enumerate(phase_list(config), start=1)
+            for calc in calculations[phase]]
 
 
 def write_inputs(args):
@@ -134,8 +145,8 @@ def write_inputs(args):
     print(f"Written in {outdir}:")
     for step, kinds in counts.items():
         print(f"  {step:<16} {len(kinds):>3} x {kinds[0]}")
-    print("  (then the Birch-Murnaghan fit; steps after the k-points use the starting "
-          "structure as a placeholder)")
+    print("  (the Birch-Murnaghan fit follows eos; the phases after the k-points use the "
+          "starting structure as a placeholder, and verify only its first round)")
     return written
 
 

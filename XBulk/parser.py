@@ -18,7 +18,7 @@ to reject a run.
 Plain regular expressions on the text, no ASE reader: we control exactly which
 line each value comes from, and the failure flags are not reported by ASE.
 
-Who uses this module: orchestrator._collect (and the EOS phase, planned), through
+Who uses this module: orchestrator._collect (for every phase), through
 read_output: they know what they submitted. examples/read_test_output.py
 reads any output given on the command line and uses guess_calculation.
 Tests: tests/test_parser.py.
@@ -101,7 +101,7 @@ class PwOutput:
     @property
     def energy(self):
         """Final total energy (eV): the last "!" line. For a vc-relax it is the
-        final scf. Used by convergence.py and the EOS phase (planned)."""
+        final scf. Used by orchestrator._collect (convergence rule, E(V) fit)."""
         return self.energies[-1] if self.energies else None
 
     @property
@@ -283,7 +283,7 @@ def guess_calculation(output_text, input_text=None):
 
 def read_output(path, calculation="scf"):
     """Read a .pwo file. The entry point of this module: orchestrator._collect
-    calls it (and the EOS phase will, planned).
+    calls it for every calculation.
 
     errors="replace": a broken byte (e.g. a job killed while writing) does not
     stop the reading.

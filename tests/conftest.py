@@ -1,22 +1,32 @@
-"""Shared pieces of tests/test_orchestrator.py and tests/test_cli.py: a YAML
+"""Shared pieces of the tests of orchestrator.py, phases.py and cli.py: a YAML
 for a small run, and a fake cluster that plays SLURM and pw.x.
 
 pytest reads conftest.py by itself; its fixtures (functions marked with
 @pytest.fixture) are given to every test that names them as arguments.
+
+The fake pw.x reads the .pwi file the orchestrator wrote (kind of
+calculation, cutoff, grid, cell, atoms) and answers with a short output that
+the real parser reads, following a known physics (Model): a Birch-Murnaghan
+E(V) per atom, plus an offset that depends on the calculation (used to make
+the cutoff and k-point sweeps converge at chosen values).
 """
 
 import re
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 import yaml
+from ase.units import GPa, Bohr, Ry
 
 from XBulk.config import load_config
-from XBulk.orchestrator import FOLDERS, advance, load_state
+from XBulk.eos import birch_murnaghan, birch_murnaghan_pressure
+from XBulk.orchestrator import advance, load_state
+from XBulk.phases import phase_folder
+from XBulk.structure import build_atoms
 
 DATA = Path(__file__).parent / "data"
-RY = 13.605693122994          # eV (the parser converts Ry -> eV with ASE's value)
 
 # A small Au run: cutoffs 50, 60, 70, 80 Ry; grids 4, 6, 8, 10 (n n n for fcc)
 RUN_YAML = {
@@ -47,20 +57,92 @@ def make_yaml(tmp_path, monkeypatch):
     return write
 
 
-def pw_output(energy_mev=0.0, pressure=0.0, kind="ok"):
-    """Text of a pw.x output that the parser reads as a good scf (kind "ok"),
-    a run stopped by max_seconds ("time") or a pw.x error ("error").
-    energy_mev: meV/atom added to the energy of the real output used as model."""
+# ------------------------------------------------------------------ fake pw.x
+
+class Model:
+    """The physics of the fake pw.x, per atom.
+    v0_shift(ecutwfc, kpoints): relative change of V0 with the parameters (0: none).
+    gamma: how the shape follows the volume in a vc-relax: the cell is stretched
+           along z by f = 1 + gamma (V/V0 - 1) and squeezed in x, y by 1/sqrt(f)
+           (same volume). 0: the shape never changes."""
+
+    def __init__(self, e0=-3.2, v0=17.0, b0=166.0, b0_prime=5.8, v0_shift=None, gamma=0.0):
+        self.e0, self.v0, self.b0, self.b0_prime, self.gamma = e0, v0, b0, b0_prime, gamma
+        self.v0_shift = v0_shift or (lambda ecutwfc, kpoints: 0.0)
+
+    def v0_at(self, ecutwfc, kpoints):
+        return self.v0 * (1 + self.v0_shift(ecutwfc, kpoints))
+
+
+def read_input(path):
+    """What the fake pw.x needs from a .pwi written by ASE."""
+    text = path.read_text()
+    cell = text.split("CELL_PARAMETERS angstrom\n")[1].splitlines()[:3]
+    atoms = []
+    for line in text.split("ATOMIC_POSITIONS crystal\n")[1].splitlines():
+        if not line.strip():
+            break
+        label, *xyz = line.split()[:4]
+        atoms.append((label, [float(x) for x in xyz]))
+    kpoints = text.split("K_POINTS automatic\n")[1].split()[:3]
+    dofree = re.search(r"cell_dofree\s*=\s*'(\w+)'", text)
+    return {"calculation": re.search(r"calculation\s*=\s*'([\w-]+)'", text)[1],
+            "dofree": dofree[1] if dofree else None,
+            "ecutwfc": float(re.search(r"ecutwfc\s*=\s*([\d.]+)", text)[1]),
+            "kpoints": tuple(int(n) for n in kpoints),
+            "restart": "restart_mode     = 'restart'" in text,
+            "cell": np.array([[float(x) for x in row.split()] for row in cell]),
+            "atoms": atoms}
+
+
+def fake_output(model, inp, reference, offset=(0.0, 0.0), kind="ok"):
+    """Text of a pw.x output for the input inp, following model.
+    reference: the starting cell of the YAML (its orientation and shape).
+    offset: (meV/atom, kbar) added to energy and pressure.
+    kind: "ok", "time" (stopped by max_seconds), "error" (a pw.x error)."""
     if kind == "error":
         return (DATA / "input_error.pwo").read_text()
-    text = (DATA / "Au_scf_ecut100.pwo").read_text()
-    energy = -295.45056554 + energy_mev / 1000 / RY             # Ry; 1 atom
-    text = re.sub(r"^!\s*total energy\s*=\s*\S+ Ry",
-                  f"!    total energy              = {energy:16.8f} Ry", text, flags=re.M)
-    text = re.sub(r"P=\s*\S+", f"P= {pressure:12.2f}", text)
+    n = len(inp["atoms"])
+    cell_in = inp["cell"]
+    v_in = abs(np.linalg.det(cell_in))
+    v0 = model.v0_at(inp["ecutwfc"], inp["kpoints"])
+    relaxing = inp["calculation"] in ("relax", "vc-relax")
+    if inp["calculation"] == "vc-relax":
+        volume = n * v0 if inp["dofree"] == "all" else v_in
+        unit = reference / abs(np.linalg.det(reference)) ** (1 / 3)
+        f = 1 + model.gamma * (volume / n / v0 - 1)
+        cell_out = unit * volume ** (1 / 3) @ np.diag([f ** -0.5, f ** -0.5, f])
+    else:
+        volume, cell_out = v_in, cell_in
+    energy = n * (birch_murnaghan(volume / n, model.e0, v0, model.b0 * GPa, model.b0_prime)
+                  + offset[0] / 1000)                                          # eV
+    pressure = birch_murnaghan_pressure(volume / n, v0, model.b0 * GPa,
+                                        model.b0_prime) / (GPa / 10) + offset[1]   # kbar
+    alat = 1 / Bohr                                    # 1 Angstrom in bohr: axes in Angstrom
+    lines = [f"     number of atoms/cell      =            {n}",
+             f"     celldm(1)=  {alat:.10f}  celldm(2)=   0.000000  celldm(3)=   0.000000",
+             *(f"               a({i}) = ( {r[0]:.10f} {r[1]:.10f} {r[2]:.10f} )"
+               for i, r in enumerate(cell_in, start=1)),
+             f"     unit-cell volume          =     {v_in / Bohr ** 3:.8f} (a.u.)^3",
+             f"     kinetic-energy cutoff     =     {inp['ecutwfc']:.4f}  Ry",
+             f"!    total energy              = {energy / Ry:20.10f} Ry"]
     if kind == "time":
-        text = text.replace("   JOB DONE.", "     Maximum CPU time exceeded\n\n   JOB DONE.")
-    return text
+        lines += ["     Maximum CPU time exceeded", "   JOB DONE."]
+        return "\n".join(lines) + "\n"
+    if relaxing:
+        lines += ["     bfgs converged in   3 scf cycles and   2 bfgs steps",
+                  "Begin final coordinates"]
+        if inp["calculation"] == "vc-relax":
+            lines += [f"     new unit-cell volume = {volume / Bohr ** 3:.8f} a.u.^3 "
+                      f"( {volume:.8f} Ang^3 )", "", "CELL_PARAMETERS (angstrom)",
+                      *(f"   {r[0]:.10f} {r[1]:.10f} {r[2]:.10f}" for r in cell_out), ""]
+        lines += ["ATOMIC_POSITIONS (crystal)",
+                  *(f"{label} {x[0]:.10f} {x[1]:.10f} {x[2]:.10f}" for label, x in inp["atoms"]),
+                  "End final coordinates",
+                  f"!    total energy              = {energy / Ry:20.10f} Ry"]
+    lines += [f"          total   stress  (Ry/bohr**3)    (kbar)     P= {pressure:12.4f}",
+              "   JOB DONE."]
+    return "\n".join(lines) + "\n"
 
 
 class FakeCluster:
@@ -69,14 +151,18 @@ class FakeCluster:
     sbatch: a new job id (1000, 1001, ...), all tasks PENDING.
     sacct:  the state of every task of the asked jobs.
     scancel: tasks CANCELLED.
-    finish(): what one task does on a node: write the output and the marker,
-    then run "XBulk advance" (orchestrator.advance with from_job=True).
+    finish(): what one task does on a node: write the output (fake pw.x on the
+    task's input) and the marker, then run "XBulk advance"
+    (orchestrator.advance with from_job=True).
+    model: the physics of the fake pw.x (Model).
     """
 
     def __init__(self):
         self.jobs = {}                 # id -> list of task states
         self.commands = []
         self.next_id = 1000
+        self.model = Model()
+        self.inputs = []               # every input "run", as read by read_input
 
     def __call__(self, command, **kwargs):
         self.commands.append(command)
@@ -105,13 +191,18 @@ class FakeCluster:
         return next(c for c in state["calculations"].values() if c["job"] == job_task)
 
     def finish(self, config, job_task, physics=None, kind="ok", marker=True, advance_now=True):
-        """Task job_task ends: output from physics(calc) -> (meV/atom, kbar),
-        marker <name>.end, then advance from the job (unless told not to)."""
+        """Task job_task ends. physics(calc) -> (meV/atom, kbar) offsets on top
+        of the model; kind as in fake_output, or "nothing" (no output at all).
+        Then the marker <name>.end, and advance from the job (unless told not to)."""
         calc = self.task(config, job_task)
-        energy, pressure = physics(calc) if physics else (0.0, 0.0)
-        folder = config.run_folder / FOLDERS[calc["phase"]]
+        folder = config.run_folder / phase_folder(config, calc["phase"])
         if kind != "nothing":
-            (folder / f"{calc['name']}.pwo").write_text(pw_output(energy, pressure, kind))
+            inp = read_input(folder / f"{calc['name']}.pwi")
+            self.inputs.append(inp)
+            offset = physics(calc) if physics else (0.0, 0.0)
+            reference = build_atoms(config.structure).cell.array
+            (folder / f"{calc['name']}.pwo").write_text(
+                fake_output(self.model, inp, reference, offset, kind))
         if marker:
             (folder / f"{calc['name']}.end").write_text("0\n")
         job, i = job_task.split("_")
@@ -124,7 +215,7 @@ class FakeCluster:
         return [f"{job}_{i}" for job, states in self.jobs.items()
                 for i, s in enumerate(states) if s == "PENDING"]
 
-    def run_all(self, config, physics):
+    def run_all(self, config, physics=None):
         """Let the cluster work until no task is left: the whole run."""
         while self.active():
             for job_task in self.active():
@@ -137,12 +228,15 @@ def cluster():
 
 
 def converging(calc):
-    """Physics of the fake run: energy and pressure settle from 70 Ry and from
-    grid 6 on. Below, 50 meV/atom and 5 kbar away."""
+    """Offsets of the fake run: the cutoff and k-point sweeps settle from 70 Ry
+    and from grid 6 on (below: 50 meV/atom and 5 kbar away); a small scatter
+    (< 0.3 meV) on the settled points. Nothing on the other phases."""
     if calc["phase"] == "cutoff":
         far = calc["ecutwfc"] < 70
-    else:
+    elif calc["phase"] == "kpoints":
         far = calc["kpoints"][0] < 6
+    else:
+        return (0.0, 0.0)
     return (50.0, 5.0) if far else (0.1 * calc["index"] % 0.3, 0.0)
 
 

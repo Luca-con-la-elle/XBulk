@@ -21,15 +21,19 @@ def steps(config):
     return result
 
 
+# The phases and folders of a real run (phases.phase_list); Au_fcc.yaml has the
+# verification on, so "verify" is always there
 @pytest.mark.parametrize("vc_relax, relax, expected", [
-    (False, False, [("1_cutoff", "scf"), ("2_kpoints", "scf"), ("3_eos", "scf")]),
+    (False, False, [("1_cutoff", "scf"), ("2_kpoints", "scf"), ("3_eos", "scf"),
+                    ("4_verify", "scf")]),
     (False, True, [("1_cutoff", "scf"), ("2_kpoints", "scf"), ("3_relax", "relax"),
-                   ("4_eos", "scf"), ("5_final_relax", "relax")]),
+                   ("4_eos", "scf"), ("5_verify", "scf"), ("6_final", "relax")]),
     (True, False, [("1_cutoff", "scf"), ("2_kpoints", "scf"), ("3_vc-relax", "vc-relax"),
-                   ("4_eos", "vc-relax-shape")]),
+                   ("4_eos", "vc-relax-shape"), ("5_verify", "vc-relax-shape"),
+                   ("6_final", "vc-relax-shape")]),
     (True, True, [("1_cutoff", "scf"), ("2_kpoints", "scf"), ("3_vc-relax", "vc-relax"),
                   ("4_relax", "relax"), ("5_eos", "vc-relax-shape"),
-                  ("6_final_relax", "relax")]),
+                  ("6_verify", "vc-relax-shape"), ("7_final", "vc-relax-shape")]),
 ])
 def test_sequence_order(vc_relax, relax, expected):
     config = load_config(EXAMPLES / "Au_fcc.yaml")
@@ -49,3 +53,9 @@ def test_sequence_values():
     eos = [c for c in calcs if c[0].endswith("eos")]
     assert [c[4] for c in eos] == config.volume_factors
     assert {(c[2], c[3]) for c in eos} == {(90, (14, 14, 14))}
+    # verification: the same volumes with cutoff + step, then with grid + step
+    verify = [c for c in calcs if c[0].endswith("verify")]
+    step, kstep = config.ecutwfc.step, config.kpoints.step
+    assert {(c[2], c[3]) for c in verify} == {(90 + step, (14, 14, 14)),
+                                             (90, (14 + kstep,) * 3)}
+    assert [c[4] for c in verify] == config.volume_factors * 2

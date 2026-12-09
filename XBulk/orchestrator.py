@@ -1,10 +1,9 @@
-"""Run the sequence of calculations on SLURM: state, phases, decisions.
+"""Run the sequence of calculations on SLURM: state, files, jobs.
 
-This round covers the two convergence phases (PLAN.md, section 2):
-    cutoff   scf at the starting cell, middle grid of the k-point sweep, one
-             calculation per cutoff; then the convergence rule chooses one
-    kpoints  scf at the chosen cutoff, one calculation per grid; then the rule
-After them the run is "done" (the E(V) phase comes with eos.py, planned).
+The phases themselves (cutoff, kpoints, vc-relax, relax, eos, verify, final;
+which calculations, what to decide) are in phases.py. This module does
+everything around them: the state file, the lock, writing inputs and job
+scripts, submitting, reading the outputs (restarts, failures), status.
 
 How the run moves forward (PLAN.md, section 1): each phase is one SLURM job
 array (slurm.job_script). Each task, after pw.x, writes <name>.end and runs
@@ -18,13 +17,14 @@ one, and asks SLURM about tasks that died without a marker.
 Files of a run, in config.run_folder (<run_dir>/<prefix>/):
     state.json          everything decided so far (written atomically)
     xbulk.log           what every command did (cli.py sets up the logging)
-    1_cutoff/, 2_kpoints/   <name>.pwi, .pwo, .end (and .pwo.1, ... of restarts)
+    1_cutoff/, 2_kpoints/, ...  one folder per phase (phases.phase_folder):
+                        <name>.pwi, .pwo, .end (and .pwo.1, ... of restarts)
     jobs/               job scripts and SLURM logs
     lock/               exists while someone works on the run
 pw.x's own files (outdir) go to config.scratch_folder/<phase folder>.
 
 Used by cli.py (advance, stop, status_text, run_summary, register,
-registered_runs). Calls slurm.py, convergence.py, qe_input.py, parser.py.
+registered_runs). Calls phases.py, slurm.py, qe_input.py, parser.py.
 """
 
 import getpass
@@ -38,22 +38,22 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from . import phases
 from .config import ConfigError
-from .convergence import converged_index, next_step
 from .kpoints import check_sweep
 from .parser import read_output
-from .qe_input import calculation_name, pw_input
+from .phases import describe, phase_calculations
+from .qe_input import pw_input
+from .results import write_results
 from .slurm import cancel_jobs, is_finished, job_script, job_states, submit_job
 from .structure import build_atoms
 
 # Messages go to the logger "XBulk"; cli.setup_logging sends them to xbulk.log
 log = logging.getLogger("XBulk")
 
-PHASES = ("cutoff", "kpoints")                       # in order; then "done"
-FOLDERS = {"cutoff": "1_cutoff", "kpoints": "2_kpoints"}
 STATE_FILE = "state.json"
 LOG_FILE = "xbulk.log"
-STATE_VERSION = 1
+STATE_VERSION = 2
 
 # Lock: how long to wait for another XBulk working on the same run, and after
 # how long a lock is considered left behind by a process that died (an
@@ -83,12 +83,12 @@ def who():
 
 def phase_dir(config, phase):
     """Folder of the inputs and outputs of a phase, e.g. <run>/1_cutoff."""
-    return config.run_folder / FOLDERS[phase]
+    return config.run_folder / phases.phase_folder(config, phase)
 
 
 def scratch_dir(config, phase):
     """pw.x's outdir for the calculations of a phase."""
-    return config.scratch_folder / FOLDERS[phase]
+    return config.scratch_folder / phases.phase_folder(config, phase)
 
 
 class Lock:
@@ -140,7 +140,14 @@ def load_state(folder):
     path = Path(folder) / STATE_FILE
     if not path.exists():
         return None
-    return json.loads(path.read_text())
+    state = json.loads(path.read_text())
+    # entries added in version 2 (E(V) phases): a run started before has none
+    for key, empty in (("structures", {}), ("eos", {}), ("main", None), ("verification", [])):
+        state.setdefault(key, empty)
+    for calc in state["calculations"].values():
+        for key, empty in (("volume_factor", 1.0), ("structure", None), ("sweep", None)):
+            calc.setdefault(key, empty)
+    return state
 
 
 def save_state(folder, state):
@@ -153,48 +160,12 @@ def save_state(folder, state):
 
 
 def _new_state(config):
+    """The state of a new run (its first phase is added by phases.start)."""
     return {"version": STATE_VERSION, "prefix": config.prefix, "yaml": str(config.source),
-            "fingerprint": config.fingerprint, "created": now(), "phase": PHASES[0],
+            "fingerprint": config.fingerprint, "created": now(), "phase": None,
             "stop_reason": None, "chosen": {"ecutwfc": None, "kpoints": None},
-            "jobs": [], "calculations": {}}
-
-
-def phase_calculations(state, phase):
-    """The calculations of a phase, in sweep order (index 0, 1, ...)."""
-    calcs = [c for c in state["calculations"].values() if c["phase"] == phase]
-    return sorted(calcs, key=lambda c: c["index"])
-
-
-def _add_point(config, state, phase, index):
-    """Add point number `index` of a sweep, to be submitted. Its values:
-    cutoff: CutoffSweep.value(index) at the middle grid of the k-point sweep
-    (as in examples/write_test_input.py); kpoints: KpointSweep.grid(index) at
-    the chosen cutoff."""
-    if phase == "cutoff":
-        grids = config.kpoints.grids
-        ecutwfc, grid = config.ecutwfc.value(index), grids[len(grids) // 2]
-    else:
-        ecutwfc, grid = state["chosen"]["ecutwfc"], config.kpoints.grid(index)
-    name = calculation_name(config, "scf", ecutwfc, grid)
-    state["calculations"][f"{phase}/{name}"] = {
-        "phase": phase, "index": index, "name": name, "kind": "scf",
-        "ecutwfc": ecutwfc, "kpoints": list(grid), "status": "pending", "restarts": 0,
-        "job": None, "energy": None, "pressure": None, "problems": []}
-
-
-def _start_phase(config, state, phase):
-    """Make the calculations of the initial sweep of a phase (nstep + 1)."""
-    state["phase"] = phase
-    sweep = config.ecutwfc if phase == "cutoff" else config.kpoints
-    for index in range(sweep.nstep + 1):
-        _add_point(config, state, phase, index)
-
-
-def describe(calc):
-    """'50 Ry' or '8x8x8': the value that changes along the sweep."""
-    if calc["phase"] == "cutoff":
-        return f"{calc['ecutwfc']:g} Ry"
-    return "x".join(str(n) for n in calc["kpoints"])
+            "jobs": [], "calculations": {}, "structures": {}, "eos": {}, "main": None,
+            "verification": []}
 
 
 # ------------------------------------------------------------- the main step
@@ -222,10 +193,11 @@ def advance(config, *, from_job=False, dry_run=False, run=subprocess.run, lock_w
             # every grid of the sweep, before anything runs (kpoints.check_sweep)
             check_sweep(build_atoms(config.structure).cell.array, config.kpoints)
             state = _new_state(config)
-            _start_phase(config, state, PHASES[0])
-            log.info("new run %s in %s", config.prefix, folder)
+            log.info("new run %s in %s (phases: %s)", config.prefix, folder,
+                     ", ".join(phases.phase_list(config)))
+            phases.start(config, state, "cutoff")
             if dry_run:
-                return _submit(config, state, phase_calculations(state, PHASES[0]), run,
+                return _submit(config, state, phase_calculations(state, "cutoff"), run,
                                dry_run=True)
         elif dry_run:
             return "--dry-run only works for a new run (this one has already started)"
@@ -234,15 +206,21 @@ def advance(config, *, from_job=False, dry_run=False, run=subprocess.run, lock_w
                 f"{config.source.name} has changed since this run started ({state['created']}): "
                 "results with different settings must not be mixed. Undo the change, or set a "
                 "new prefix for a new run. (cluster, run_dir, scratch_dir, max_restarts, "
-                "keep_tmp and max_extra may change.)")
+                "keep_tmp, max_extra and verification may change.)")
 
         if state["stop_reason"]:
             if from_job:
                 return f"stopped: {state['stop_reason']}"
             _resume(state)
 
+        before = (state["phase"], state["stop_reason"])
         message = _step(config, state, from_job, run)
         save_state(folder, state)
+        # the run has just ended or stopped: results.json, tables and plots
+        # (results.py); "XBulk results" writes them again on request
+        if (state["phase"], state["stop_reason"]) != before and (
+                state["phase"] == "done" or state["stop_reason"]):
+            write_results(config, state)
         return message
 
 
@@ -262,7 +240,7 @@ def _step(config, state, from_job, run):
     """One pass: collect ended calculations, decide, submit. Returns the summary."""
     phase = state["phase"]
     if phase == "done":
-        return _done_message(state)
+        return phases.done_message(config, state)
     calcs = phase_calculations(state, phase)
 
     # 1. Have all submitted calculations ended?
@@ -288,14 +266,20 @@ def _step(config, state, from_job, run):
         return _stop(state, f"{phase}: failed: {names}. Fix the cause, then XBulk run "
                             "to run them again")
 
-    # 3. Everything of the phase is done: apply the convergence rule
-    if not [c for c in calcs if c["status"] in ("pending", "submitted")]:
-        message = _decide(config, state, phase)
+    # 3. Everything of the phase is done: decide (phases.decide). A decision
+    #    may start a phase with nothing to compute (e.g. a verification round
+    #    that reuses sweeps already done): then decide again, at most a few times.
+    for _ in range(20):
+        unfinished = [c for c in phase_calculations(state, phase)
+                      if c["status"] in ("pending", "submitted")]
+        if unfinished:
+            break
+        message = phases.decide(config, state, phase)
         if message:
-            return message
+            return _stop(state, message)
         phase = state["phase"]
         if phase == "done":
-            return _done_message(state)
+            return phases.done_message(config, state)
 
     # 4. Submit what is waiting (restarts, added points, a new phase)
     pending = [c for c in phase_calculations(state, phase) if c["status"] == "pending"]
@@ -323,7 +307,14 @@ def _collect(config, state, calcs):
             continue
         out = read_output(output, calc["kind"])
         if out.ok:
+            # energy: eV/atom (convergence rule); energy_total, volume: per cell
+            # (E(V) fit); cell, positions: the final geometry (relaxed structures,
+            # interpolation of the shape at V0)
             calc.update(status="done", energy=out.energy_per_atom, pressure=out.pressure,
+                        energy_total=out.energy, volume=out.volume,
+                        cell=None if out.cell is None else out.cell.tolist(),
+                        positions=None if out.positions is None
+                        else [[label, list(x)] for label, x in out.positions],
                         problems=[])
             log.info("%s %s: done, E = %.6f eV/atom, P = %.2f kbar", calc["phase"],
                      describe(calc), out.energy_per_atom, out.pressure)
@@ -354,46 +345,10 @@ def _clean_scratch(config, calc):
             path.unlink(missing_ok=True)
 
 
-def _decide(config, state, phase):
-    """Apply the convergence rule to a finished sweep (convergence.py).
-    Returns a message if the run stops, else None (a point was added or the
-    next phase was started)."""
-    calcs = phase_calculations(state, phase)
-    sweep = config.ecutwfc if phase == "cutoff" else config.kpoints
-    index = converged_index([c["energy"] * 1000 for c in calcs],      # meV/atom
-                            [c["pressure"] for c in calcs],
-                            config.energy_tol, config.pressure_tol)
-    action, value = next_step(index, len(calcs), sweep.nstep + 1, config.max_extra)
-    if action == "extend":
-        _add_point(config, state, phase, value)
-        log.info("%s: not converged yet, adding point %d", phase, value)
-        return None
-    if action == "failed":
-        return _stop(state, f"{phase}: {value}")
-    chosen = calcs[value]
-    if phase == "cutoff":
-        state["chosen"]["ecutwfc"] = chosen["ecutwfc"]
-        log.info("cutoff: %s converged (computed up to %s)", describe(chosen),
-                 describe(calcs[-1]))
-        _start_phase(config, state, "kpoints")
-    else:
-        state["chosen"]["kpoints"] = chosen["kpoints"]
-        log.info("kpoints: %s converged (computed up to %s)", describe(chosen),
-                 describe(calcs[-1]))
-        state["phase"] = "done"
-    return None
-
-
 def _stop(state, reason):
     state["stop_reason"] = reason
     log.error("run stopped: %s", reason)
     return f"stopped: {reason}"
-
-
-def _done_message(state):
-    k = "x".join(str(n) for n in state["chosen"]["kpoints"])
-    return (f"done: ecutwfc = {state['chosen']['ecutwfc']:g} Ry, k-points = {k} "
-            "(the E(V) phase is not implemented yet)")
 
 
 def _submit(config, state, calcs, run, dry_run=False):
@@ -413,9 +368,12 @@ def _submit(config, state, calcs, run, dry_run=False):
         output = workdir / f"{calc['name']}.pwo"
         if calc.pop("retry_output", False) and output.exists():
             output.rename(workdir / f"{calc['name']}.pwo.failed")
+        # the structure of this calculation (the user's, or a relaxed one) and
+        # its volume factor (E(V) points): phases.config_for
         (workdir / f"{calc['name']}.pwi").write_text(pw_input(
-            config, calc["ecutwfc"], tuple(calc["kpoints"]), calc["kind"], outdir=outdir,
-            restart=calc["restarts"] > 0))
+            phases.config_for(config, state, calc["structure"]), calc["ecutwfc"],
+            tuple(calc["kpoints"]), calc["kind"], volume_factor=calc["volume_factor"],
+            outdir=outdir, restart=calc["restarts"] > 0))
         _marker(config, calc).unlink(missing_ok=True)
     number = len(state["jobs"]) + 1
     script = jobs / f"{number:03d}_{phase}.sh"
@@ -492,29 +450,46 @@ def status_text(config, run=subprocess.run, log_lines=10):
         lines.append(f"chosen k-points: {'x'.join(str(n) for n in chosen['kpoints'])}")
     if state["stop_reason"]:
         lines.append(f"STOPPED: {state['stop_reason']}")
+    if state.get("main"):
+        main = state["main"]
+        lines.append(f"E(V) at {main['ecutwfc']:g} Ry, "
+                     f"{'x'.join(str(n) for n in main['kpoints'])} (verification round "
+                     f"{main['round']})")
+    for key, sweep in state["eos"].items():
+        if sweep["fit"]:
+            f = sweep["fit"]
+            lines.append(f"  fit {key}: V0 = {f['v0']:.4f} +- {f['v0_error']:.4f} A^3, "
+                         f"B0 = {f['b0']:.2f} +- {f['b0_error']:.2f} GPa, "
+                         f"B0' = {f['b0_prime']:.3f}, rms {f['rms']:.3f} meV")
+    for result in state["verification"]:
+        for role in ("ecutwfc", "kpoints"):
+            r = result[role]
+            lines.append(f"  verify round {result['round']} {role}: dV0 = "
+                         f"{r['dV0_percent']:.4f} %, dB0 = {r['dB0_percent']:.3f} % "
+                         f"({'ok' if r['passed'] else 'not converged'})")
     if state["phase"] == "done":
-        lines.append(_done_message(state))
+        lines.append(phases.done_message(config, state))
 
     submitted = [c for c in state["calculations"].values() if c["status"] == "submitted"]
     try:
         live = job_states(sorted({c["job"].split("_")[0] for c in submitted}), run)
     except Exception as error:                     # sacct missing or slow: still show the rest
         live, lines = {}, lines + [f"(SLURM state not available: {error})"]
-    for phase in PHASES:
+    for phase in phases.phase_list(config):
         calcs = phase_calculations(state, phase)
         if not calcs:
             continue
         done = [c for c in calcs if c["status"] == "done"]
         reference = done[-1]["energy"] if done else None
         lines += ["", f"{phase}:",
-                  f"  {'value':<12} {'status':<10} {'slurm':<11} {'dE meV/at':>10} "
+                  f"  {'value':<28} {'status':<10} {'slurm':<11} {'dE meV/at':>10} "
                   f"{'P kbar':>9} {'restarts':>8}"]
         for c in calcs:
             slurm = live.get(c["job"], "") if c["status"] == "submitted" else ""
             de = f"{(c['energy'] - reference) * 1000:10.3f}" if c["energy"] is not None \
                 and reference is not None else " " * 10
             p = f"{c['pressure']:9.2f}" if c["pressure"] is not None else " " * 9
-            lines.append(f"  {describe(c):<12} {c['status']:<10} {slurm:<11} {de} {p} "
+            lines.append(f"  {describe(c):<28} {c['status']:<10} {slurm:<11} {de} {p} "
                          f"{c['restarts']:>8}")
             for problem in c["problems"]:
                 lines.append(f"      ! {problem}")

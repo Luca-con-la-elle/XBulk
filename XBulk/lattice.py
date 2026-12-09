@@ -5,7 +5,7 @@ the smaller primitive cell.
 
 Who uses this module: structure.build_atoms calls primitive_vectors and volume;
 structure.relaxed_structure calls parameters_from_vectors (the way back, after
-the initial relax or vc-relax). The EOS phase (planned) will use volume.
+the initial relax or vc-relax); eos.shape_at_volume and phases.py use volume.
 """
 
 import numpy as np

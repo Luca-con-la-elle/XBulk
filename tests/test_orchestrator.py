@@ -23,7 +23,9 @@ def start(make_yaml, cluster, config_of, change=lambda d: None):
 
 def test_whole_run(make_yaml, cluster, config_of):
     """Cutoff: 50-80 Ry, then 90 and 100 added, 70 Ry chosen. K-points: 4-10,
-    then 12 added, 6x6x6 chosen. 5 job arrays in total."""
+    then 12 added, 6x6x6 chosen. Then E(V) (scf, 9 volumes) and its
+    verification (two more sweeps, one job). 7 job arrays in total.
+    (The phases after the k-points are tested in detail in test_phases.py.)"""
     config = start(make_yaml, cluster, config_of)
     cluster.run_all(config, converging)
     state = load_state(config.run_folder)
@@ -34,8 +36,10 @@ def test_whole_run(make_yaml, cluster, config_of):
     # the k-point sweep runs at the chosen cutoff, the cutoff sweep at the middle grid
     assert {c["ecutwfc"] for c in phase_calculations(state, "kpoints")} == {70.0}
     assert {tuple(c["kpoints"]) for c in phase_calculations(state, "cutoff")} == {(8, 8, 8)}
-    assert cluster.submissions == 5
+    assert cluster.submissions == 7
     assert "done: ecutwfc = 70 Ry, k-points = 6x6x6" in advance(config, run=cluster)
+    assert [p.name for p in sorted(config.run_folder.glob("[0-9]_*"))] == \
+        ["1_cutoff", "2_kpoints", "3_eos", "4_verify"]
 
 
 def test_files_of_a_run(make_yaml, cluster, config_of):

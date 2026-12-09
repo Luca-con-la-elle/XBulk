@@ -24,9 +24,15 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - Read "9. Status" in PLAN.md first: what is done, what to check with pw.x, the next step, known limits.
 - Update that section at the end of every session.
 - Stages 1-5 and 6a are written and committed (49b4ab0, 2026-12-09). The user commits; Claude never does.
-- Stages 7-8 for the cutoff and k-point phases are written, not committed (2026-12-09): `convergence.py`,
-  `slurm.py`, `orchestrator.py`, `cli.py`, `install.sh`. Tested on a fake cluster only.
-- Next: first test run on leonardo (PLAN.md section 9), then stage 6b `eos.py` and the next phases.
+- Stages 7-8 for the cutoff and k-point phases are committed (3f0c5db) and pushed to GitHub
+  (origin = git@github.com:Luca-con-la-elle/XBulk.git, private). Tested on a fake cluster only: the first run
+  on leonardo is postponed (login nodes in maintenance, 2026-12-09).
+- Stages 6b and 9 written, not committed (2026-12-09): `eos.py` (fit, `shape_at_volume` = interpolation "A"),
+  `phases.py` (vc-relax, relax, E(V) + fit + extension, verification, final calculation at V0 = option "B";
+  orchestrator.py keeps only state/files/jobs), `results.py` + `plotting.py` (results.json, CSV, plots PNG +
+  PDF, written when the run ends or stops; `XBulk results` redraws them), `verification` section in config.
+  The whole sequence is tested on the fake cluster (`tests/conftest.py`: a fake pw.x reads the .pwi and
+  follows a Birch-Murnaghan model). Next: the first run on leonardo, up to "done" (PLAN.md section 9).
 - VSCode once undid PLAN.md to an old version (an "undo" on an open tab). If PLAN.md looks
   old (e.g. lattice names like cF or the package called qe_eos), stop and tell the user.
 
@@ -50,8 +56,10 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - `starting_magnetization` is always set by the user; `spin: none | collinear | noncollinear` (noncollinear = with spin-orbit; the default).
 - pw.x defaults = the user's hand-written inputs (`qe_input.DEFAULTS`, `RELAX_DEFAULTS`; list in PLAN.md, section 7).
 - Calculation names: `<prefix>_ecut_<ecut>_<cell>_k_<grid>[_relax|_vc-relax|_vc-relax-shape]` (`qe_input.calculation_name`).
-- Sequence: cutoff → k-points → [vc-relax 'all'] → [relax] → E(V) → fit → [final relax at V₀] (PLAN.md, section 2).
-  E(V) points: `vc-relax-shape` if `initial_vc_relax`, else `scf`; volumes by isotropic scaling of the primitive vectors.
+- Sequence (`phases.phase_list`): cutoff → k-points → [vc-relax 'all'] → [relax] → E(V) → fit → [verification]
+  → [final at V₀: vc-relax-shape if `initial_vc_relax`, else relax if `initial_relax`] (PLAN.md, section 2).
+  E(V) points: `vc-relax-shape` if `initial_vc_relax`, else `scf`; volumes by isotropic scaling of the primitive
+  vectors; V₀ outside → points added on that side. Results in `<run>/results/`.
 
 ## Cluster
 - leonardo (CINECA), GPU partition `boost_usr_prod`, QE 7.4.1; values in `examples/input_template.yaml`.
@@ -68,5 +76,6 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - Read outputs: `python examples/read_test_output.py run.pwo [...]` (`--short`, `--calculation`)
 - New input: copy `examples/input_template.yaml`
 - pw.x database: edit `XBulk/data/pw_input.yaml` (format in its header), then run `pytest`
+- Plot layout: `STYLE` in `XBulk/plotting.py`, then `XBulk results file.yaml`
 - Runs: `XBulk run file.yaml [--dry-run]`, `XBulk status [file.yaml]`, `XBulk log file.yaml [-n N]`,
   `XBulk stop file.yaml` (also `python -m XBulk ...`). --dry-run is an optional check (new run only).

@@ -44,7 +44,7 @@ All DFT calculations run on a SLURM cluster.
 
 ## 2. Physics workflow
 
-### Sequence of calculations (decision of 2026-12-05)
+### Sequence of calculations (decisions of 2026-12-05 and 2026-12-09; `phases.py`)
 
 | Step | Calculation | When | Values |
 |---|---|---|---|
@@ -54,8 +54,11 @@ All DFT calculations run on a SLURM cluster.
 | 4 | `relax` | `initial_relax` | in the cell of step 3 if present, else the user's |
 | 5 | E(V) sweep: `vc-relax`, `cell_dofree = 'shape'` (kind `vc-relax-shape`) | `initial_vc_relax` | one per volume |
 | 5 | E(V) sweep: `scf` | otherwise | one per volume |
-| 6 | Birch–Murnaghan fit | always | no pw.x run |
-| 7 | final `relax` at the minimum (structure at V₀) | `initial_relax` | converged cutoff and grid |
+| – | Birch–Murnaghan fit (`eos.py`); V₀ outside the volumes → one more volume on that side | always | no pw.x run |
+| 6 | verification (phase C): E(V) at cutoff + step and at k + step | `verification.enabled` (default) | same volumes |
+| 7 | final `vc-relax`, `cell_dofree = 'shape'`, **at V₀** (option B) | `initial_vc_relax` | accepted cutoff and grid |
+| 7 | final `relax` at V₀ (starting structure scaled to V₀) | `initial_relax` without `initial_vc_relax` | accepted cutoff and grid |
+| – | results: `results.json`, CSV tables, plots (PNG + PDF) | when the run ends or stops | `results.py`, `plotting.py` |
 
 - Steps 3, 4 and 7 come **after** the k-point sweep, so they use converged parameters (a vc-relax with an
   unconverged cutoff suffers from Pulay stress, see the explanation of vc-relax).
@@ -63,9 +66,9 @@ All DFT calculations run on a SLURM cluster.
   for step 3 the cell is written again as lattice parameters by `lattice.parameters_from_vectors`).
   pw.x keeps the symmetry in a vc-relax, so the lattice type does not change.
 - In every relax / vc-relax the atoms are free.
-- `examples/write_test_input.py` writes the whole sequence for a YAML (one folder per step), using the
-  starting structure where the real run would use a previous result.
-- Phase C (verification) comes after step 6.
+- `examples/write_test_input.py` writes the whole sequence for a YAML (the folders of a real run), using
+  the starting structure where the real run would use a previous result.
+- Folders are numbered among the phases present (`phases.phase_folder`), e.g. `3_eos`, `4_verify`.
 - **Why the convergence can be done before the geometry is right.** What is converged is the *error* of a
   parameter, not the energy itself: E(ecut) − E(∞) and P(ecut) − P(∞), and the same for k.
   - Cutoff: the error comes from the short-wavelength part of the wavefunctions near the cores, a property
@@ -130,11 +133,16 @@ On the cutoff data it chooses 80 Ry and stops at 110 Ry.
   - output: V₀, E₀, B₀ (GPa), B₀′, the lattice parameters at V₀
   - cross-check: QE's `ev.x`; and P(V) = −dE/dV of the fit against the pressure printed by pw.x at
     each point (for a shape vc-relax this holds by step 1 of the derivation below)
-- Lattice parameters at V₀:
-  - scf sweep: the starting ones times (V₀ / V_s)^(1/3);
-  - vc-relax-shape sweep: each relaxed parameter (a, c, angles, from `lattice.parameters_from_vectors`)
-    interpolated as a function of V (e.g. a low-order polynomial over the points) and taken at V₀.
-- Check that V₀ is inside the sampled range; otherwise warn and suggest shifting the sweep.
+- Lattice parameters at V₀ (decision of 2026-12-09, "option B"):
+  - scf sweep: the starting ones times (V₀ / V_s)^(1/3) (`eos.scaled_parameters`); with `initial_relax`
+    a final relax at V₀ relaxes the atoms;
+  - vc-relax-shape sweep: a **final vc-relax 'shape' at V₀** gives them directly. It starts from the cell
+    interpolated from the E(V) points ("A", `eos.shape_at_volume`): the shape (b/a, c/a, angles, or the
+    vectors divided by V^(1/3)) is fitted with a polynomial of order 2 in V and taken at V₀, then the cell
+    is scaled to exactly V₀ (interpolating a and c separately would not give exactly V₀). The interpolated
+    parameters stay in `results.json` as a cross-check of the computed ones.
+- If V₀ falls outside the sampled range, one more volume is added on that side (same step) and the fit
+  repeated, at most `max_extra` times.
 - **Why the shape must relax at each volume (non-cubic).** Write the energy as E(V, η), with η the shape
   (e.g. c/a), and η*(V) the best shape at each volume. The true bulk modulus uses E_min(V) = E(V, η*(V)):
   1. dE_min/dV = ∂E/∂V + (∂E/∂η)(dη*/dV) = ∂E/∂V, because ∂E/∂η = 0 at η*;
@@ -158,11 +166,12 @@ On the cutoff data it chooses 80 Ry and stops at 110 Ry.
 
 ### Phase C: verification
 Phase A tests one geometry only, so the final result is tested directly:
-- repeat the EOS once with the next cutoff of the sweep, and once with the next k-grid;
-- accept if V₀ changes by less than 0.1 % and B₀ by less than 1 %;
-- otherwise raise the parameter that failed, and repeat;
+- repeat the EOS once with the next cutoff of the sweep, and once with the next k-grid, at the same volumes;
+- accept if V₀ changes by less than 0.1 % and B₀ by less than 1 % (`verification.volume_tol`, `bulk_tol`);
+- otherwise raise the parameter that failed: the E(V) at the new values becomes the main one (reused if
+  already computed), and repeat, at most `verification.max_rounds` times (`phases._decide_round`);
 - if V₀ is more than 5 % away from the volume where phase A was done, repeat phase A at V₀
-  (the same check is done earlier, right after the vc-relax of step 3).
+  (the same check right after the vc-relax of step 3): **not implemented yet** (known limit).
 
 ### Why this order
 A full E(V) curve for every cutoff is **not** needed. Existing Au data (`Au_Interface/step_1`):
@@ -328,13 +337,15 @@ XBulk/
 │   ├── data/
 │   │   └── pw_input.yaml  # pw.x database: keys, types, defaults, values, ranges, relations (QE 7.5)
 │   ├── slurm.py         # job-array script, sbatch, sacct, scancel
-│   ├── orchestrator.py  # state.json, lock, phases, restarts, decisions, status, registry
+│   ├── orchestrator.py  # state.json, lock, inputs, submission, outputs, restarts, status, registry
+│   ├── phases.py        # the phases: which calculations, what to decide (convergence, fit, verify, final)
 │   ├── parser.py        # parse pw.x outputs (energy, pressure, volume, convergence, JOB DONE)
 │   ├── convergence.py   # convergence rule of the sweeps (pure functions)
-│   ├── eos.py           # Birch–Murnaghan fit, errors, a(V₀)
-│   └── plotting.py      # convergence plots, E(V) + fit
+│   ├── eos.py           # Birch–Murnaghan fit, errors, pressure check, shape at V₀
+│   ├── results.py       # results.json, CSV tables (from state.json)
+│   └── plotting.py      # plots (PNG + PDF): sweeps, E(V) + fit, P check, verification; STYLE
 ├── tests/
-│   ├── conftest.py          # fake cluster (SLURM + pw.x) for test_orchestrator.py and test_cli.py
+│   ├── conftest.py          # fake cluster (SLURM + a fake pw.x following a Birch–Murnaghan model)
 │   └── data/                # real pw.x outputs used by test_parser.py (origin in its README.md)
 ├── examples/
 │   ├── Au_fcc.yaml          # test input, every option explained
@@ -457,12 +468,14 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 | 5 | `qe_input.py`, `pw_keys.py`, `data/pw_input.yaml` | kinds scf, relax, vc-relax (`'all'`), vc-relax-shape (`'shape'`), atoms always free; spin settings; magnetization fix; `calculation_name`; defaults of the user's inputs (`DEFAULTS`, `RELAX_DEFAULTS`); every setting checked against the pw.x 7.5 database (name, type, values, range, relations between keys) |
 | 6a | `parser.py` | energy, pressure, volume, cell, final positions (→ crystal), run health, `guess_calculation`; tested on real outputs |
 
-### Done, not committed yet (2026-12-09)
+### Done after the first commit (2026-12-09)
 | Stage | Files | Notes |
 |---|---|---|
-| 7–8 | `convergence.py`, `slurm.py`, `orchestrator.py`, `cli.py`, `__main__.py`, `install.sh`; `cluster` section in `config.py` | cutoff and k-point phases only; command `XBulk`; jobs advance the run; restarts; log; registry. Tested on a fake cluster (`tests/conftest.py`), not yet on leonardo |
+| 7–8 | `convergence.py`, `slurm.py`, `orchestrator.py`, `cli.py`, `__main__.py`, `install.sh`; `cluster` section in `config.py` | committed (3f0c5db), on GitHub. Cutoff and k-point phases only; command `XBulk` (`run`, `status`, `log`, `stop`); jobs advance the run; restarts; log; registry. Tested on a fake cluster (`tests/conftest.py`), not yet on leonardo (postponed: login nodes in maintenance) |
+| 6b | `eos.py` | not committed. Birch–Murnaghan E(V) and P(V), fit (parabola guess + `curve_fit`, errors from the covariance), `inside`, pressure deviation from pw.x, `scaled_parameters`, `shape_at_volume` (interpolation "A"). Same result as `ase.eos`; on `Au_Interface/step_1` (100 Ry): a₀ = 7.7567 bohr, B₀ ≈ 166 GPa, B₀′ ≈ 5.8, P_fit − P_pw.x < 0.3 kbar near V₀ |
+| 9 | `phases.py`, `results.py`, `plotting.py`; `verification` section in `config.py`; `XBulk results` | not committed. vc-relax, relax, E(V) + fit + extension, verification (phase C), final vc-relax-shape / relax at V₀ (option B); results.json, CSV, plots written when the run ends or stops; `XBulk results` rewrites them (after a change of `plotting.STYLE`). Tested on the fake cluster (`tests/test_phases.py`, `test_results.py`); plots checked by eye, also on the real Au data |
 
-- Tests: 454, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
+- Tests: 495, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
   (skipped where that folder does not exist) and check the pressures quoted in section 2.
 - Example inputs: `python examples/write_test_input.py <file.yaml>` writes the whole sequence in
   `<prefix>_inputs/<n>_<step>/<calculation name>.pwi` (git-ignored); `--ecutwfc`, `--kpoints` set the
@@ -494,11 +507,9 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 - Keep one real `vc-relax` output in `tests/data`: it replaces the synthetic text in `test_parser.py`.
 
 ### Next step
-First the test run on leonardo (above). Then stage 6b: `eos.py` (Birch–Murnaghan fit), tested on synthetic
-E(V) data with known parameters plus noise, and the next phases in `orchestrator.py` (vc-relax, relax, E(V),
-fit, final relax, verification).
-Also compare P(V) = −dE/dV from the fit with the pressures printed by pw.x at each volume.
-Output of the fit: V₀, E₀, B₀ (GPa), B₀′ with errors, and the lattice parameters at V₀.
+The first run on leonardo, as soon as the login nodes are back (above), now up to "done": a small Au fcc
+run, then `Au_hex.yaml` with `initial_vc_relax` (c/a must stay √6). Then stage 10 (end-to-end validation
+against PBE literature values).
 
 ### Known limits (to fix later)
 - The pw.x database is for QE 7.5; the cluster runs 7.3/7.4: a key or value new in 7.5 passes the check
@@ -515,10 +526,21 @@ Output of the fit: V₀, E₀, B₀ (GPa), B₀′ with errors, and the lattice 
 - `parser.py` reads positions in `alat` units with the starting alat (XBulk always writes crystal).
 - Without `initial_vc_relax`, non-cubic lattices: B₀ from the fixed-shape E(V) is an upper bound of the true
   (shape-relaxed) bulk modulus (derivation in section 2, Phase B).
-- `write_test_input.py` writes the final relax at the starting structure (placeholder: the real one is at V₀).
+- `write_test_input.py` writes the final calculation at the starting structure (placeholder: the real one
+  is at V₀) and only the first round of the verification.
+- Not implemented yet: the check after the vc-relax (and on V₀) that repeats the cutoff and k-point sweeps if
+  the volume moves by more than 5 % (section 2).
+- When the verification raises the cutoff or the grid, the initial vc-relax and relax are not repeated with
+  the new values (the E(V) points and the final calculation at V₀ relax anyway).
+- The fit uses the E(V) points of one sweep; the scatter of vc-relax-shape energies (stopped at
+  `press_conv_thr`) shows in the residuals plot.
 - Calculation names do not contain positions, spin or overrides: a new input needs a new prefix.
 
 ### Decisions taken in the discussion (also written in the sections above)
+- 2026-12-09, E(V) and results: lattice parameters at V₀ from a final vc-relax 'shape' at V₀ (option B),
+  starting from the interpolated shape (A, order 2, exact volume); V₀ outside the sweep → points added on that
+  side; verification (phase C) included, with tolerances in a `verification` section; plots PNG + PDF,
+  written by the run when it ends or stops; `XBulk results` only to redraw them.
 - 2026-12-09, running on SLURM: leonardo GPU first; the jobs advance the run (no job on the serial
   partition); state in JSON; restart of pw.x after max_seconds; command `XBulk` (no venv activation),
   `XBulk status` lists every run, every action logged in `<run>/xbulk.log`.
@@ -553,6 +575,5 @@ Output of the fit: V₀, E₀, B₀ (GPa), B₀′ with errors, and the lattice 
 
 ## 10. Open decisions
 
-- Lattice parameters at V₀ after a vc-relax-shape sweep: which interpolation (polynomial order) of a, c, ... vs V.
 - Cubic crystals with `initial_vc_relax`: the shape vc-relax at each volume is useless (symmetry fixes the
   shape); use scf there to save time?

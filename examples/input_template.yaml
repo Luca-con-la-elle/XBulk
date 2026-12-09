@@ -20,8 +20,11 @@
 #   3. vc-relax                only if initial_vc_relax: true        (initial_vc_relax)
 #   4. relax                   only if initial_relax: true           (initial_relax)
 #   5. E(V) sweep              vc-relax-shape or scf at each volume  (eos)
-#   6. Birch-Murnaghan fit     V0, E0, B0, B0', lattice parameters at V0
-#   7. final relax             only if initial_relax: true, at the minimum
+#      Birch-Murnaghan fit     V0, E0, B0, B0'
+#   6. verification            E(V) again with cutoff + step and k + step  (verification)
+#   7. final calculation       at V0: vc-relax-shape if initial_vc_relax, else relax if
+#                              initial_relax -> lattice parameters at V0
+#   Results (results/ in the run folder): results.json, CSV tables, plots.
 #
 # YAML SYNTAX IN SHORT
 #   key: value              one setting. Indentation (SPACES, never tabs) puts a key
@@ -61,10 +64,12 @@
 #   <cell> holds the lattice parameters of THAT calculation (lengths in Angstrom,
 #   4 decimals; angles in degrees, 3 decimals). With cell_vectors it is
 #   V_<volume>_cell_<code>. The name is the pw.x prefix and the name of the
-#   input/output files. A calculation whose output already exists and is good
-#   will not be run again (planned: orchestrator.py).
-# Use a NEW prefix when you change anything that is not in the name (atoms,
-# spin, pseudopotentials, qe_overrides): otherwise old results would be reused.
+#   input/output files. The run itself is the folder <run_dir>/<prefix>/: its
+#   state.json says what has been done, and "XBulk run" on a run already
+#   started continues it.
+# Use a NEW prefix for a new run. XBulk refuses to continue a run whose YAML
+# has changed (results with different settings must not be mixed), except for
+# cluster, run_dir, scratch_dir, max_restarts, keep_tmp, max_extra, verification.
 prefix:
 
 
@@ -182,7 +187,7 @@ pseudos:                                 # one line per element, e.g.  Au: Au.up
 # The two sweeps of phase A (PLAN.md, section 2). Each one makes nstep + 1
 # calculations: start, start + step, ..., start + nstep * step.
 #
-# What XBulk does (planned: convergence.py): the cutoff sweep is run at the
+# What XBulk does (convergence.py, phases.py): the cutoff sweep is run at the
 # starting cell with the MIDDLE k-grid of the k-point sweep; then the k-point
 # sweep at the chosen cutoff. A point is converged when it and all the later
 # points agree within "tolerances" (energy per atom AND pressure), with at
@@ -371,7 +376,7 @@ max_extra:
 # Default:  both false. Each one can be switched on alone, or both together.
 # All their calculations use the converged cutoff and k-grid (they come after
 # the k-point sweep). Each result replaces the structure for all later
-# calculations (planned: orchestrator.py, with structure.relaxed_structure).
+# calculations (phases.py, with structure.relaxed_structure).
 #
 #   initial_vc_relax: true
 #     - step 3: one pw.x "vc-relax" with cell_dofree = 'all': shape, VOLUME and
@@ -381,6 +386,9 @@ max_extra:
 #       the volume is the one of the point, the shape (c/a, angles) and the
 #       atoms relax. So the E(V) curve is the lowest energy at each volume, and
 #       B0 is the true bulk modulus also for non-cubic crystals.
+#     - step 7: one more vc-relax 'shape' AT V0, starting from the shape
+#       interpolated from the E(V) points: its cell gives the lattice parameters
+#       at V0 (the interpolated ones are kept in results.json as a cross-check).
 #     pw.x keeps the symmetry: a hex cell stays hex.
 #   initial_vc_relax: false
 #     - no step 3; every E(V) point is an scf: shape and crystal coordinates are
@@ -390,8 +398,11 @@ max_extra:
 #   initial_relax: true
 #     - step 4: one pw.x "relax" (cell fixed, atoms move to zero forces), in the
 #       cell of the vc-relax if there was one, otherwise in your cell;
-#     - step 7: one more relax at the minimum of the fit (structure at V0).
+#     - step 7, if initial_vc_relax is false: one more relax at the minimum of
+#       the fit (starting structure scaled to V0). With initial_vc_relax the
+#       final vc-relax 'shape' already relaxes the atoms.
 #     Useful when symmetry does not fix the atoms (e.g. wurtzite).
+#   Neither: the lattice parameters at V0 are the starting ones scaled to V0.
 initial_relax:
 initial_vc_relax:
 
@@ -407,12 +418,40 @@ initial_vc_relax:
 # vc-relax). Each volume is made by scaling the three primitive vectors by the
 # same factor (V / V_start)^(1/3) (Config.volume_factors). At each volume:
 # vc-relax with cell_dofree = 'shape' if initial_vc_relax is true, else scf.
-# Then (planned: eos.py) the Birch-Murnaghan fit of E(V) gives V0, E0, the bulk
-# modulus B0 (GPa) and B0', and the lattice parameters at V0. XBulk warns if V0
-# falls outside the sampled volumes. 5 points is the minimum: the fit has 4 parameters.
+# Then the Birch-Murnaghan fit of E(V) (eos.py) gives V0, E0, the bulk modulus
+# B0 (GPa) and B0'. If V0 falls outside the sampled volumes, one more volume is
+# added on that side (same step) and the fit repeated, at most max_extra times.
+# Lattice parameters at V0: with initial_vc_relax, a last vc-relax 'shape' AT V0
+# (starting from the shape interpolated from the E(V) points); otherwise the
+# starting ones scaled to V0. 5 points is the minimum: the fit has 4 parameters.
 eos:
   n_points:
   volume_range:
+
+
+# =============================================================================
+# verification                                               OPTIONAL
+# =============================================================================
+# Syntax:   verification: {enabled: true|false, volume_tol: <percent>,
+#                          bulk_tol: <percent>, max_rounds: <integer >= 1>}
+# Default:  enabled: true, volume_tol: 0.1, bulk_tol: 1.0, max_rounds: 3
+#
+# What XBulk does (phase C, PLAN.md section 2): the cutoff and k-point sweeps
+# test one geometry only, so the final result is tested directly. After the
+# E(V) fit, the whole E(V) is repeated twice, at the same volumes:
+#   - with the next cutoff (chosen + ecutwfc.step), same k-grid;
+#   - with the next k-grid (chosen + kpoints.step), same cutoff.
+# Accepted if V0 changes by less than volume_tol % AND B0 by less than
+# bulk_tol % in both. Otherwise the parameter that failed is raised, the E(V)
+# at the new values becomes the main one (reused if already computed) and the
+# check is repeated, at most max_rounds times; then the run stops.
+# Cost: two more E(V) sweeps (2 x n_points calculations) per round.
+# enabled: false skips it (e.g. for a quick test).
+verification:
+  enabled:
+  volume_tol:
+  bulk_tol:
+  max_rounds:
 
 
 # =============================================================================

@@ -161,6 +161,19 @@ class KpointSweep:
 
 
 @dataclass(frozen=True)
+class Verification:
+    """Phase C (PLAN.md, section 2): the E(V) fit is repeated with the next
+    cutoff and with the next k-grid; the result is accepted if V0 and B0 change
+    by less than the tolerances, otherwise the parameter that failed is raised
+    and the check is repeated, at most max_rounds times. Made by load_config,
+    used by phases._decide_round."""
+    enabled: bool = True
+    volume_tol: float = 0.1        # percent: largest |V0' - V0| / V0
+    bulk_tol: float = 1.0          # percent: largest |B0' - B0| / B0
+    max_rounds: int = 3            # times a parameter may be raised
+
+
+@dataclass(frozen=True)
 class Cluster:
     """How to run pw.x with SLURM. Made by _cluster, used by slurm.job_script.
 
@@ -212,11 +225,11 @@ class Config:
     dual: float                    # ecutrho / ecutwfc; -> qe_input._settings
     energy_tol: float              # meV/atom; -> orchestrator._decide (convergence rule)
     pressure_tol: float            # kbar; -> orchestrator._decide (convergence rule)
-    eos_points: int                # number of volumes; -> EOS phase (planned)
-    volume_range: float            # 0.05 means +-5 %; -> EOS phase (planned)
-    initial_relax: bool            # relax before the E(V) sweep and at the minimum; -> orchestrator.py (planned)
+    eos_points: int                # number of volumes; -> phases.py (E(V) sweep)
+    volume_range: float            # 0.05 means +-5 %; -> phases.py (E(V) sweep)
+    initial_relax: bool            # relax before the E(V) sweep and at the minimum; -> phases.phase_list
     initial_vc_relax: bool         # vc-relax 'all' before the sweep, then vc-relax 'shape'
-                                   # at each volume; -> orchestrator.py (planned)
+                                   # at each volume; -> phases.phase_list, phases.eos_kind
     max_extra: int                 # -> orchestrator._decide (convergence.next_step)
     starting_magnetization: dict   # {} if not given; -> qe_input._set_magnetization
     qe_overrides: dict             # -> qe_input._settings
@@ -227,6 +240,7 @@ class Config:
     run_dir: Path | None = None    # parent of the run folder (default: the YAML's folder)
     scratch_dir: Path | None = None   # parent of pw.x's outdirs (default: $SCRATCH/XBulk)
     max_restarts: int = 5          # restarts of a run stopped by max_seconds
+    verification: Verification = Verification()   # phase C settings
     keep_tmp: bool = False         # keep pw.x's files in the scratch after a good run
 
     @property
@@ -250,7 +264,7 @@ class Config:
         the middle one is 1 (the starting cell itself).
         Each one is given as volume_factor to qe_input.pw_input, which scales the
         primitive vectors by volume_factor^(1/3). Used by
-        examples/write_test_input.py; by the E(V) phase (planned)."""
+        examples/write_test_input.py and phases.py (E(V) sweep)."""
         step = 2 * self.volume_range / (self.eos_points - 1)
         return [1 - self.volume_range + i * step for i in range(self.eos_points)]
 
@@ -549,6 +563,19 @@ def _cluster(data):
                    pw_command=command)
 
 
+def _verification(data):
+    """Check the optional "verification" section and return a Verification."""
+    data = _mapping(data, "verification",
+                    optional=("enabled", "volume_tol", "bulk_tol", "max_rounds"))
+    default = Verification()
+    return Verification(
+        enabled=_boolean(data.get("enabled", default.enabled), "verification.enabled"),
+        volume_tol=_number(data.get("volume_tol", default.volume_tol), "verification.volume_tol", 0),
+        bulk_tol=_number(data.get("bulk_tol", default.bulk_tol), "verification.bulk_tol", 0),
+        max_rounds=_integer(data.get("max_rounds", default.max_rounds),
+                            "verification.max_rounds", 1))
+
+
 def _folder(value, name, base):
     """A folder of the YAML: environment variables ($WORK, $SCRATCH) and ~ are
     expanded on the machine that reads the YAML (the cluster); a relative path
@@ -564,7 +591,8 @@ def _folder(value, name, base):
 
 # Top-level entries that only say WHERE and HOW the run is done: they may
 # change while a run is going on (e.g. more time), the others may not.
-OPERATIONAL = ("cluster", "run_dir", "scratch_dir", "max_restarts", "keep_tmp", "max_extra")
+OPERATIONAL = ("cluster", "run_dir", "scratch_dir", "max_restarts", "keep_tmp", "max_extra",
+               "verification")
 
 
 def _fingerprint(data):
@@ -661,7 +689,8 @@ def load_config(path):
              required=("structure", "pseudo_dir", "pseudos", "convergence", "cluster"),
              optional=("prefix", "spin", "dual", "tolerances", "eos", "initial_relax",
                        "initial_vc_relax", "max_extra", "starting_magnetization",
-                       "qe_overrides", "run_dir", "scratch_dir", "max_restarts", "keep_tmp"))
+                       "qe_overrides", "run_dir", "scratch_dir", "max_restarts", "keep_tmp",
+                       "verification"))
 
     # 2. Crystal and pseudopotentials
     structure = _structure(data["structure"])
@@ -736,6 +765,7 @@ def load_config(path):
                      else None),
         max_restarts=_integer(data.get("max_restarts", 5), "max_restarts", 0),
         keep_tmp=_boolean(data.get("keep_tmp", False), "keep_tmp"),
+        verification=_verification(data.get("verification", {})),
     )
     # 6. The relations between pw.x keys (pw_keys.check_settings) need the
     #    complete settings of each calculation, which qe_input builds from

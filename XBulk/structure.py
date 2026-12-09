@@ -3,7 +3,7 @@
 Who uses this module:
 - qe_input.pw_input and qe_input.calculation_name call build_atoms
 - examples/write_test_input.py calls build_atoms and shape_is_fixed
-- orchestrator.py (planned) calls relaxed_structure after the initial relax or vc-relax
+- phases.py calls relaxed_structure after the vc-relax, the relax and the final calculation
 """
 
 from dataclasses import replace
@@ -24,8 +24,8 @@ def build_atoms(structure, volume_factor=1.0):
     """Turn a config.Structure into an ASE Atoms object.
 
     volume_factor: the volume is multiplied by this number, the shape and the
-    crystal coordinates do not change. 1 is the user's cell. The E(V) curve
-    (planned) will use values around 1, for example 0.95 to 1.05.
+    crystal coordinates do not change. 1 is the user's cell. The E(V) sweep
+    (phases.py) uses values around 1, for example 0.95 to 1.05.
 
     qe_input.pw_input gives the result to ASE, which writes the pw.x input.
     Its cell is also given to kpoints.check_grid and shape_is_fixed.
@@ -73,7 +73,7 @@ def relaxed_structure(structure, cell, positions):
     vectors are kept as they are. The positions are always in crystal coordinates.
 
     The result replaces config.structure for all later calculations:
-    orchestrator.py (planned), after the vc-relax (step 3) and the relax (step 4).
+    phases.py, after the vc-relax and the relax; also for the final calculation at V0.
     """
     old = [symbol for symbol, _ in structure.positions]
     new = [label for label, _ in positions]

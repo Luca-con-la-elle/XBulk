@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from XBulk.config import ConfigError, LATTICE_PARAMETERS, load_config, walltime_seconds
+from XBulk.config import (ConfigError, LATTICE_PARAMETERS, Verification, load_config,
+                          walltime_seconds)
 
 # A small valid input. Each test changes a copy of it.
 BASE = {
@@ -275,3 +276,19 @@ def test_max_seconds_fits_time(load):
         d["qe_overrides"] = {"control": {"max_seconds": 6000}}
     assert load(change).cluster.time_seconds == 6540
     assert load(cluster_with(sbatch_time="01:50:00")).cluster.time_seconds == 6600
+
+
+# ------------------------------------------------------------ verification
+
+def test_verification_defaults_and_values(load):
+    assert load().verification == Verification()
+    v = load(lambda d: d.update(verification={"enabled": False, "volume_tol": 0.05})).verification
+    assert (v.enabled, v.volume_tol, v.bulk_tol, v.max_rounds) == (False, 0.05, 1.0, 3)
+
+
+@pytest.mark.parametrize("section, message", [
+    ({"volume_tol": -1}, "out of range"), ({"max_rounds": 0}, "at least 1"),
+    ({"enabled": "yes"}, "true or false"), ({"tol": 1}, "unknown")])
+def test_verification_mistakes(load, section, message):
+    with pytest.raises(ConfigError, match=message):
+        load(lambda d: d.update(verification=section))

@@ -3,6 +3,9 @@
     XBulk run run.yaml [--dry-run]      start a run, or resume a stopped one
     XBulk status [run.yaml]             all runs (one line each), or one run in detail
     XBulk log run.yaml [-n N]           the log of a run (last N lines)
+    XBulk results run.yaml              write results.json, tables and plots again
+                                        (they are written by the run itself when it
+                                        ends; this is for a new plot layout)
     XBulk stop run.yaml                 stop a run: cancel its calculations in SLURM
     XBulk advance run.yaml              used by the job scripts (slurm.job_script)
 
@@ -23,8 +26,9 @@ import sys
 from pathlib import Path
 
 from .config import ConfigError, load_config
-from .orchestrator import (LOG_FILE, BusyError, advance, register, registered_runs,
-                           run_summary, status_text, stop, who)
+from .orchestrator import (LOG_FILE, BusyError, advance, load_state, register,
+                           registered_runs, run_summary, status_text, stop, who)
+from .results import results_folder, summary_text, write_results
 from .slurm import SlurmError
 
 log = logging.getLogger("XBulk")
@@ -69,6 +73,10 @@ def parse_arguments(argv):
     show_log.add_argument("yaml", type=Path)
     show_log.add_argument("-n", type=int, default=None, help="only the last N lines")
 
+    redo = commands.add_parser("results", help="write the results and plots again "
+                                                "(after a change of the plot layout)")
+    redo.add_argument("yaml", type=Path)
+
     halt = commands.add_parser("stop", help="stop a run (cancel its calculations in SLURM)")
     halt.add_argument("yaml", type=Path)
 
@@ -99,6 +107,15 @@ def main(argv=None, run=subprocess.run):
         config = load_config(args.yaml)
         if args.command == "status":
             print(status_text(config, run))
+            return 0
+        if args.command == "results":
+            state = load_state(config.run_folder)
+            if state is None:
+                print(f"no run yet in {config.run_folder}")
+                return 0
+            paths = write_results(config, state)
+            print(summary_text(config, state))
+            print(f"{len(paths)} files in {results_folder(config)}")
             return 0
         if args.command == "log":
             path = config.run_folder / LOG_FILE
