@@ -34,6 +34,12 @@ dependencies = [
     "ase>=3.29",
 ]
 
+# Commands created by pip in the environment's bin/ folder: "XBulk ..." runs
+# XBulk.cli.main with the python of that environment, without activating it
+# (install.sh links it into ~/.local/bin, so it works from any folder).
+[project.scripts]
+XBulk = "XBulk.cli:main"
+
 # Extra groups, installed only on request: pip install -e ".[dev]"
 [project.optional-dependencies]
 dev = ["pytest>=7"]

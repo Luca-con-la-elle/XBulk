@@ -8,7 +8,11 @@
 # HOW TO USE IT
 #   python examples/write_test_input.py my_input.yaml             (writes every .pwi of the sequence)
 #   python examples/read_test_output.py run.pwo                   (reads a pw.x output)
-#   python -m XBulk submit my_input.yaml                    (planned: cli.py)
+#   XBulk run my_input.yaml --dry-run      (optional check: writes inputs and job script only)
+#   XBulk run my_input.yaml                (starts the run on SLURM, or resumes a stopped one)
+#   XBulk status [my_input.yaml]           (all runs, or this one in detail)
+#   XBulk log my_input.yaml                (what the run has done)
+#   XBulk stop my_input.yaml               (cancels its jobs; XBulk run resumes)
 #
 # THE SEQUENCE OF CALCULATIONS (PLAN.md, section 2)
 #   1. cutoff sweep            scf at your starting cell             (convergence)
@@ -217,15 +221,51 @@ convergence:
 # =============================================================================
 # cluster                                                    REQUIRED
 # =============================================================================
-# SLURM settings of every job. Read but NOT checked yet (planned: slurm.py).
-# Any key is accepted for now; the planned ones are:
+# How every pw.x job is run with SLURM (XBulk/slurm.py). The values below are
+# those of leonardo (CINECA), GPU partition, QE 7.4.1: keep them unless you
+# change project, partition or QE version.
+#
+# Each phase of the run (e.g. the cutoff sweep) is ONE job array, one task per
+# calculation. Each task:
+#   1. runs the "setup" lines,
+#   2. runs  <pw_command> -input <name>.pwi > <name>.pwo   (XBulk adds -input and >),
+#   3. writes <name>.end (pw.x's exit code),
+#   4. runs  XBulk advance <this YAML>: the last task to finish reads the
+#      results and submits the next phase. It uses the same python (virtual
+#      environment) as the "XBulk run" that started the run: nothing to set.
+#
+#   sbatch        SLURM options, one per line, written as "#SBATCH --<key>=<value>".
+#                 Use the LONG names without "--" (account, not A; partition,
+#                 not p). Values: text or integer. Write time between quotes:
+#                 YAML reads 02:00:00 without quotes as the number 7200.
+#                 XBulk sets job-name, output, error and array itself.
+#                 time: "hours:minutes:seconds" (or "days-hours:minutes:seconds"),
+#                 per calculation. max_seconds of pw.x (default 6300 s,
+#                 qe_overrides.control) must be at least 300 s shorter, so that
+#                 pw.x stops by itself and can be restarted: XBulk checks it.
+#   setup         list of shell lines before pw.x: exports, module load, ...
+#   pw_command    how to launch pw.x, WITHOUT -input and without < >.
+#                 -nk: number of pools (groups of k-points); with one GPU per
+#                 task (one MPI process) it is 1.
+# Submitting needs at least sbatch.time and pw_command. To only write inputs on
+# another machine (examples/write_test_input.py) the section may stay as it is.
 cluster:
-  partition:                             # queue name: ask your cluster
-  nodes:                                 # nodes per job, integer >= 1
-  ntasks:                                # MPI processes per job
-  walltime:                              # time limit per job, "hours:minutes:seconds" (keep the quotes)
-  modules:                               # list of modules to load before pw.x
-  pw_command:                            # how to launch pw.x; -nk: groups that share the k-points
+  sbatch:
+    account: AIFAC_S07_172                 # project to charge (CINECA budget)
+    partition: boost_usr_prod              # leonardo GPU nodes
+    time: "02:00:00"                       # per calculation; keep the quotes
+    nodes: 1
+    ntasks-per-node: 1                     # MPI processes
+    cpus-per-task: 8                       # OpenMP threads per process
+    gres: "gpu:1"                          # one GPU per calculation
+  setup:
+    - export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+    - export OMP_PLACES=cores
+    - export OMP_PROC_BIND=close
+    - module purge
+    - module load profile/chem-phys
+    - module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas
+  pw_command: "mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1"
 
 
 # =============================================================================
@@ -287,6 +327,35 @@ tolerances:
 
 # =============================================================================
 # max_extra                                                  OPTIONAL
+# =============================================================================
+# run_dir, scratch_dir, max_restarts, keep_tmp               OPTIONAL
+# =============================================================================
+# Where a run (XBulk run <this YAML>) keeps its files, and how it treats pw.x's
+# own files. Folders: environment variables ($WORK, $SCRATCH) and ~ are
+# expanded on the cluster; a relative folder starts from this YAML's folder.
+#
+# run_dir       Syntax: run_dir: <folder>        Default: the folder of this YAML
+#               The run goes to <run_dir>/<prefix>/: inputs and outputs
+#               (1_cutoff/, 2_kpoints/), job scripts and SLURM logs (jobs/),
+#               state.json (what has been decided) and xbulk.log (what happened).
+# scratch_dir   Syntax: scratch_dir: <folder>    Default: $SCRATCH/XBulk if $SCRATCH
+#               exists (leonardo), else <run folder>/tmp
+#               pw.x's outdir (wavefunctions, <name>.save) goes to
+#               <scratch_dir>/<prefix>/<phase>/.
+# max_restarts  Syntax: max_restarts: <integer >= 0>    Default: 5
+#               A calculation stopped by max_seconds is submitted again with
+#               restart_mode = 'restart' (pw.x goes on from its files in the
+#               scratch), at most this many times; then the run stops.
+# keep_tmp      Syntax: keep_tmp: true | false   Default: false
+#               false: pw.x's files of a calculation are deleted from the scratch
+#               as soon as it has ended well (only the .pwo is needed).
+#               true: they are kept (e.g. for a later nscf, bands, pdos).
+run_dir:
+scratch_dir:
+max_restarts:
+keep_tmp:
+
+
 # =============================================================================
 # Syntax:   max_extra: <integer >= 0>
 # Default:  10

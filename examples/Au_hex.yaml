@@ -32,9 +32,12 @@ convergence:
   # hex: the first two numbers must be equal (XBulk checks)
   kpoints: {start: [16, 16, 6], step: 1, nstep: 8}
 
-cluster:
-  partition: TODO
-  ntasks: 32
+cluster:                                   # leonardo GPU, as in Au_fcc.yaml
+  sbatch: {account: AIFAC_S07_172, partition: boost_usr_prod, time: "02:00:00", nodes: 1,
+           ntasks-per-node: 1, cpus-per-task: 8, gres: "gpu:1"}
+  setup: [export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK, module purge, module load profile/chem-phys,
+          module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas]
+  pw_command: "mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1"
 
 # vc-relax ('all') after the k-points, then vc-relax ('shape') at each volume
 initial_vc_relax: true

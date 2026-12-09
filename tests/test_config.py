@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from XBulk.config import ConfigError, LATTICE_PARAMETERS, load_config
+from XBulk.config import ConfigError, LATTICE_PARAMETERS, load_config, walltime_seconds
 
 # A small valid input. Each test changes a copy of it.
 BASE = {
@@ -15,7 +15,7 @@ BASE = {
     "pseudos": {"Au": "Au.upf"},
     "convergence": {"ecutwfc": {"start": 50, "step": 10, "nstep": 5},
                     "kpoints": {"start": [12, 12, 6], "step": 1, "nstep": 15}},
-    "cluster": {"ntasks": 4},
+    "cluster": {"sbatch": {"ntasks": 4}},
 }
 
 
@@ -202,4 +202,76 @@ def test_template(tmp_path):
     copy_.write_text(yaml.safe_dump(data))
     c = load_config(copy_)
     assert c.prefix == "mine" and c.structure.parameters == {"a": 2.9, "c": 4.7}
-    assert c.cluster == {} and c.qe_overrides == {} and c.max_extra == 10
+    assert c.qe_overrides == {} and c.max_extra == 10
+    # the cluster section of the template is already filled in (leonardo GPU)
+    assert c.cluster.missing_for_submit() == [] and c.cluster.time_seconds == 7200
+
+
+# ---------------------------------------------------------------- cluster section
+
+GPU = {"sbatch": {"account": "ABC", "partition": "boost_usr_prod", "time": "02:00:00",
+                  "ntasks-per-node": 1, "gres": "gpu:1"},
+       "setup": ["module purge", "module load qe"],
+       "pw_command": "mpirun -np $SLURM_NTASKS pw.x -nk 1"}
+
+
+def test_cluster_read(load):
+    c = load(lambda d: d.update(cluster=GPU)).cluster
+    assert c.sbatch["gres"] == "gpu:1" and c.setup == ("module purge", "module load qe")
+    assert c.time_seconds == 7200 and c.missing_for_submit() == []
+
+
+def test_cluster_may_be_incomplete(load):
+    """Enough to write inputs; missing_for_submit says what submitting needs."""
+    c = load(lambda d: d.update(cluster={"sbatch": {"account": "ABC"}})).cluster
+    assert c.time_seconds is None
+    assert c.missing_for_submit() == ["cluster.sbatch.time", "cluster.pw_command"]
+
+
+@pytest.mark.parametrize("text, seconds", [
+    ("02:00:00", 7200), ("30", 1800), ("30:15", 1815), ("1-12", 129600),
+    ("1-12:30", 131400), ("1-00:00:10", 86410)])
+def test_walltime_formats(text, seconds):
+    assert walltime_seconds(text) == seconds
+
+
+def cluster_with(**changes):
+    """A copy of GPU with some entries changed (sbatch entries: key sbatch_<name>)."""
+    data = copy.deepcopy(GPU)
+    for key, value in changes.items():
+        if key.startswith("sbatch_"):
+            data["sbatch"][key[len("sbatch_"):].replace("_", "-")] = value
+        else:
+            data[key] = value
+    return lambda d: d.update(cluster=data)
+
+
+@pytest.mark.parametrize("change, message", [
+    (cluster_with(sbatch_time=7200), "between quotes"),           # 02:00:00 without quotes
+    (cluster_with(sbatch_time="2 hours"), "not a SLURM time"),
+    (cluster_with(sbatch_A="ABC"), "long SLURM name"),
+    (cluster_with(sbatch_job_name="x"), "XBulk sets this"),
+    (cluster_with(sbatch_exclusive=True), "text or an integer"),
+    (cluster_with(setup="module load qe"), "list of shell lines"),
+    (cluster_with(pw_command="mpirun -np 4 pw.x -input x.pwi"), "leave out -input"),
+    (cluster_with(pw_command="pw.x < x.pwi"), "leave out -input"),
+    (cluster_with(pw_command="mpirun -np 4"), "runs pw.x"),
+    (cluster_with(modules=["qe"]), "format has changed"),          # old flat key
+    (cluster_with(python_setup=["source x"]), "unknown or not allowed"),   # python is implicit
+    (lambda d: d.update(cluster={"walltime": "01:00:00"}), "walltime -> sbatch.time"),
+    # max_seconds (default 6300 s) must leave 300 s before the time limit
+    (cluster_with(sbatch_time="01:49:00"), "max_seconds = 6300 s must be at most"),
+])
+def test_cluster_mistakes(load, change, message):
+    with pytest.raises(ConfigError, match=message):
+        load(change)
+
+
+def test_max_seconds_fits_time(load):
+    # 1:49:00 = 6540 s leaves 6240 s: too short for the default 6300 s, fine
+    # with 6000 s; 1:50:00 = 6600 s is exactly enough for 6300 s
+    def change(d):
+        cluster_with(sbatch_time="01:49:00")(d)
+        d["qe_overrides"] = {"control": {"max_seconds": 6000}}
+    assert load(change).cluster.time_seconds == 6540
+    assert load(cluster_with(sbatch_time="01:50:00")).cluster.time_seconds == 6600

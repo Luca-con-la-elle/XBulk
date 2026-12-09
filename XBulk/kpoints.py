@@ -12,7 +12,7 @@ The idea in three steps:
 Who uses this module:
 - qe_input.pw_input calls check_grid, so no input is written with a bad grid
 - structure.crystal_symmetries starts from lattice_symmetries
-- examples/write_test_input.py calls check_sweep and spacings; cli.py (planned)
+- examples/write_test_input.py calls check_sweep and spacings; orchestrator.advance
 """
 
 import itertools
@@ -118,7 +118,7 @@ def check_sweep(cell, sweep):
     """Check every grid of a config.KpointSweep.
 
     All of them, because adding a step can break a grid that was valid. Used by
-    examples/write_test_input.py; by cli.py before submitting (planned).
+    examples/write_test_input.py and orchestrator.advance, before the first submission.
     """
     for grid in sweep.grids:
         check_grid(cell, grid)

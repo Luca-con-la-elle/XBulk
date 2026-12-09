@@ -13,7 +13,7 @@ The four kinds of calculation (CALCULATIONS) and where they are used
 
 pw_input writes the text, calculation_name gives the name used as pw.x prefix
 (and, by orchestrator.py, as file and folder name). Used by
-examples/write_test_input.py; by orchestrator.py (planned).
+examples/write_test_input.py and orchestrator.py.
 """
 
 import hashlib
@@ -39,6 +39,11 @@ PW_CALCULATION = {
     "vc-relax-shape": ("vc-relax", "shape"),     # lengths and angles free, volume fixed
 }
 CALCULATIONS = tuple(PW_CALCULATION)
+
+# Seconds between max_seconds and the SLURM time limit (check_config): pw.x
+# checks max_seconds only between scf iterations and then writes its restart
+# files, which together may take a few minutes for a large system.
+TIME_MARGIN = 300
 
 # Settings used in EVERY calculation when the user says nothing.
 # config.qe_overrides can change any of them (see _settings).
@@ -85,8 +90,12 @@ RELAX_DEFAULTS = {
 }
 
 
-def _settings(config, ecutwfc, calculation, prefix):
+def _settings(config, ecutwfc, calculation, prefix, outdir="./tmp", restart=False):
     """Return the pw.x settings, grouped by namelist. Used by pw_input.
+
+    outdir:  where pw.x keeps its files (orchestrator.py: a folder in the scratch)
+    restart: True for a run stopped by max_seconds and submitted again:
+             restart_mode = 'restart', so pw.x goes on from its files in outdir
 
     Later steps win: DEFAULTS, then RELAX_DEFAULTS of this calculation (if
     any), then the user's overrides, then XBulk's own keys (which
@@ -104,8 +113,10 @@ def _settings(config, ecutwfc, calculation, prefix):
         settings[namelist].update(values)
     for namelist, values in config.qe_overrides.items():
         settings[namelist].update(values)
-    settings["control"].update(calculation=pw_calculation, prefix=prefix, outdir="./tmp",
+    settings["control"].update(calculation=pw_calculation, prefix=prefix, outdir=str(outdir),
                                pseudo_dir=str(config.pseudo_dir))
+    if restart:
+        settings["control"]["restart_mode"] = "restart"
     settings["system"].update(ecutwfc=ecutwfc, ecutrho=config.dual * ecutwfc)   # Ry
     # none: nothing; collinear: nspin = 2; noncollinear: noncolin + lspinorb
     settings["system"].update(SPIN[config.spin])
@@ -125,9 +136,21 @@ def check_config(config):
     is reported when the YAML is read, not when that step is reached.
     Called by config.load_config. The cutoff is the first of the sweep: no
     relation depends on its value (ecutrho / ecutwfc = dual is the same for all).
+
+    Also checks max_seconds against the time limit of the SLURM job
+    (cluster.sbatch.time, if given): pw.x must stop by itself, and write its
+    restart files, before SLURM kills the job; otherwise the orchestrator
+    cannot restart it (PLAN.md, section 1). TIME_MARGIN seconds are kept free.
     """
+    limit = config.cluster.time_seconds
     for calculation in CALCULATIONS:
-        _settings(config, config.ecutwfc.start, calculation, config.prefix)
+        settings = _settings(config, config.ecutwfc.start, calculation, config.prefix)
+        max_seconds = settings["control"].get("max_seconds")
+        if limit is not None and max_seconds is not None and max_seconds > limit - TIME_MARGIN:
+            raise ConfigError(
+                f"max_seconds = {max_seconds:g} s must be at most cluster.sbatch.time "
+                f"({limit} s) minus {TIME_MARGIN} s, so that pw.x stops cleanly and can be "
+                f"restarted: lower max_seconds (qe_overrides.control) or raise the time")
 
 
 def _set_magnetization(text, values):
@@ -152,7 +175,7 @@ def _set_magnetization(text, values):
 def calculation_name(config, calculation, ecutwfc, kpoints, volume_factor=1.0):
     """Name of one calculation, e.g. "Au_ecut_100_a_4.0800_k_16_16_16".
 
-    It is the pw.x prefix, and orchestrator.py (planned) will use it as the name
+    It is the pw.x prefix, and orchestrator.py uses it as the name
     of the input/output files: a calculation whose name already has a good
     output is not run again. So the name contains what changes from one
     calculation to the next in a run:
@@ -187,7 +210,8 @@ def calculation_name(config, calculation, ecutwfc, kpoints, volume_factor=1.0):
     return f"{config.prefix}_ecut_{ecutwfc:g}_{cell}_k_{grid}{suffix}"
 
 
-def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0):
+def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0, outdir="./tmp",
+             restart=False):
     """Return the text of one pw.x input file.
 
     config:        from config.load_config
@@ -195,6 +219,8 @@ def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0):
     kpoints:       (n1, n2, n3)
     calculation:   one of CALCULATIONS
     volume_factor: volume / starting volume (see structure.build_atoms)
+    outdir:        pw.x's outdir (orchestrator.py gives a folder in the scratch)
+    restart:       True to continue a run stopped by max_seconds (orchestrator.py)
     The pw.x prefix is calculation_name(...) with the same arguments.
     """
     prefix = calculation_name(config, calculation, ecutwfc, kpoints, volume_factor)
@@ -207,7 +233,7 @@ def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0):
     buffer = io.StringIO()
     write_espresso_in(
         buffer, atoms,
-        input_data=_settings(config, ecutwfc, calculation, prefix),
+        input_data=_settings(config, ecutwfc, calculation, prefix, outdir, restart),
         pseudopotentials=config.pseudos,
         kpts=kpoints, koffset=(0, 0, 0),     # no shift: the grid contains Gamma
         crystal_coordinates=True)

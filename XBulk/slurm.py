@@ -1,0 +1,181 @@
+"""Talk to SLURM: write the job script of a phase, submit it, read job states.
+
+One phase of the sequence (e.g. the cutoff sweep) is ONE job array: task i
+runs calculation number i. Each task, after pw.x, writes a marker file
+<name>.end and runs "XBulk advance": the last task to finish moves
+the run forward (orchestrator.py; PLAN.md, section 1). So no extra
+job is needed, and nothing heavy runs on the login node.
+
+Every function that calls a SLURM command takes run=subprocess.run: the tests
+pass a fake one, so SLURM is never needed to run pytest.
+
+Who uses this module: orchestrator.py: job_script, submit_job,
+job_states, cancel_jobs, is_finished. The cluster settings come from
+config.Cluster (checked by config._cluster).
+"""
+
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+# Job states (sacct) after which a job will not run any more. Any other state
+# (PENDING, RUNNING, REQUEUED, SUSPENDED, ...) means "still active".
+FINISHED_STATES = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL",
+                   "OUT_OF_MEMORY", "BOOT_FAIL", "DEADLINE", "PREEMPTED", "REVOKED"}
+
+# Seconds before a SLURM command is given up: the CLI must end quickly
+# (CLAUDE.md, "Cluster"), even if the scheduler is slow.
+TIMEOUT = 60
+
+
+class SlurmError(RuntimeError):
+    """A SLURM command failed (sbatch refused the job, sacct not found, ...).
+    Not a mistake in the YAML (that is config.ConfigError): the message
+    contains what SLURM printed."""
+
+
+def _call(command, run):
+    """Run a SLURM command, return its standard output; SlurmError if it fails.
+
+    capture_output keeps what the command prints; text=True gives str, not
+    bytes; check=False because the return code is checked here, to put
+    SLURM's own message in the error.
+    """
+    try:
+        result = run(command, capture_output=True, text=True, timeout=TIMEOUT, check=False)
+    except FileNotFoundError:
+        raise SlurmError(f"{command[0]} not found: is this a SLURM machine?") from None
+    except subprocess.TimeoutExpired:
+        raise SlurmError(f"{command[0]} did not answer within {TIMEOUT} s") from None
+    if result.returncode != 0:
+        raise SlurmError(f"{' '.join(command)} failed: {result.stderr.strip()}")
+    return result.stdout
+
+
+# --------------------------------------------------------------- job script
+
+def job_script(cluster, *, job_name, workdir, names, config_path, log_dir,
+               python=sys.executable, library_path=None):
+    """Text of the job-array script of one phase.
+
+    cluster:     config.Cluster (sbatch options, setup lines, pw_command)
+    job_name:    e.g. "Au_1_cutoff" (seen in squeue)
+    workdir:     folder of the phase, with the <name>.pwi files
+    names:       calculation names, in task order: task i runs names[i]
+    config_path: the YAML file, given to "python -m XBulk advance"
+    log_dir:     folder of the SLURM logs (%x = job name, %A = array id, %a = task)
+
+    python:      the python that runs XBulk now (default: this one). Its
+                 absolute path is written in the script, so the job uses the
+                 same virtual environment without activating it.
+    library_path: LD_LIBRARY_PATH for that python (default: the current one).
+                 A python from a module may need the module's libraries; the
+                 script's "module purge" would remove them. The value is given
+                 to the advance command only, so pw.x's environment is untouched.
+
+    Each task: setup lines, pw.x on its input, the marker <name>.end with
+    pw.x's exit code, "XBulk advance". There is no "set -e", so advance runs
+    even when pw.x fails: the orchestrator then reads the output and decides
+    (restart, failure, ...).
+    Paths and names are quoted with shlex.quote, so spaces cannot break them.
+    """
+    if library_path is None:
+        library_path = os.environ.get("LD_LIBRARY_PATH", "")
+    if not names:
+        raise ValueError("a job needs at least one calculation")
+    q = shlex.quote
+    lines = ["#!/bin/bash",
+             f"#SBATCH --job-name={job_name}",
+             f"#SBATCH --output={log_dir}/%x-%A_%a.out",
+             f"#SBATCH --error={log_dir}/%x-%A_%a.err"]
+    lines += [f"#SBATCH --{key}={value}" for key, value in cluster.sbatch.items()]
+    lines += [
+        "",
+        "# Written by XBulk (slurm.job_script). One task per calculation:",
+        "# task i (0, 1, ...) runs names[i]. Submitted with sbatch --array.",
+        "names=(" + " ".join(q(n) for n in names) + ")",
+        'name="${names[$SLURM_ARRAY_TASK_ID]}"',
+        f"cd {q(str(workdir))} || exit 1",
+        "",
+        "# --- environment of pw.x (cluster.setup)",
+        *cluster.setup,
+        "",
+        "# --- the calculation; the marker tells the orchestrator this task has ended",
+        f'{cluster.pw_command} -input "$name.pwi" > "$name.pwo"',
+        'echo $? > "$name.end"',
+        "",
+        "# --- move the run forward: only the last task to finish does something.",
+        "# Same python (and libraries) as the XBulk that submitted this job.",
+        f"LD_LIBRARY_PATH={q(library_path)} {q(str(python))} -m XBulk advance "
+        f"{q(str(config_path))}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------- SLURM commands
+
+def submit_job(script, n_tasks, run=subprocess.run):
+    """Submit a job array of n_tasks tasks (0 ... n_tasks - 1) and return its id.
+
+    --parsable makes sbatch print only "<id>" (or "<id>;<cluster>").
+    """
+    if n_tasks < 1:
+        raise ValueError("n_tasks must be at least 1")
+    output = _call(["sbatch", "--parsable", f"--array=0-{n_tasks - 1}", str(script)], run)
+    job_id = output.strip().split(";")[0]
+    if not job_id.isdigit():
+        raise SlurmError(f"sbatch gave no job id: {output!r}")
+    return job_id
+
+
+def _expand(task_list):
+    """Task numbers of a pending array line: "0-3,5%2" -> [0, 1, 2, 3, 5]
+    (%2 is the limit of tasks running together, not a task)."""
+    tasks = []
+    for part in task_list.split("%")[0].split(","):
+        first, _, last = part.partition("-")
+        tasks += range(int(first), int(last or first) + 1)
+    return tasks
+
+
+def job_states(job_ids, run=subprocess.run):
+    """State of every task of the given arrays: {"123_0": "COMPLETED", ...}.
+
+    sacct options: -j the jobs; -X one line per task (not per job step);
+    --format the two columns; --parsable2 "|" between columns, no padding;
+    --noheader no title line. Tasks still pending are printed together, as
+    "123_[0-5]": they are expanded here. A state like "CANCELLED by 1234"
+    becomes "CANCELLED". A job that sacct does not know yet (just submitted)
+    is simply missing from the result.
+    """
+    if not job_ids:
+        return {}
+    output = _call(["sacct", "-j", ",".join(job_ids), "-X", "--format=JobID,State",
+                    "--parsable2", "--noheader"], run)
+    states = {}
+    for line in output.splitlines():
+        if "|" not in line:
+            continue
+        job, state = line.split("|", 1)
+        state = state.split()[0] if state.split() else "UNKNOWN"
+        pending = re.fullmatch(r"(\d+)_\[(.+)\]", job)
+        if pending:
+            for task in _expand(pending[2]):
+                states[f"{pending[1]}_{task}"] = state
+        else:
+            states[job] = state
+    return states
+
+
+def is_finished(state):
+    """True if a job in this state will not run any more."""
+    return state in FINISHED_STATES
+
+
+def cancel_jobs(job_ids, run=subprocess.run):
+    """Cancel the given jobs (all their tasks) with scancel."""
+    if job_ids:
+        _call(["scancel", *job_ids], run)

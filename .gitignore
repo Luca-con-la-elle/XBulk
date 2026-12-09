@@ -9,3 +9,5 @@ runs/
 *.egg-info/
 build/
 examples/*_inputs/
+# run folders made by XBulk submit (--dry-run) next to the example YAMLs
+examples/*/

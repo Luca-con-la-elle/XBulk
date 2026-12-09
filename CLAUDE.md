@@ -23,8 +23,10 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 ## Where we are
 - Read "9. Status" in PLAN.md first: what is done, what to check with pw.x, the next step, known limits.
 - Update that section at the end of every session.
-- Stages 1-5 and 6a are written (config, lattice, structure, kpoints, qe_input, pw_keys, parser). Next: stage 6b, `eos.py`.
-- Nothing is committed yet: the user commits.
+- Stages 1-5 and 6a are written and committed (49b4ab0, 2026-12-09). The user commits; Claude never does.
+- Stages 7-8 for the cutoff and k-point phases are written, not committed (2026-12-09): `convergence.py`,
+  `slurm.py`, `orchestrator.py`, `cli.py`, `install.sh`. Tested on a fake cluster only.
+- Next: first test run on leonardo (PLAN.md section 9), then stage 6b `eos.py` and the next phases.
 - VSCode once undid PLAN.md to an old version (an "undo" on an open tab). If PLAN.md looks
   old (e.g. lattice names like cF or the package called qe_eos), stop and tell the user.
 
@@ -52,16 +54,19 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
   E(V) points: `vc-relax-shape` if `initial_vc_relax`, else `scf`; volumes by isotropic scaling of the primitive vectors.
 
 ## Cluster
+- leonardo (CINECA), GPU partition `boost_usr_prod`, QE 7.4.1; values in `examples/input_template.yaml`.
 - SLURM. Never run pw.x or any heavy computation on the login node.
-- The CLI commands (submit / status / collect) must finish quickly; no long polling loops.
-- Sweeps are submitted as job arrays; job state is stored in a file in the run folder.
+- The commands (`XBulk run / status / log / stop`) must finish quickly; no long polling loops.
+- Each phase is one job array; each task runs `XBulk advance` after pw.x, and the last one moves the run
+  forward (no extra job). State in `<run>/state.json`, log in `<run>/xbulk.log`, lock `<run>/lock`.
 
 ## Commands
-- Environment: `python -m venv .venv` then `.venv/bin/pip install -e ".[dev]"` (once; activate with
-  `source .venv/bin/activate`)
+- Install (once per machine): `./install.sh [python]`: venv, `pip install -e ".[dev]"`, command `XBulk` in
+  `~/.local/bin` (no activation needed). By hand: `python -m venv .venv`, `.venv/bin/pip install -e ".[dev]"`.
 - Tests: `pytest` (from the XBulk folder)
 - Example inputs: `python examples/write_test_input.py file.yaml` (whole sequence in `<prefix>_inputs/`; `--help`)
 - Read outputs: `python examples/read_test_output.py run.pwo [...]` (`--short`, `--calculation`)
 - New input: copy `examples/input_template.yaml`
 - pw.x database: edit `XBulk/data/pw_input.yaml` (format in its header), then run `pytest`
-- CLI: `python -m XBulk {submit,status,collect} config.yaml`
+- Runs: `XBulk run file.yaml [--dry-run]`, `XBulk status [file.yaml]`, `XBulk log file.yaml [-n N]`,
+  `XBulk stop file.yaml` (also `python -m XBulk ...`). --dry-run is an optional check (new run only).

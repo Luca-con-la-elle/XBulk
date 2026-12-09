@@ -1,0 +1,218 @@
+"""Tests of XBulk/orchestrator.py on a fake cluster (tests/conftest.py):
+SLURM and pw.x are played by FakeCluster, everything else is real (inputs,
+job scripts, outputs read by the parser, state.json, convergence rule)."""
+
+import os
+import time
+
+import pytest
+from conftest import converging
+
+from XBulk.config import ConfigError
+from XBulk.orchestrator import (BusyError, Lock, advance, load_state,
+                                phase_calculations, status_text, stop)
+
+
+def start(make_yaml, cluster, config_of, change=lambda d: None):
+    config = config_of(make_yaml(change))
+    advance(config, run=cluster)
+    return config
+
+
+# ------------------------------------------------------------------ whole run
+
+def test_whole_run(make_yaml, cluster, config_of):
+    """Cutoff: 50-80 Ry, then 90 and 100 added, 70 Ry chosen. K-points: 4-10,
+    then 12 added, 6x6x6 chosen. 5 job arrays in total."""
+    config = start(make_yaml, cluster, config_of)
+    cluster.run_all(config, converging)
+    state = load_state(config.run_folder)
+    assert state["phase"] == "done" and state["stop_reason"] is None
+    assert state["chosen"] == {"ecutwfc": 70.0, "kpoints": [6, 6, 6]}
+    assert [c["ecutwfc"] for c in phase_calculations(state, "cutoff")] == \
+        [50, 60, 70, 80, 90, 100]
+    # the k-point sweep runs at the chosen cutoff, the cutoff sweep at the middle grid
+    assert {c["ecutwfc"] for c in phase_calculations(state, "kpoints")} == {70.0}
+    assert {tuple(c["kpoints"]) for c in phase_calculations(state, "cutoff")} == {(8, 8, 8)}
+    assert cluster.submissions == 5
+    assert "done: ecutwfc = 70 Ry, k-points = 6x6x6" in advance(config, run=cluster)
+
+
+def test_files_of_a_run(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of)
+    inputs = sorted((config.run_folder / "1_cutoff").glob("*.pwi"))
+    assert len(inputs) == 4
+    text = inputs[0].read_text()
+    # pw.x's outdir is in the scratch folder, one per phase
+    assert f"outdir           = '{config.scratch_folder / '1_cutoff'}'" in text
+    assert "restart_mode     = 'from_scratch'" in text
+    script = (config.run_folder / "jobs" / "001_cutoff.sh").read_text()
+    assert "#SBATCH --account=ABC" in script and "-m XBulk advance" in script
+    assert str(config.source) in script
+    # every name the job will run has its input: names contain dots (a_4.0800),
+    # which once made the inputs be written as "..._a_4.pwi"
+    names = script.split("names=(")[1].split(")")[0].split()
+    assert sorted(f"{n}.pwi" for n in names) == [p.name for p in inputs]
+
+
+def test_only_the_last_task_moves_on(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of)
+    tasks = cluster.active()
+    for job_task in tasks[:-1]:
+        assert "still running" in cluster.finish(config, job_task, converging)
+    assert cluster.submissions == 1
+    cluster.finish(config, tasks[-1], converging)
+    assert cluster.submissions == 2                 # the added point 90 Ry
+
+
+def test_tasks_ending_together(make_yaml, cluster, config_of):
+    """All markers written before any advance: the second advance finds the
+    work done and must not submit again."""
+    config = start(make_yaml, cluster, config_of)
+    for job_task in cluster.active():
+        cluster.finish(config, job_task, converging, advance_now=False)
+    advance(config, from_job=True, run=cluster)
+    advance(config, from_job=True, run=cluster)
+    assert cluster.submissions == 2
+
+
+# --------------------------------------------------------------- restarts
+
+def test_restart_after_max_seconds(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of)
+    first, *others = cluster.active()
+    name = cluster.task(config, first)["name"]
+    cluster.finish(config, first, converging, kind="time")
+    for job_task in others:
+        cluster.finish(config, job_task, converging)
+    folder = config.run_folder / "1_cutoff"
+    # submitted again, alone, with restart_mode = 'restart'; the stopped part kept
+    assert cluster.submissions == 2 and len(cluster.active()) == 1
+    assert (folder / f"{name}.pwo.1").exists() and not (folder / f"{name}.pwo").exists()
+    assert "restart_mode     = 'restart'" in (folder / f"{name}.pwi").read_text()
+    assert cluster.task(config, cluster.active()[0])["restarts"] == 1
+
+
+def test_too_many_restarts(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of, lambda d: d.update(max_restarts=0))
+    first, *others = cluster.active()
+    cluster.finish(config, first, converging, kind="time")
+    for job_task in others:
+        cluster.finish(config, job_task, converging)
+    state = load_state(config.run_folder)
+    assert "max_restarts (0) reached" in state["stop_reason"]
+
+
+# ---------------------------------------------------------- failures, resume
+
+def test_failure_stops_and_submit_retries(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of)
+    first, *others = cluster.active()
+    cluster.finish(config, first, kind="error")
+    for job_task in others:
+        cluster.finish(config, job_task, converging)
+    state = load_state(config.run_folder)
+    assert "50 Ry (pw.x error" in state["stop_reason"]
+    assert cluster.submissions == 1
+    # a job does not resume a stopped run; XBulk run (by hand) does
+    assert advance(config, from_job=True, run=cluster).startswith("stopped")
+    assert "submitted" in advance(config, run=cluster)
+    assert cluster.submissions == 2
+    assert list((config.run_folder / "1_cutoff").glob("*.pwo.failed"))
+
+
+def test_task_died_without_marker(make_yaml, cluster, config_of):
+    """A task killed by SLURM never runs advance: the run waits until XBulk
+    run asks SLURM, sees the task finished, and stops on it."""
+    config = start(make_yaml, cluster, config_of)
+    first, *others = cluster.active()
+    cluster.finish(config, first, kind="nothing", marker=False, advance_now=False)
+    for job_task in others:
+        assert "still running" in cluster.finish(config, job_task, converging)
+    message = advance(config, run=cluster)
+    assert "no output" in message and message.startswith("stopped")
+
+
+def test_submit_while_running(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of)
+    assert "still queued or running" in advance(config, run=cluster)
+    assert cluster.submissions == 1
+
+
+def test_not_converged_after_max_extra(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of, lambda d: d.update(max_extra=1))
+    cluster.run_all(config, lambda calc: (50.0 * calc["index"], 0.0))   # never converges
+    state = load_state(config.run_folder)
+    assert "not converged after 1 added points" in state["stop_reason"]
+
+
+def test_stop_and_resume(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of)
+    assert stop(config, run=cluster) == "cancelled 4 calculation(s)"
+    assert ["scancel", "1000"] in cluster.commands
+    assert "stopped by the user" in load_state(config.run_folder)["stop_reason"]
+    assert "submitted job 1001" in advance(config, run=cluster)
+
+
+# ------------------------------------------------------------- YAML changes
+
+def test_changed_yaml_is_refused(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of)
+    changed = config_of(make_yaml(lambda d: d.update(tolerances={"pressure_kbar": 0.1})))
+    with pytest.raises(ConfigError, match="has changed since this run started"):
+        advance(changed, run=cluster)
+    # operational entries may change, e.g. a longer time limit
+    longer = config_of(make_yaml(lambda d: d["cluster"]["sbatch"].update(time="03:00:00")))
+    assert "still queued" in advance(longer, run=cluster)
+
+
+def test_incomplete_cluster_section(make_yaml, cluster, config_of):
+    config = config_of(make_yaml(lambda d: d["cluster"].pop("pw_command")))
+    with pytest.raises(ConfigError, match="cluster.pw_command"):
+        advance(config, run=cluster)
+
+
+def test_bad_grid_stops_before_submitting(make_yaml, cluster, config_of):
+    def change(d):
+        d["structure"] = {"bravais": "hex", "a": 2.9, "c": 4.7,
+                          "positions_crystal": [["Au", 0, 0, 0]]}
+        d["convergence"]["kpoints"] = {"start": [4, 6, 4], "step": 1, "nstep": 2}
+    config = config_of(make_yaml(change))
+    with pytest.raises(ConfigError, match="symmetry"):
+        advance(config, run=cluster)
+    assert cluster.submissions == 0
+
+
+def test_dry_run(make_yaml, cluster, config_of):
+    config = config_of(make_yaml())
+    message = advance(config, dry_run=True, run=cluster)
+    assert message.startswith("dry run: 4 inputs")
+    assert cluster.commands == [] and load_state(config.run_folder) is None
+    assert (config.run_folder / "jobs" / "001_cutoff.sh").exists()
+
+
+# --------------------------------------------------------------------- lock
+
+def test_lock_busy_and_stale(tmp_path):
+    with Lock(tmp_path):
+        with pytest.raises(BusyError):
+            with Lock(tmp_path, wait=0):
+                pass
+    # a lock left by a dead process (old modification time) is removed
+    (tmp_path / "lock").mkdir()
+    old = time.time() - 3600
+    os.utime(tmp_path / "lock", (old, old))
+    with Lock(tmp_path, wait=0):
+        assert (tmp_path / "lock").is_dir()
+    assert not (tmp_path / "lock").exists()
+
+
+# -------------------------------------------------------------------- status
+
+def test_status_text(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of)
+    text = status_text(config, run=cluster)
+    assert "phase cutoff" in text and "50 Ry" in text and "PENDING" in text
+    cluster.run_all(config, converging)
+    text = status_text(config, run=cluster)
+    assert "chosen ecutwfc: 70 Ry" in text and "chosen k-points: 6x6x6" in text

@@ -1,0 +1,129 @@
+"""The command XBulk (installed by pip from pyproject.toml, [project.scripts]).
+
+    XBulk run run.yaml [--dry-run]      start a run, or resume a stopped one
+    XBulk status [run.yaml]             all runs (one line each), or one run in detail
+    XBulk log run.yaml [-n N]           the log of a run (last N lines)
+    XBulk stop run.yaml                 stop a run: cancel its calculations in SLURM
+    XBulk advance run.yaml              used by the job scripts (slurm.job_script)
+
+Every command returns quickly (CLAUDE.md, "Cluster"): the calculations run in
+SLURM jobs, and the jobs move the run forward themselves (orchestrator.py).
+What every command does is appended to <run folder>/xbulk.log.
+
+A mistake of the user (config.ConfigError: YAML, cluster section; a SLURM
+command that fails; a run locked too long) gives a short message and exit
+code 1; anything else is a bug, and shows the full Python traceback.
+Also callable as "python -m XBulk ..." (__main__.py).
+"""
+
+import argparse
+import logging
+import subprocess
+import sys
+from pathlib import Path
+
+from .config import ConfigError, load_config
+from .orchestrator import (LOG_FILE, BusyError, advance, register, registered_runs,
+                           run_summary, status_text, stop, who)
+from .slurm import SlurmError
+
+log = logging.getLogger("XBulk")
+
+# Errors that are not bugs: short message, exit code 1
+USER_ERRORS = (ConfigError, SlurmError, BusyError, FileNotFoundError)
+
+
+def setup_logging(folder, echo):
+    """Send the messages of the logger "XBulk" to <folder>/xbulk.log (always)
+    and, with echo, to the screen. Each line: date, who (user@host or SLURM
+    task), level, message. Called once per command, after the YAML is read."""
+    log.handlers.clear()
+    log.setLevel(logging.INFO)
+    log.propagate = False                 # do not print twice through the root logger
+    folder.mkdir(parents=True, exist_ok=True)
+    to_file = logging.FileHandler(folder / LOG_FILE)
+    to_file.setFormatter(logging.Formatter(f"%(asctime)s  {who()}  %(levelname)-7s %(message)s",
+                                           "%Y-%m-%d %H:%M:%S"))
+    log.addHandler(to_file)
+    if echo:
+        to_screen = logging.StreamHandler(sys.stdout)
+        to_screen.setFormatter(logging.Formatter("%(message)s"))
+        log.addHandler(to_screen)
+
+
+def parse_arguments(argv):
+    parser = argparse.ArgumentParser(
+        prog="XBulk", description="Bulk structure optimization with Quantum ESPRESSO on SLURM.")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+
+    start = commands.add_parser("run", help="start a run, or resume a stopped one")
+    start.add_argument("yaml", type=Path)
+    start.add_argument("--dry-run", action="store_true",
+                       help="optional check, new run only: write the inputs and the job "
+                            "script of the first phase, submit nothing")
+
+    status = commands.add_parser("status", help="all runs, or one run in detail")
+    status.add_argument("yaml", type=Path, nargs="?")
+
+    show_log = commands.add_parser("log", help="the log of a run")
+    show_log.add_argument("yaml", type=Path)
+    show_log.add_argument("-n", type=int, default=None, help="only the last N lines")
+
+    halt = commands.add_parser("stop", help="stop a run (cancel its calculations in SLURM)")
+    halt.add_argument("yaml", type=Path)
+
+    # used by the job scripts: without help= it is not listed by "XBulk --help"
+    step = commands.add_parser("advance")
+    step.add_argument("yaml", type=Path)
+    return parser.parse_args(argv)
+
+
+def _status_all():
+    """XBulk status without a YAML: one line per registered run."""
+    runs = registered_runs()
+    if not runs:
+        return "no runs yet (XBulk run <file.yaml> starts one)"
+    header = f"{'prefix':<16} {'phase':<20} {'calculations':<34} folder"
+    return "\n".join([header] + [run_summary(Path(folder)) for folder in runs])
+
+
+def main(argv=None, run=subprocess.run):
+    """Entry point of the command. argv: the arguments (default: the command
+    line); run: subprocess.run, or a fake SLURM in tests/test_cli.py.
+    Returns the exit code."""
+    args = parse_arguments(argv)
+    try:
+        if args.command == "status" and args.yaml is None:
+            print(_status_all())
+            return 0
+        config = load_config(args.yaml)
+        if args.command == "status":
+            print(status_text(config, run))
+            return 0
+        if args.command == "log":
+            path = config.run_folder / LOG_FILE
+            if not path.exists():
+                print(f"no log yet: {path}")
+                return 0
+            lines = path.read_text().splitlines()
+            print("\n".join(lines[-args.n:] if args.n else lines))
+            return 0
+
+        setup_logging(config.run_folder, echo=args.command != "advance")
+        try:
+            if args.command == "stop":
+                message = stop(config, run)
+            else:
+                message = advance(config, from_job=args.command == "advance",
+                                  dry_run=getattr(args, "dry_run", False), run=run)
+                if args.command == "run" and not args.dry_run:
+                    register(config)
+        except Exception:
+            # also into the log: from a job, this is the only readable trace
+            log.exception("XBulk %s failed", args.command)
+            raise
+        print(message)
+        return 0
+    except USER_ERRORS as error:
+        print(f"XBulk: error: {error}", file=sys.stderr)
+        return 1

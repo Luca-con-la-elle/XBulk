@@ -4,7 +4,7 @@ Flow: load_config (bottom of the file) reads the YAML, calls one function per
 section, and puts everything in a Config object.
 
 Who uses this module:
-- examples/write_test_input.py calls load_config; cli.py will too (planned)
+- examples/write_test_input.py and cli.py call load_config
 - structure.py reads Config.structure; qe_input.py reads most of Config
 - kpoints.py reads KpointSweep
 - structure.py, kpoints.py and qe_input.py raise ConfigError for their own checks
@@ -17,6 +17,9 @@ given: an optional one gets its default, a required one is reported as missing.
 This is what makes examples/input_template.yaml usable (see _mapping).
 """
 
+import hashlib
+import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -77,6 +80,16 @@ DEFAULT_SPIN = "noncollinear"       # used by load_config when "spin" is not giv
 # or Cartesian coordinates in Angstrom (converted by structure.build_atoms).
 POSITION_KEYS = {"positions_crystal": "crystal", "positions_angstrom": "angstrom"}
 
+# SLURM options that XBulk writes itself in every job script (slurm.job_script)
+# or on the sbatch command line (slurm.submit_job): not allowed in cluster.sbatch.
+SBATCH_RESERVED = {"job-name", "output", "error", "array", "parsable", "chdir", "wrap",
+                   "dependency"}
+
+# The old, flat keys of the cluster section (before slurm.py), with where they go now
+OLD_CLUSTER_KEYS = {"partition": "sbatch.partition", "nodes": "sbatch.nodes",
+                    "ntasks": "sbatch.ntasks", "walltime": "sbatch.time",
+                    "modules": "setup (as 'module load ...' lines)"}
+
 # pw.x namelists (the "&..." blocks) that qe_overrides may contain.
 # qe_input._settings handles the same five; data/pw_input.yaml lists their keys.
 NAMELISTS = ("control", "system", "electrons", "ions", "cell")
@@ -86,7 +99,7 @@ class ConfigError(ValueError):
     """The input contains a mistake.
 
     Raised here, in structure.build_atoms and in kpoints.check_grid. Having our
-    own error class lets cli.py (planned) show a short message for user mistakes
+    own error class lets cli.py show a short message for user mistakes
     and keep the full error report for real bugs.
     """
 
@@ -117,14 +130,14 @@ class CutoffSweep:
     nstep: int
 
     def value(self, i):
-        """Cutoff number i. i may be larger than nstep: convergence.py (planned)
+        """Cutoff number i. i may be larger than nstep: orchestrator.py
         will use this to add points when the sweep has not converged."""
         return self.start + i * self.step
 
     @property                      # lets us write sweep.values without ()
     def values(self):
         """The nstep + 1 cutoffs of the initial sweep.
-        Used by examples/write_test_input.py; convergence.py (planned)."""
+        Used by examples/write_test_input.py and orchestrator.py."""
         return [self.value(i) for i in range(self.nstep + 1)]
 
 
@@ -148,6 +161,44 @@ class KpointSweep:
 
 
 @dataclass(frozen=True)
+class Cluster:
+    """How to run pw.x with SLURM. Made by _cluster, used by slurm.job_script.
+
+    Every field may be empty: the YAML can be loaded on a machine without
+    SLURM (e.g. by examples/write_test_input.py); missing_for_submit says what
+    is still needed before a job can be submitted (orchestrator._submit).
+    """
+    sbatch: dict = None            # option (long name, no "--") -> value, e.g. {"time": "02:00:00"}
+    setup: tuple = ()              # shell lines run before pw.x (modules, exports)
+    pw_command: str | None = None  # e.g. "mpirun -np $SLURM_NTASKS pw.x -nk 1" (no -input, no >)
+
+    def __post_init__(self):
+        # a dict cannot be a default value of a dataclass field (it would be
+        # shared by every Cluster): None becomes a new empty dict here.
+        # object.__setattr__ is needed because the dataclass is frozen.
+        if self.sbatch is None:
+            object.__setattr__(self, "sbatch", {})
+
+    @property
+    def time_seconds(self):
+        """The time limit of a job (sbatch "time") in seconds, or None if not
+        given. Used by qe_input.check_config (max_seconds must be shorter)."""
+        if "time" not in self.sbatch:
+            return None
+        return walltime_seconds(self.sbatch["time"])
+
+    def missing_for_submit(self):
+        """What must still be given before submitting a job: [] if nothing.
+        Used by orchestrator._submit before calling slurm.submit_job."""
+        missing = []
+        if "time" not in self.sbatch:
+            missing.append("cluster.sbatch.time")
+        if not self.pw_command:
+            missing.append("cluster.pw_command")
+        return missing
+
+
+@dataclass(frozen=True)
 class Config:
     """The whole checked input: the result of load_config."""
     structure: Structure           # -> structure.build_atoms
@@ -155,20 +206,42 @@ class Config:
     spin: str                      # key of SPIN; -> qe_input._settings
     pseudo_dir: Path               # -> qe_input._settings
     pseudos: dict                  # element -> file name; -> qe_input.pw_input
-    ecutwfc: CutoffSweep           # -> write_test_input.py; convergence.py (planned)
-    kpoints: KpointSweep           # -> kpoints.check_sweep; convergence.py (planned)
-    cluster: dict                  # -> slurm.py (planned)
+    ecutwfc: CutoffSweep           # -> write_test_input.py; orchestrator.py
+    kpoints: KpointSweep           # -> kpoints.check_sweep; orchestrator.py
+    cluster: Cluster               # -> slurm.job_script; qe_input.check_config (time)
     dual: float                    # ecutrho / ecutwfc; -> qe_input._settings
-    energy_tol: float              # meV/atom; -> convergence.py (planned)
-    pressure_tol: float            # kbar; -> convergence.py (planned)
+    energy_tol: float              # meV/atom; -> orchestrator._decide (convergence rule)
+    pressure_tol: float            # kbar; -> orchestrator._decide (convergence rule)
     eos_points: int                # number of volumes; -> EOS phase (planned)
     volume_range: float            # 0.05 means +-5 %; -> EOS phase (planned)
     initial_relax: bool            # relax before the E(V) sweep and at the minimum; -> orchestrator.py (planned)
     initial_vc_relax: bool         # vc-relax 'all' before the sweep, then vc-relax 'shape'
                                    # at each volume; -> orchestrator.py (planned)
-    max_extra: int                 # -> convergence.py (planned)
+    max_extra: int                 # -> orchestrator._decide (convergence.next_step)
     starting_magnetization: dict   # {} if not given; -> qe_input._set_magnetization
     qe_overrides: dict             # -> qe_input._settings
+    # Where and how a run is done (orchestrator.py). Defaults, so that a
+    # Config made by hand in the tests needs none of them.
+    source: Path | None = None     # the YAML file; given to "XBulk advance" in the job scripts
+    fingerprint: str = ""          # hash of the physics of the YAML (load_config, _fingerprint)
+    run_dir: Path | None = None    # parent of the run folder (default: the YAML's folder)
+    scratch_dir: Path | None = None   # parent of pw.x's outdirs (default: $SCRATCH/XBulk)
+    max_restarts: int = 5          # restarts of a run stopped by max_seconds
+    keep_tmp: bool = False         # keep pw.x's files in the scratch after a good run
+
+    @property
+    def run_folder(self):
+        """<run_dir>/<prefix>: inputs, outputs, state.json, xbulk.log, jobs/.
+        Used by orchestrator.py and cli.py."""
+        return (self.run_dir or Path.cwd()) / self.prefix
+
+    @property
+    def scratch_folder(self):
+        """<scratch_dir>/<prefix>, or <run folder>/tmp without a scratch_dir:
+        parent of pw.x's outdir of every phase. Used by orchestrator.py."""
+        if self.scratch_dir is None:
+            return self.run_folder / "tmp"
+        return self.scratch_dir / self.prefix
 
     @property
     def volume_factors(self):
@@ -382,6 +455,129 @@ def _prefix(value):
     return value
 
 
+def walltime_seconds(text):
+    """Seconds of a SLURM time limit, written in one of the SLURM formats:
+    "minutes", "minutes:seconds", "hours:minutes:seconds", "days-hours",
+    "days-hours:minutes", "days-hours:minutes:seconds".
+
+    Only text is accepted: YAML reads 02:00:00 WITHOUT quotes as the number 7200
+    (base-60 notation of YAML 1.1), and SLURM would read 7200 as minutes.
+    Used by _cluster (check) and Cluster.time_seconds.
+    """
+    if not isinstance(text, str):
+        raise ConfigError(f"cluster.sbatch.time: write it between quotes, e.g. \"02:00:00\" "
+                          f"(got {text!r})")
+    # (?:(\d+)-)? : optional "days-"; then 1 to 3 numbers separated by ":"
+    match = re.fullmatch(r"(?:(\d+)-)?(\d+)(?::(\d+))?(?::(\d+))?", text.strip())
+    if match is None:
+        raise ConfigError(f"cluster.sbatch.time: {text!r} is not a SLURM time "
+                          "(e.g. \"02:00:00\" or \"1-12:00:00\")")
+    days, *parts = match.groups()
+    numbers = [int(x) for x in parts if x is not None]
+    if days is not None:
+        # days-hours[:minutes[:seconds]]
+        numbers += [0] * (3 - len(numbers))
+        hours, minutes, seconds = numbers
+        hours += 24 * int(days)
+    elif len(numbers) == 3:
+        hours, minutes, seconds = numbers
+    else:
+        # minutes or minutes:seconds
+        hours, (minutes, seconds) = 0, (numbers + [0])[:2]
+    total = 3600 * hours + 60 * minutes + seconds
+    if total <= 0:
+        raise ConfigError(f"cluster.sbatch.time: {text!r} is zero")
+    return total
+
+
+def _lines(value, name):
+    """A list of shell lines (cluster.setup) -> tuple."""
+    if value is None:
+        return ()
+    if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+        raise ConfigError(f"{name}: expected a list of shell lines, e.g. [\"module load ...\"]")
+    return tuple(value)
+
+
+def _cluster(data):
+    """Check the "cluster" section and return a Cluster.
+
+    Only the shape is checked here (types, names, time format); whether
+    everything needed to submit is there is Cluster.missing_for_submit, so
+    that a YAML without cluster details can still be used to write inputs.
+    The result goes to slurm.job_script, called by orchestrator._submit.
+    """
+    if not isinstance(data, dict):
+        raise ConfigError("cluster: expected a set of 'key: value' lines")
+    data = {k: v for k, v in data.items() if v is not None}
+    old = [k for k in data if k in OLD_CLUSTER_KEYS]
+    if old:
+        moves = "; ".join(f"{k} -> {OLD_CLUSTER_KEYS[k]}" for k in old)
+        raise ConfigError(f"cluster: the format has changed ({moves}); "
+                          "see examples/input_template.yaml")
+    # No python settings: the job scripts call the same python that runs XBulk
+    # (slurm.job_script), so the virtual environment is never activated by hand
+    data = _mapping(data, "cluster", optional=("sbatch", "setup", "pw_command"))
+
+    sbatch = _mapping(data.get("sbatch", {}), "cluster.sbatch",
+                      optional=tuple(data.get("sbatch") or ()))
+    for key, value in sbatch.items():
+        name = f"cluster.sbatch.{key}"
+        # long option names only: "account", "ntasks-per-node" (letters, digits, -)
+        if not isinstance(key, str) or not re.fullmatch(r"[a-z][a-z0-9-]*[a-z0-9]", key):
+            raise ConfigError(f"{name}: use the long SLURM name without '--', with '-' "
+                              "between words (e.g. account, not A; ntasks-per-node, not "
+                              "ntasks_per_node)")
+        if key in SBATCH_RESERVED:
+            raise ConfigError(f"{name}: XBulk sets this itself")
+        if isinstance(value, bool) or not isinstance(value, (str, int)):
+            raise ConfigError(f"{name}: expected a text or an integer, got {value!r}")
+    if "time" in sbatch:
+        walltime_seconds(sbatch["time"])               # raises if the format is wrong
+
+    command = data.get("pw_command")
+    if command is not None:
+        if not isinstance(command, str) or "pw.x" not in command:
+            raise ConfigError("cluster.pw_command: expected the command that runs pw.x, "
+                              "e.g. \"mpirun -np $SLURM_NTASKS pw.x -nk 1\"")
+        # XBulk adds "-input <name>.pwi > <name>.pwo" itself (slurm.job_script)
+        if re.search(r"(^|\s)-(i|in|inp|input)(\s|$)|[<>]", command):
+            raise ConfigError("cluster.pw_command: leave out -input and the redirections "
+                              "(< >): XBulk adds them for each calculation")
+
+    return Cluster(sbatch=dict(sbatch), setup=_lines(data.get("setup"), "cluster.setup"),
+                   pw_command=command)
+
+
+def _folder(value, name, base):
+    """A folder of the YAML: environment variables ($WORK, $SCRATCH) and ~ are
+    expanded on the machine that reads the YAML (the cluster); a relative path
+    starts from the YAML's folder (base). Used for run_dir and scratch_dir."""
+    if not isinstance(value, str):
+        raise ConfigError(f"{name}: expected a folder name")
+    expanded = os.path.expanduser(os.path.expandvars(value))
+    if "$" in expanded:
+        raise ConfigError(f"{name}: {value!r} uses an environment variable that is not "
+                          "defined on this machine")
+    return (base / expanded).resolve()
+
+
+# Top-level entries that only say WHERE and HOW the run is done: they may
+# change while a run is going on (e.g. more time), the others may not.
+OPERATIONAL = ("cluster", "run_dir", "scratch_dir", "max_restarts", "keep_tmp", "max_extra")
+
+
+def _fingerprint(data):
+    """Short hash of the YAML without OPERATIONAL entries. orchestrator.py
+    stores it when a run starts and stops if it changes: results computed
+    with other settings must not be mixed (PLAN.md, section 5: a new input
+    needs a new prefix). json.dumps with sort_keys gives the same text for
+    the same content, whatever the order of the lines in the YAML."""
+    physics = {k: v for k, v in data.items() if k not in OPERATIONAL}
+    text = json.dumps(physics, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
 def _overrides(data):
     """Check "qe_overrides": free pw.x settings, grouped by namelist.
 
@@ -450,7 +646,7 @@ def load_config(path):
     """Read a YAML file and return a checked Config.
 
     This is the entry point of the module: examples/write_test_input.py calls it,
-    and cli.py will (planned). The k-point symmetry is not checked here, because
+    and cli.py too. The k-point symmetry is not checked here, because
     it needs the cell: see kpoints.check_sweep.
     """
     path = Path(path).resolve()
@@ -465,7 +661,7 @@ def load_config(path):
              required=("structure", "pseudo_dir", "pseudos", "convergence", "cluster"),
              optional=("prefix", "spin", "dual", "tolerances", "eos", "initial_relax",
                        "initial_vc_relax", "max_extra", "starting_magnetization",
-                       "qe_overrides"))
+                       "qe_overrides", "run_dir", "scratch_dir", "max_restarts", "keep_tmp"))
 
     # 2. Crystal and pseudopotentials
     structure = _structure(data["structure"])
@@ -516,9 +712,7 @@ def load_config(path):
         pseudos=pseudos,
         ecutwfc=cutoff,
         kpoints=kpoints,
-        # Any key is accepted for now: slurm.py (planned) will check them
-        cluster=_mapping(data["cluster"], "cluster",
-                         optional=tuple(data["cluster"] if isinstance(data["cluster"], dict) else ())),
+        cluster=_cluster(data["cluster"]),
         dual=dual,
         energy_tol=_number(tol.get("energy_meV_atom", 1.0), "energy_meV_atom", 0),
         pressure_tol=_number(tol.get("pressure_kbar", 0.5), "pressure_kbar", 0),
@@ -531,6 +725,17 @@ def load_config(path):
         starting_magnetization=_magnetization(
             data.get("starting_magnetization", {}), elements, spin, overrides.get("system", {})),
         qe_overrides=overrides,
+        source=path,
+        fingerprint=_fingerprint(data),
+        run_dir=_folder(data.get("run_dir", "."), "run_dir", path.parent),
+        # default: $SCRATCH/XBulk where $SCRATCH exists (leonardo), else None
+        # (Config.scratch_folder then uses the run folder)
+        scratch_dir=(_folder(data["scratch_dir"], "scratch_dir", path.parent)
+                     if "scratch_dir" in data
+                     else Path(os.environ["SCRATCH"]) / "XBulk" if os.environ.get("SCRATCH")
+                     else None),
+        max_restarts=_integer(data.get("max_restarts", 5), "max_restarts", 0),
+        keep_tmp=_boolean(data.get("keep_tmp", False), "keep_tmp"),
     )
     # 6. The relations between pw.x keys (pw_keys.check_settings) need the
     #    complete settings of each calculation, which qe_input builds from

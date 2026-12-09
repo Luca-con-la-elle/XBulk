@@ -16,13 +16,28 @@ All DFT calculations run on a SLURM cluster.
 
 - Scheduler: **SLURM**. No calculation may run on the login node: every `pw.x` run goes through `sbatch`.
 - The Python driver runs on the login node **only for short operations** (writing inputs, calling `sbatch`/`sacct`, parsing). No long polling loops.
-- Hence the CLI is made of commands that finish immediately:
-  - `submit`: prepares and submits the **next phase** (initial relax if requested → cutoff → kpoints → eos → verify), saves the job IDs and exits
-  - `status`: reads the job state with `sacct` and updates the state file
-  - `collect`: parses the outputs, chooses the converged value (or prepares one more point), writes results (CSV/JSON) and plots
-- The state (current phase, jobs, chosen values) lives in a file inside the run folder (JSON or SQLite), never only in memory. Everything can be restarted, and finished calculations are skipped.
-- Sweeps (cutoff, k-points, volumes) are submitted as **job arrays** (`sbatch --array=0-N`), where each task picks its input from `$SLURM_ARRAY_TASK_ID`.
-- Optional: an analysis job chained with `--dependency=afterok:<jobid>`, so the fit also runs inside SLURM.
+- XBulk is a command (`XBulk`, installed by `install.sh` in `~/.local/bin`; no venv to activate). Commands
+  finish immediately (`cli.py`):
+  - `XBulk run file.yaml [--dry-run]`: starts a run, or resumes a stopped one (failed calculations run again,
+    the rule is applied again). `--dry-run` is an optional check (new run only: inputs and job script, no sbatch);
+  - `XBulk status [file.yaml]`: all runs (registry `~/.xbulk/runs.json`), or one run in detail (table, SLURM
+    state, last log lines);
+  - `XBulk log file.yaml [-n N]`, `XBulk stop file.yaml` (cancels the jobs; `XBulk run` resumes);
+  - `XBulk advance file.yaml`: run by the jobs themselves (hidden from the help).
+- **The jobs move the run forward** (decision of 2026-12-09, no extra job on another partition): each phase
+  is one **job array** (`sbatch --array=0-N`; task i runs calculation i). Each task, after pw.x, writes
+  `<name>.end` and runs `XBulk advance` with the same python (absolute path, same `LD_LIBRARY_PATH`) as the
+  `XBulk run` that started the run. Only the last task to finish (all markers present) acts: it reads the
+  outputs, restarts the runs stopped by `max_seconds` (`restart_mode='restart'`, at most `max_restarts`),
+  applies the convergence rule (one more point, or the next phase) and submits. A task that dies without a
+  marker (walltime, node failure) is found by `XBulk run`, which asks `sacct`.
+- **Lock**: a folder `<run>/lock` made with `os.mkdir` (atomic also on GPFS/Lustre); whoever finds it waits,
+  a lock older than 15 min is removed. Each task writes its marker before taking the lock, so the last one
+  always sees every marker.
+- The state lives in `<run>/state.json` (JSON, written atomically), never only in memory, with a hash of the
+  YAML: if the physics of the YAML changes, XBulk stops (new prefix needed); `cluster`, `run_dir`,
+  `scratch_dir`, `max_restarts`, `keep_tmp`, `max_extra` may change. Every action goes to `<run>/xbulk.log`.
+- `sbatch` must work from the compute nodes (to be checked on leonardo).
 - Code is developed locally, pushed to a private git remote, and pulled on the cluster (`git pull`).
 
 ---
@@ -82,7 +97,7 @@ Each sweep is given as a start, a step size and a number of steps (section 4). `
 
 Take the first point that satisfies this.
 
-**If no point is converged:** `collect` adds **one** point to the sweep, and the next `submit` runs it.
+**If no point is converged:** **one** point is added to the sweep and submitted (`orchestrator._decide`).
 Repeat until the rule is satisfied. `max_extra` (default 10) stops a sweep that never converges.
 
 Pressure is the more useful test, because the EOS minimum depends on dE/dV.
@@ -302,8 +317,8 @@ essential parameters → cell → `Atoms` → `ase.io.espresso.write_espresso_in
 XBulk/
 ├── XBulk/
 │   ├── __init__.py
-│   ├── __main__.py      # python -m XBulk {submit,status,collect} config.yaml
-│   ├── cli.py           # command-line interface
+│   ├── __main__.py      # python -m XBulk ... = the command XBulk
+│   ├── cli.py           # the command XBulk: run, status, log, stop, advance; logging
 │   ├── config.py        # load and validate the YAML input, defaults
 │   ├── lattice.py       # parameters → primitive vectors; volume; scaling
 │   ├── structure.py     # cell + species + positions → ASE Atoms; volume scaling; crystal symmetry
@@ -312,13 +327,14 @@ XBulk/
 │   ├── pw_keys.py       # checks pw.x settings against data/pw_input.yaml (entries and relations)
 │   ├── data/
 │   │   └── pw_input.yaml  # pw.x database: keys, types, defaults, values, ranges, relations (QE 7.5)
-│   ├── slurm.py         # sbatch (also arrays, dependencies), sacct; job script templates
-│   ├── orchestrator.py  # run folders, state file, phases, skip finished jobs
+│   ├── slurm.py         # job-array script, sbatch, sacct, scancel
+│   ├── orchestrator.py  # state.json, lock, phases, restarts, decisions, status, registry
 │   ├── parser.py        # parse pw.x outputs (energy, pressure, volume, convergence, JOB DONE)
-│   ├── convergence.py   # sweeps, convergence rule, verification
+│   ├── convergence.py   # convergence rule of the sweeps (pure functions)
 │   ├── eos.py           # Birch–Murnaghan fit, errors, a(V₀)
 │   └── plotting.py      # convergence plots, E(V) + fit
 ├── tests/
+│   ├── conftest.py          # fake cluster (SLURM + pw.x) for test_orchestrator.py and test_cli.py
 │   └── data/                # real pw.x outputs used by test_parser.py (origin in its README.md)
 ├── examples/
 │   ├── Au_fcc.yaml          # test input, every option explained
@@ -326,7 +342,7 @@ XBulk/
 │   ├── input_template.yaml  # the same entries as Au_fcc.yaml, empty: copy and fill in
 │   ├── write_test_input.py  # any YAML → the whole sequence of .pwi files, one folder per step
 │   └── read_test_output.py  # any .pwo → what the parser reads (options: --help)
-├── runs/                # calculation outputs (git-ignored)
+├── install.sh           # venv + "XBulk" command in ~/.local/bin (once per machine)
 ├── CLAUDE.md
 ├── PLAN.md
 ├── .gitignore
@@ -361,13 +377,12 @@ convergence:
   ecutwfc: {start: 50, step: 10, nstep: 5}         # Ry: 50, 60, ..., 100
   kpoints: {start: [12, 12, 12], step: 1, nstep: 8}   # 12 12 12, 13 13 13, ..., 20 20 20
 
-cluster:
-  partition: ...
-  nodes: 1
-  ntasks: 32
-  walltime: "01:00:00"
-  modules: [quantum-espresso/7.3]
-  pw_command: "srun pw.x -nk 4"
+cluster:                       # leonardo GPU (values of examples/input_template.yaml)
+  sbatch: {account: AIFAC_S07_172, partition: boost_usr_prod, time: "02:00:00", nodes: 1,
+           ntasks-per-node: 1, cpus-per-task: 8, gres: "gpu:1"}
+  setup: [module purge, module load profile/chem-phys,
+          module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas]
+  pw_command: "mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1"
 
 # Optional, with defaults:
 # prefix: Au                   # default: the YAML file name
@@ -377,6 +392,10 @@ cluster:
 # initial_relax: false         # true: relax the atoms once, before the sweeps
 # initial_vc_relax: false      # true: vc-relax 'all' after the k-points, vc-relax 'shape' at each volume
 # max_extra: 10                # most points that can be added to one sweep
+# run_dir: .                   # the run goes to <run_dir>/<prefix>/ (default: the YAML's folder)
+# scratch_dir: $SCRATCH/XBulk  # pw.x's outdir: <scratch_dir>/<prefix>/<phase> (default if $SCRATCH exists)
+# max_restarts: 5              # restarts of a run stopped by max_seconds
+# keep_tmp: false              # keep pw.x's files in the scratch after a good run
 # eos: {n_points: 9, volume_range: 0.05}   # ±5 %
 
 # Optional, no default: needed if spin = collinear
@@ -428,7 +447,7 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 
 ## 9. Status (last update: 2026-12-09)
 
-### Done (not committed yet: the git repository has no commits)
+### Done (committed: 49b4ab0, 2026-12-09)
 | Stage | Files | Notes |
 |---|---|---|
 | 1 | CLAUDE.md, PLAN.md, `.gitignore`, `pyproject.toml`, `.venv` | `pip install -e ".[dev]"` in `.venv` (ASE 3.30 installed there: tests pass) |
@@ -438,18 +457,29 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 | 5 | `qe_input.py`, `pw_keys.py`, `data/pw_input.yaml` | kinds scf, relax, vc-relax (`'all'`), vc-relax-shape (`'shape'`), atoms always free; spin settings; magnetization fix; `calculation_name`; defaults of the user's inputs (`DEFAULTS`, `RELAX_DEFAULTS`); every setting checked against the pw.x 7.5 database (name, type, values, range, relations between keys) |
 | 6a | `parser.py` | energy, pressure, volume, cell, final positions (→ crystal), run health, `guess_calculation`; tested on real outputs |
 
-- Tests: 375, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
+### Done, not committed yet (2026-12-09)
+| Stage | Files | Notes |
+|---|---|---|
+| 7–8 | `convergence.py`, `slurm.py`, `orchestrator.py`, `cli.py`, `__main__.py`, `install.sh`; `cluster` section in `config.py` | cutoff and k-point phases only; command `XBulk`; jobs advance the run; restarts; log; registry. Tested on a fake cluster (`tests/conftest.py`), not yet on leonardo |
+
+- Tests: 454, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
   (skipped where that folder does not exist) and check the pressures quoted in section 2.
 - Example inputs: `python examples/write_test_input.py <file.yaml>` writes the whole sequence in
   `<prefix>_inputs/<n>_<step>/<calculation name>.pwi` (git-ignored); `--ecutwfc`, `--kpoints` set the
   "converged" values, `--outdir` the folder. Results of earlier steps are replaced by the starting structure.
 - Outputs: `python examples/read_test_output.py run.pwo [...] [--short] [--calculation KIND]`.
-- Template: `examples/input_template.yaml` (empty entries; a test fills it in and loads it).
+- Template: `examples/input_template.yaml` (empty entries, cluster section filled for leonardo; a test fills
+  it in and loads it).
 - The `scf` input matches the hand-written one in `Au_Interface/step_1`, apart from cell format
   (`ibrav = 0`), `prefix`, `outdir`, `pseudo_dir` and `verbosity` (QE default). Since 2026-12-09 the
   defaults are those of the user's inputs (section 7): gauss smearing, D3, local-TF mixing, spin noncollinear.
 
 ### To check with pw.x (on the cluster)
+- **First run of XBulk on leonardo** (stages 7–8): `./install.sh` with a python module (>= 3.10) and
+  `XBulk --help` in a new shell; a tiny Au run (cutoff 30–60 Ry, k 6–12, short time): `XBulk run --dry-run`,
+  then `XBulk run`, `XBulk status` until "done". Check: the last task of the cutoff submits the k-point phase
+  (sbatch from a compute node; the python of the venv works after `module purge`); a run with
+  `max_seconds: 60` restarts from pw.x's files (`disk_io = 'low'`); the scratch is cleaned after good runs.
 - `Au_hex_inputs/3_vc-relax`: c/a must stay √6 (it is fcc gold). Stronger: start from a wrong c/a
   (e.g. `c: 7.0`): it must go back to √6, and V/atom to the fcc value. Then check that
   `structure.relaxed_structure` on the parsed output gives a, c with c/a = √6.
@@ -464,7 +494,9 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 - Keep one real `vc-relax` output in `tests/data`: it replaces the synthetic text in `test_parser.py`.
 
 ### Next step
-Stage 6b: `eos.py` (Birch–Murnaghan fit), tested on synthetic E(V) data with known parameters plus noise.
+First the test run on leonardo (above). Then stage 6b: `eos.py` (Birch–Murnaghan fit), tested on synthetic
+E(V) data with known parameters plus noise, and the next phases in `orchestrator.py` (vc-relax, relax, E(V),
+fit, final relax, verification).
 Also compare P(V) = −dE/dV from the fit with the pressures printed by pw.x at each volume.
 Output of the fit: V₀, E₀, B₀ (GPa), B₀′ with errors, and the lattice parameters at V₀.
 
@@ -487,6 +519,9 @@ Output of the fit: V₀, E₀, B₀ (GPa), B₀′ with errors, and the lattice 
 - Calculation names do not contain positions, spin or overrides: a new input needs a new prefix.
 
 ### Decisions taken in the discussion (also written in the sections above)
+- 2026-12-09, running on SLURM: leonardo GPU first; the jobs advance the run (no job on the serial
+  partition); state in JSON; restart of pw.x after max_seconds; command `XBulk` (no venv activation),
+  `XBulk status` lists every run, every action logged in `<run>/xbulk.log`.
 - Order: cutoff → k-points → E(V) → verification. A full E(V) for every cutoff is not needed
   (Au data in section 2).
 - Convergence: a point is converged when it and all later points agree within the tolerances, with
@@ -518,7 +553,6 @@ Output of the fit: V₀, E₀, B₀ (GPa), B₀′ with errors, and the lattice 
 
 ## 10. Open decisions
 
-- State file format: JSON or SQLite (section 1).
 - Lattice parameters at V₀ after a vc-relax-shape sweep: which interpolation (polynomial order) of a, c, ... vs V.
 - Cubic crystals with `initial_vc_relax`: the shape vc-relax at each volume is useless (symmetry fixes the
   shape); use scf there to save time?
