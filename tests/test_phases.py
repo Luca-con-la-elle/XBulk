@@ -9,10 +9,10 @@ from conftest import Model, converging
 
 from XBulk.lattice import parameters_from_vectors, primitive_vectors
 from XBulk.orchestrator import advance, load_state, status_text
-from XBulk.phases import (describe, phase_folder, phase_list, structure_from_dict,
-                          structure_to_dict, sweep_calculations)
+from XBulk.phases import (describe, geometry_change, phase_folder, phase_list,
+                          structure_from_dict, structure_to_dict, sweep_calculations)
 
-HEX = {"bravais": "hex", "a": 2.9, "c": 4.7, "positions_crystal": [["Au", 0, 0, 0]]}
+HEX = {"bravais": "hex", "a": 2.3, "c": 3.72, "positions_crystal": [["Au", 0, 0, 0]]}   # V = 17.04 A^3
 
 
 def run(make_yaml, cluster, config_of, change, physics=converging):
@@ -74,14 +74,14 @@ def test_vc_relax_sequence_hex(make_yaml, cluster, config_of):
     assert ("vc-relax", "shape") in kinds and ("vc-relax", "all") in kinds
     fit = state["eos"][state["main"]["sweep"]]["fit"]
     assert fit["v0"] == pytest.approx(17.0, rel=1e-5) and fit["b0"] == pytest.approx(166, rel=1e-3)
-    # the final calculation starts exactly at V0, with the shape of the YAML (c/a = 4.7/2.9)
+    # the final calculation starts exactly at V0, with the shape of the YAML (c/a = 3.72/2.3)
     final_input = cluster.inputs[-1]
     assert final_input["calculation"] == "vc-relax" and final_input["dofree"] == "shape"
     assert abs(np.linalg.det(final_input["cell"])) == pytest.approx(fit["v0"], rel=1e-8)
     start = parameters_from_vectors("hex", final_input["cell"])
-    assert start["c"] / start["a"] == pytest.approx(4.7 / 2.9, rel=1e-6)
+    assert start["c"] / start["a"] == pytest.approx(3.72 / 2.3, rel=1e-6)
     final = structure_from_dict(state["structures"]["final"]).parameters
-    assert final["c"] / final["a"] == pytest.approx(4.7 / 2.9, rel=1e-6)
+    assert final["c"] / final["a"] == pytest.approx(3.72 / 2.3, rel=1e-6)
     message = advance(config, run=cluster)
     assert message.startswith("done:") and "B0 = 166" in message and "c = " in message
 
@@ -112,10 +112,11 @@ def test_no_final_calculation(make_yaml, cluster, config_of):
 
 def test_eos_extends_toward_v0(make_yaml, cluster, config_of):
     """V0 9 % above the starting volume, sweep +-5 %: volumes are added above,
-    one at a time, until V0 is inside; then the fit is right."""
+    one at a time, until V0 is inside; then the fit is right. (The recheck on
+    V0, which would start a second pass here, is tested below.)"""
     cluster.model = Model(v0=18.5)
-    config, state = run(make_yaml, cluster, config_of,
-                        lambda d: d.update(verification={"enabled": False}))
+    config, state = run(make_yaml, cluster, config_of, lambda d: d.update(
+        verification={"enabled": False}, recheck={"enabled": False}))
     points = sweep_calculations(state, state["main"]["sweep"])
     factors = [c["volume_factor"] for c in points]
     assert len(points) > 9 and max(factors) > 1.05 and min(factors) == pytest.approx(0.95)
@@ -172,3 +173,71 @@ def test_status_shows_the_fit(make_yaml, cluster, config_of):
     assert "fit e70_k6x6x6: V0 = 17.0000" in text and "verify round 0 ecutwfc" in text
     assert "eos:" in text and "V x 0.9500 (e70_k6x6x6)" in text
     assert "done:" in text
+
+
+# ------------------------------------------------------------------ recheck
+
+def test_recheck_after_vc_relax(make_yaml, cluster, config_of):
+    """The model's V0 is 9 % above the YAML's cell: the vc-relax moves the
+    volume by 9 % > 5 %, so pass 2 repeats the cutoff and k-point sweeps at
+    the vc-relaxed cell, then a new vc-relax (now within 5 %), and the rest."""
+    cluster.model = Model(v0=18.5)
+    config, state = run(make_yaml, cluster, config_of, lambda d: d.update(
+        initial_vc_relax=True, verification={"enabled": False}))
+    assert state["phase"] == "done" and state["pass"] == 2
+    [recheck] = state["rechecks"]
+    assert recheck["where"] == "vc-relax" and recheck["volume_change_percent"] > 8
+    assert state["start"] == "start.2"
+    # pass 2: the cutoff sweep runs at the vc-relaxed cell (fcc, 1 atom: V = 18.5)
+    pass2 = [c for c in state["calculations"].values()
+             if c["pass"] == 2 and c["phase"] == "cutoff"]
+    assert pass2 and {c["structure"] for c in pass2} == {"start.2"}
+    cutoff_inputs = [i for i in cluster.inputs if i["calculation"] == "scf"]
+    assert abs(np.linalg.det(cutoff_inputs[-1]["cell"])) == pytest.approx(18.5, rel=1e-6)
+    # two vc-relax in all, one per pass; the E(V) of pass 2 is centred on V0
+    assert sum(1 for i in cluster.inputs if i["dofree"] == "all") == 2
+    fit = state["eos"][state["main"]["sweep"]]["fit"]
+    assert state["main"]["sweep"].startswith("p2_") and fit["v0"] == pytest.approx(18.5, 1e-5)
+    assert len(sweep_calculations(state, state["main"]["sweep"])) == 9      # no extension
+
+
+def test_recheck_on_v0(make_yaml, cluster, config_of):
+    """No vc-relax: the E(V) finds V0 9 % away (after added points); pass 2
+    repeats the sweeps at the cell scaled to V0 and an E(V) centred there."""
+    cluster.model = Model(v0=18.5)
+    config, state = run(make_yaml, cluster, config_of,
+                        lambda d: d.update(verification={"enabled": False}))
+    assert state["phase"] == "done" and state["pass"] == 2
+    assert state["rechecks"][0]["where"] == "V0"
+    start = structure_from_dict(state["structures"]["start.2"])
+    assert start.parameters["a"] == pytest.approx((4 * 18.5) ** (1 / 3), rel=1e-5)
+    points = sweep_calculations(state, state["main"]["sweep"])
+    assert len(points) == 9 and points[4]["volume"] == pytest.approx(18.5, rel=1e-5)
+    # the convergence plots and tables of the results are those of pass 2
+    text = status_text(config, run=cluster)
+    assert "V0 = 18.5000" in text and "recheck V0 (pass 1)" in text and "-> pass 2" in text
+
+
+def test_recheck_small_change_and_disabled(make_yaml, cluster, config_of):
+    cluster.model = Model(v0=17.3)                      # 1.9 %: no new pass
+    config, state = run(make_yaml, cluster, config_of, lambda d: d.update(initial_vc_relax=True))
+    assert state["pass"] == 1 and not state.get("rechecks")
+
+
+def test_recheck_limit(make_yaml, cluster, config_of):
+    cluster.model = Model(v0=18.5)
+    config, state = run(make_yaml, cluster, config_of, lambda d: d.update(
+        initial_vc_relax=True, recheck={"max_passes": 1}))
+    assert "recheck vc-relax: the geometry still moves" in state["stop_reason"]
+
+
+def test_recheck_sees_a_change_of_shape(make_yaml, cluster, config_of):
+    """Same volume, c/a 10 % larger: c grows by 1.1^(2/3) = 1.0656, so the
+    k-spacing along c (proportional to 1/c) drops by 1 - 1/1.0656 = 6.16 %."""
+    config = config_of(make_yaml(lambda d: d.update(structure=HEX)))
+    state = {"start": None, "chosen": {"kpoints": [6, 6, 4]}, "structures": {}}
+    stretched = config.structure.__class__(
+        "hex", {"a": 2.3 / 1.1 ** (1 / 3), "c": 3.72 * 1.1 ** (2 / 3)}, None,
+        config.structure.positions)
+    dv, dk = geometry_change(config, state, stretched)
+    assert dv == pytest.approx(0, abs=1e-9) and dk == pytest.approx(100 * (1 - 1.1 ** (-2 / 3)))

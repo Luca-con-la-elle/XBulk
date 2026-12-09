@@ -68,7 +68,8 @@
 #   started continues it.
 # Use a NEW prefix for a new run. XBulk refuses to continue a run whose YAML
 # has changed (results with different settings must not be mixed), except for
-# cluster, run_dir, scratch_dir, max_restarts, keep_tmp, max_extra, verification.
+# cluster, run_dir, scratch_dir, max_restarts, keep_tmp, max_extra, verification,
+# recheck.
 prefix: Au
 
 
@@ -436,6 +437,32 @@ verification:
   volume_tol: 0.1
   bulk_tol: 1.0
   max_rounds: 3
+
+
+# =============================================================================
+# recheck                                                    OPTIONAL
+# =============================================================================
+# Syntax:   recheck: {enabled: true|false, volume_tol: <percent>,
+#                     spacing_tol: <percent>, max_passes: <integer >= 1>}
+# Default:  enabled: true, volume_tol: 5.0, spacing_tol: 5.0, max_passes: 3
+#
+# What XBulk does (PLAN.md section 2): the cutoff and k-point sweeps are valid
+# for the cell where they were done (your structure at first). Twice the new
+# geometry is compared with that cell:
+#   - after the vc-relax (if initial_vc_relax): the vc-relaxed cell;
+#   - after the E(V) fit: the starting cell of the E(V) scaled to V0.
+# If the volume changes by more than volume_tol %, or the k-point spacing along
+# some axis (with the chosen grid; it also sees a change of c/a) by more than
+# spacing_tol %, the new geometry becomes the starting cell and everything is
+# repeated from the cutoff sweep, as written in "convergence": a new "pass"
+# (so the E(V) of the new pass is centred on V0). After max_passes passes in
+# all, the run stops instead. Cost: the whole convergence again, per pass.
+# enabled: false skips the check.
+recheck:
+  enabled: true
+  volume_tol: 5.0
+  spacing_tol: 5.0
+  max_passes: 3
 
 
 # =============================================================================

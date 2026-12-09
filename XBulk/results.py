@@ -60,7 +60,8 @@ def build(config, state):
             "stop_reason": state["stop_reason"], "yaml": state["yaml"],
             "written": datetime.now().isoformat(timespec="seconds"),
             "atoms_per_cell": n, "convergence": {}, "eos": None, "sweeps": {},
-            "verification": state["verification"], "cell_at_v0": None}
+            "verification": state["verification"], "cell_at_v0": None,
+            "pass": state.get("pass", 1), "rechecks": state.get("rechecks", [])}
     for phase in ("cutoff", "kpoints"):
         done = [c for c in phase_calculations(state, phase) if c["status"] == "done"]
         if done:
@@ -227,6 +228,9 @@ def summary_text(config, state):
     data = build(config, state)
     lines = [f"run {data['prefix']}: phase {data['phase']}"
              + (f" (STOPPED: {data['stop_reason']})" if data["stop_reason"] else "")]
+    for r in data["rechecks"]:
+        lines.append(f"recheck {r['where']}: volume {r['volume_change_percent']:.2f} %, k-spacing "
+                     f"{r['spacing_change_percent']:.2f} % -> convergence repeated (pass {r['new_pass']})")
     for phase, c in data["convergence"].items():
         chosen = c["chosen"]
         if isinstance(chosen, list):

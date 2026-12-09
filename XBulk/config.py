@@ -174,6 +174,20 @@ class Verification:
 
 
 @dataclass(frozen=True)
+class Recheck:
+    """The convergence sweeps are valid for the cell where they were done
+    (PLAN.md, section 2). After the vc-relax, and on V0 after the E(V) fit,
+    the new geometry is compared with that cell: if the volume, or the k-point
+    spacing along some axis, changes by more than the tolerance (percent), the
+    cutoff and k-point sweeps are repeated at the new cell (a new "pass"), at
+    most max_passes passes in all. Made by load_config, used by phases.py."""
+    enabled: bool = True
+    volume_tol: float = 5.0        # percent
+    spacing_tol: float = 5.0       # percent, largest change along one axis
+    max_passes: int = 3            # passes in all (the first one included)
+
+
+@dataclass(frozen=True)
 class Cluster:
     """How to run pw.x with SLURM. Made by _cluster, used by slurm.job_script.
 
@@ -241,6 +255,7 @@ class Config:
     scratch_dir: Path | None = None   # parent of pw.x's outdirs (default: $SCRATCH/XBulk)
     max_restarts: int = 5          # restarts of a run stopped by max_seconds
     verification: Verification = Verification()   # phase C settings
+    recheck: Recheck = Recheck()   # repeat the convergence sweeps if the geometry moves
     keep_tmp: bool = False         # keep pw.x's files in the scratch after a good run
 
     @property
@@ -576,6 +591,18 @@ def _verification(data):
                             "verification.max_rounds", 1))
 
 
+def _recheck(data):
+    """Check the optional "recheck" section and return a Recheck."""
+    data = _mapping(data, "recheck", optional=("enabled", "volume_tol", "spacing_tol",
+                                               "max_passes"))
+    default = Recheck()
+    return Recheck(
+        enabled=_boolean(data.get("enabled", default.enabled), "recheck.enabled"),
+        volume_tol=_number(data.get("volume_tol", default.volume_tol), "recheck.volume_tol", 0),
+        spacing_tol=_number(data.get("spacing_tol", default.spacing_tol), "recheck.spacing_tol", 0),
+        max_passes=_integer(data.get("max_passes", default.max_passes), "recheck.max_passes", 1))
+
+
 def _folder(value, name, base):
     """A folder of the YAML: environment variables ($WORK, $SCRATCH) and ~ are
     expanded on the machine that reads the YAML (the cluster); a relative path
@@ -592,7 +619,7 @@ def _folder(value, name, base):
 # Top-level entries that only say WHERE and HOW the run is done: they may
 # change while a run is going on (e.g. more time), the others may not.
 OPERATIONAL = ("cluster", "run_dir", "scratch_dir", "max_restarts", "keep_tmp", "max_extra",
-               "verification")
+               "verification", "recheck")
 
 
 def _fingerprint(data):
@@ -690,7 +717,7 @@ def load_config(path):
              optional=("prefix", "spin", "dual", "tolerances", "eos", "initial_relax",
                        "initial_vc_relax", "max_extra", "starting_magnetization",
                        "qe_overrides", "run_dir", "scratch_dir", "max_restarts", "keep_tmp",
-                       "verification"))
+                       "verification", "recheck"))
 
     # 2. Crystal and pseudopotentials
     structure = _structure(data["structure"])
@@ -766,6 +793,7 @@ def load_config(path):
         max_restarts=_integer(data.get("max_restarts", 5), "max_restarts", 0),
         keep_tmp=_boolean(data.get("keep_tmp", False), "keep_tmp"),
         verification=_verification(data.get("verification", {})),
+        recheck=_recheck(data.get("recheck", {})),
     )
     # 6. The relations between pw.x keys (pw_keys.check_settings) need the
     #    complete settings of each calculation, which qe_input builds from

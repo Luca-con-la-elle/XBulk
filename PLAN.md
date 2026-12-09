@@ -78,10 +78,14 @@ All DFT calculations run on a SLURM cluster.
   - k-points: at fixed grid the k-spacing scales as V^(−1/3), so a 5 % volume change moves it by ~1.7 %;
     the sampling error changes little. A change of shape (c/a) changes the spacing along each axis
     differently: XBulk prints the spacings, and phase C checks the final result.
-  - This holds while the geometry stays close to the starting one. Hence the safety check: right after
-    the vc-relax of step 3, if its volume differs from the user's by more than 5 % (or the k-spacings
-    change by more than 5 %), repeat the cutoff and k-point sweeps at the vc-relaxed cell before step 4.
-    Phase C repeats the same test on V₀.
+  - This holds while the geometry stays close to the starting one. Hence the safety check ("recheck",
+    `phases._recheck`, section `recheck` of the YAML): right after the vc-relax of step 3, and on V₀ after
+    the E(V) fit, the new geometry is compared with the cell where the sweeps were done (the "start cell");
+    if the volume, or the k-spacing along some axis with the chosen grid, changes by more than 5 %, the new
+    geometry becomes the start cell and everything is repeated from the cutoff sweep, as in the YAML: a new
+    **pass** (the E(V) of the new pass is centred on V₀). At most `recheck.max_passes` passes (default 3),
+    then the run stops. Calculations and E(V) sweeps belong to one pass (`p2_...` keys from the second);
+    decisions, tables and plots use the current one.
 
 ### Phase A: computational parameters
 Done at one fixed lattice: the user's initial guess (e.g. experimental).
@@ -170,8 +174,8 @@ Phase A tests one geometry only, so the final result is tested directly:
 - accept if V₀ changes by less than 0.1 % and B₀ by less than 1 % (`verification.volume_tol`, `bulk_tol`);
 - otherwise raise the parameter that failed: the E(V) at the new values becomes the main one (reused if
   already computed), and repeat, at most `verification.max_rounds` times (`phases._decide_round`);
-- if V₀ is more than 5 % away from the volume where phase A was done, repeat phase A at V₀
-  (the same check right after the vc-relax of step 3): **not implemented yet** (known limit).
+- if V₀ is more than 5 % away from the volume where phase A was done, phase A is repeated at V₀ (the
+  recheck above, done right after the fit, before the verification).
 
 ### Why this order
 A full E(V) curve for every cutoff is **not** needed. Existing Au data (`Au_Interface/step_1`):
@@ -472,10 +476,11 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 | Stage | Files | Notes |
 |---|---|---|
 | 7–8 | `convergence.py`, `slurm.py`, `orchestrator.py`, `cli.py`, `__main__.py`, `install.sh`; `cluster` section in `config.py` | committed (3f0c5db), on GitHub. Cutoff and k-point phases only; command `XBulk` (`run`, `status`, `log`, `stop`); jobs advance the run; restarts; log; registry. Tested on a fake cluster (`tests/conftest.py`), not yet on leonardo (postponed: login nodes in maintenance) |
-| 6b | `eos.py` | not committed. Birch–Murnaghan E(V) and P(V), fit (parabola guess + `curve_fit`, errors from the covariance), `inside`, pressure deviation from pw.x, `scaled_parameters`, `shape_at_volume` (interpolation "A"). Same result as `ase.eos`; on `Au_Interface/step_1` (100 Ry): a₀ = 7.7567 bohr, B₀ ≈ 166 GPa, B₀′ ≈ 5.8, P_fit − P_pw.x < 0.3 kbar near V₀ |
-| 9 | `phases.py`, `results.py`, `plotting.py`; `verification` section in `config.py`; `XBulk results` | not committed. vc-relax, relax, E(V) + fit + extension, verification (phase C), final vc-relax-shape / relax at V₀ (option B); results.json, CSV, plots written when the run ends or stops; `XBulk results` rewrites them (after a change of `plotting.STYLE`). Tested on the fake cluster (`tests/test_phases.py`, `test_results.py`); plots checked by eye, also on the real Au data |
+| 6b | `eos.py` | committed (cf29e63). Birch–Murnaghan E(V) and P(V), fit (parabola guess + `curve_fit`, errors from the covariance), `inside`, pressure deviation from pw.x, `scaled_parameters`, `shape_at_volume` (interpolation "A"). Same result as `ase.eos`; on `Au_Interface/step_1` (100 Ry): a₀ = 7.7567 bohr, B₀ ≈ 166 GPa, B₀′ ≈ 5.8, P_fit − P_pw.x < 0.3 kbar near V₀ |
+| 9 | `phases.py`, `results.py`, `plotting.py`; `verification` section in `config.py`; `XBulk results` | committed (cf29e63). vc-relax, relax, E(V) + fit + extension, verification (phase C), final vc-relax-shape / relax at V₀ (option B); results.json, CSV, plots written when the run ends or stops; `XBulk results` rewrites them (after a change of `plotting.STYLE`). Tested on the fake cluster (`tests/test_phases.py`, `test_results.py`); plots checked by eye, also on the real Au data |
+| 9 (recheck) | `phases.py` (`geometry_change`, `_recheck`, passes), `recheck` section in `config.py` | not committed. After the vc-relax and on V₀: volume or k-spacing changed > 5 % → new pass from the cutoff sweep at the new cell; status and results.json list the rechecks. Tested on the fake cluster (`tests/test_phases.py`) |
 
-- Tests: 495, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
+- Tests: 500, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
   (skipped where that folder does not exist) and check the pressures quoted in section 2.
 - Example inputs: `python examples/write_test_input.py <file.yaml>` writes the whole sequence in
   `<prefix>_inputs/<n>_<step>/<calculation name>.pwi` (git-ignored); `--ecutwfc`, `--kpoints` set the
@@ -528,8 +533,6 @@ against PBE literature values).
   (shape-relaxed) bulk modulus (derivation in section 2, Phase B).
 - `write_test_input.py` writes the final calculation at the starting structure (placeholder: the real one
   is at V₀) and only the first round of the verification.
-- Not implemented yet: the check after the vc-relax (and on V₀) that repeats the cutoff and k-point sweeps if
-  the volume moves by more than 5 % (section 2).
 - When the verification raises the cutoff or the grid, the initial vc-relax and relax are not repeated with
   the new values (the E(V) points and the final calculation at V₀ relax anyway).
 - The fit uses the E(V) points of one sweep; the scatter of vc-relax-shape energies (stopped at
@@ -537,6 +540,8 @@ against PBE literature values).
 - Calculation names do not contain positions, spin or overrides: a new input needs a new prefix.
 
 ### Decisions taken in the discussion (also written in the sections above)
+- 2026-12-09, recheck: done after the vc-relax AND on V₀; the convergence sweeps are repeated from the
+  start, as in the YAML (not from the chosen values); thresholds and pass limit in a `recheck` section.
 - 2026-12-09, E(V) and results: lattice parameters at V₀ from a final vc-relax 'shape' at V₀ (option B),
   starting from the interpolated shape (A, order 2, exact volume); V₀ outside the sweep → points added on that
   side; verification (phase C) included, with tolerances in a `verification` section; plots PNG + PDF,

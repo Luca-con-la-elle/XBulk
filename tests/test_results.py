@@ -13,7 +13,7 @@ from XBulk.cli import main
 from XBulk.orchestrator import advance, load_state
 from XBulk.results import results_folder, write_results
 
-HEX = {"bravais": "hex", "a": 2.9, "c": 4.7, "positions_crystal": [["Au", 0, 0, 0]]}
+HEX = {"bravais": "hex", "a": 2.3, "c": 3.72, "positions_crystal": [["Au", 0, 0, 0]]}   # V = 17.04 A^3
 PLOTS = ("cutoff", "kpoints", "eos", "pressure", "verification")
 
 
@@ -49,7 +49,7 @@ def test_written_when_the_run_ends(make_yaml, cluster, config_of):
     assert data["eos"]["calculation"] == "vc-relax-shape"
     cell = data["cell_at_v0"]
     assert cell["source"] == "final calculation at V0"
-    assert cell["parameters"]["c"] / cell["parameters"]["a"] == pytest.approx(4.7 / 2.9, rel=1e-6)
+    assert cell["parameters"]["c"] / cell["parameters"]["a"] == pytest.approx(3.72 / 2.3, rel=1e-6)
     assert cell["parameters"]["a_bohr"] == pytest.approx(cell["parameters"]["a"] / 0.529177, 1e-4)
     assert cell["interpolated"]["a"] == pytest.approx(cell["parameters"]["a"], rel=1e-6)
     assert data["convergence"]["cutoff"]["chosen"] == 70

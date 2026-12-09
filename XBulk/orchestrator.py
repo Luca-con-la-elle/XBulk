@@ -142,10 +142,12 @@ def load_state(folder):
         return None
     state = json.loads(path.read_text())
     # entries added in version 2 (E(V) phases): a run started before has none
-    for key, empty in (("structures", {}), ("eos", {}), ("main", None), ("verification", [])):
+    for key, empty in (("structures", {}), ("eos", {}), ("main", None), ("verification", []),
+                       ("pass", 1), ("start", None), ("rechecks", [])):
         state.setdefault(key, empty)
     for calc in state["calculations"].values():
-        for key, empty in (("volume_factor", 1.0), ("structure", None), ("sweep", None)):
+        for key, empty in (("volume_factor", 1.0), ("structure", None), ("sweep", None),
+                           ("pass", 1)):
             calc.setdefault(key, empty)
     return state
 
@@ -165,7 +167,7 @@ def _new_state(config):
             "fingerprint": config.fingerprint, "created": now(), "phase": None,
             "stop_reason": None, "chosen": {"ecutwfc": None, "kpoints": None},
             "jobs": [], "calculations": {}, "structures": {}, "eos": {}, "main": None,
-            "verification": []}
+            "verification": [], "pass": 1, "start": None, "rechecks": []}
 
 
 # ------------------------------------------------------------- the main step
@@ -450,6 +452,10 @@ def status_text(config, run=subprocess.run, log_lines=10):
         lines.append(f"chosen k-points: {'x'.join(str(n) for n in chosen['kpoints'])}")
     if state["stop_reason"]:
         lines.append(f"STOPPED: {state['stop_reason']}")
+    for r in state.get("rechecks", []):
+        lines.append(f"recheck {r['where']} (pass {r['pass']}): volume {r['volume_change_percent']:.2f} %, "
+                     f"k-spacing {r['spacing_change_percent']:.2f} % -> pass {r['new_pass']} at the "
+                     "new cell (tables below: current pass)")
     if state.get("main"):
         main = state["main"]
         lines.append(f"E(V) at {main['ecutwfc']:g} Ry, "

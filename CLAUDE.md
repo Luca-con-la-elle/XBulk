@@ -27,12 +27,15 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - Stages 7-8 for the cutoff and k-point phases are committed (3f0c5db) and pushed to GitHub
   (origin = git@github.com:Luca-con-la-elle/XBulk.git, private). Tested on a fake cluster only: the first run
   on leonardo is postponed (login nodes in maintenance, 2026-12-09).
-- Stages 6b and 9 written, not committed (2026-12-09): `eos.py` (fit, `shape_at_volume` = interpolation "A"),
+- Stages 6b and 9 committed (cf29e63) and pushed (2026-12-09): `eos.py` (fit, `shape_at_volume` = interpolation "A"),
   `phases.py` (vc-relax, relax, E(V) + fit + extension, verification, final calculation at V0 = option "B";
   orchestrator.py keeps only state/files/jobs), `results.py` + `plotting.py` (results.json, CSV, plots PNG +
   PDF, written when the run ends or stops; `XBulk results` redraws them), `verification` section in config.
   The whole sequence is tested on the fake cluster (`tests/conftest.py`: a fake pw.x reads the .pwi and
-  follows a Birch-Murnaghan model). Next: the first run on leonardo, up to "done" (PLAN.md section 9).
+  follows a Birch-Murnaghan model).
+- Recheck written, not committed (2026-12-09): after the vc-relax and on V0, volume or k-spacing changed
+  > 5 % -> a new pass from the cutoff sweep at the new cell (`phases._recheck`, `recheck` section).
+  Next: the first run on leonardo, up to "done" (PLAN.md section 9).
 - VSCode once undid PLAN.md to an old version (an "undo" on an open tab). If PLAN.md looks
   old (e.g. lattice names like cF or the package called qe_eos), stop and tell the user.
 
@@ -59,7 +62,8 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - Sequence (`phases.phase_list`): cutoff → k-points → [vc-relax 'all'] → [relax] → E(V) → fit → [verification]
   → [final at V₀: vc-relax-shape if `initial_vc_relax`, else relax if `initial_relax`] (PLAN.md, section 2).
   E(V) points: `vc-relax-shape` if `initial_vc_relax`, else `scf`; volumes by isotropic scaling of the primitive
-  vectors; V₀ outside → points added on that side. Results in `<run>/results/`.
+  vectors; V₀ outside → points added on that side; geometry moved > 5 % after the vc-relax or at V₀ →
+  new pass from the cutoff sweep. Results in `<run>/results/`.
 
 ## Cluster
 - leonardo (CINECA), GPU partition `boost_usr_prod`, QE 7.4.1; values in `examples/input_template.yaml`.

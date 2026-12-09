@@ -15,12 +15,25 @@ when they have all ended (PLAN.md, section 2).
               (eos.shape_at_volume, "A"), or relax of the structure scaled to V0
 then "done".
 
+Passes (the "recheck", PLAN.md section 2): the convergence sweeps hold for the
+cell where they were done, the START cell (the YAML's at first). After the
+vc-relax, and on V0 after the E(V) fit, the new geometry is compared with it
+(volume, and k-point spacing along each axis with the chosen grid); if one
+changes by more than config.recheck's tolerances, the new geometry becomes the
+start cell and everything is repeated from the cutoff sweep: a new pass.
+Calculations and E(V) sweeps belong to one pass; decisions only look at the
+current one (state["pass"]).
+
 orchestrator.py owns the files (state.json, inputs, outputs, SLURM): it calls
 start() to begin a phase and decide() when every calculation of the current
 phase has ended well. Both only change the state dictionary.
 
 State entries used here (besides "calculations", "phase", "chosen"):
-    structures    {"vc-relax" | "relax" | "final_start" | "final": Structure as dict}
+    pass          the current pass (1, 2, ...)
+    start         the start cell of this pass: None (the YAML's) or a key of structures
+    rechecks      one entry per recheck: where, the changes found, the new pass
+    structures    {"vc-relax" | "relax" | "final_start" | "final" | "start.<n>":
+                   Structure as dict}
     eos           {sweep key: {"ecutwfc", "kpoints", "fit": {...} or None, "deviation"}}
     main          {"ecutwfc", "kpoints", "sweep", "round", "factors", "targets"}
     verification  [one entry per round: the comparisons and their result]
@@ -35,6 +48,7 @@ from ase.units import Bohr
 from .config import ANGLES, Structure
 from .convergence import converged_index, next_step
 from .eos import EosError, fit_eos, pressure_deviation, scaled_parameters, shape_at_volume
+from .kpoints import spacings
 from .lattice import volume as cell_volume
 from .qe_input import calculation_name
 from .structure import build_atoms, relaxed_structure
@@ -71,8 +85,10 @@ def eos_kind(config):
 
 
 def phase_calculations(state, phase):
-    """The calculations of a phase, in order (sweep, then index)."""
-    calcs = [c for c in state["calculations"].values() if c["phase"] == phase]
+    """The calculations of a phase in the current pass, in order (sweep, then index)."""
+    current = state.get("pass", 1)
+    calcs = [c for c in state["calculations"].values()
+             if c["phase"] == phase and c.get("pass", 1) == current]
     return sorted(calcs, key=lambda c: (c.get("sweep") or "", c["index"]))
 
 
@@ -125,11 +141,11 @@ def config_for(config, state, key):
 
 def base_key(state):
     """The starting structure of the E(V) sweep: the result of the relax if
-    present, else of the vc-relax, else the user's (None)."""
+    present, else of the vc-relax, else the start cell of the pass (None: the YAML's)."""
     for key in ("relax", "vc-relax"):
         if key in state["structures"]:
             return key
-    return None
+    return state.get("start")
 
 
 def _relaxed(config, state, calc):
@@ -149,21 +165,26 @@ def add_calculation(config, state, phase, index, kind, ecutwfc, kpoints, volume_
     "<phase>/<name>", because the same name can appear in two phases."""
     name = calculation_name(config_for(config, state, structure), kind, ecutwfc, kpoints,
                             volume_factor)
-    state["calculations"][f"{phase}/{name}"] = {
+    current = state.get("pass", 1)
+    key = f"{phase}/{name}" if current == 1 else f"p{current}/{phase}/{name}"
+    state["calculations"][key] = {
         "phase": phase, "index": index, "name": name, "kind": kind, "ecutwfc": ecutwfc,
         "kpoints": list(kpoints), "volume_factor": volume_factor, "structure": structure,
         "sweep": sweep, "status": "pending", "restarts": 0, "job": None,
-        "energy": None, "pressure": None, "problems": []}
+        "energy": None, "pressure": None, "problems": [], "pass": current}
 
 
-def _sweep_key(ecutwfc, kpoints):
-    return f"e{ecutwfc:g}_k{'x'.join(str(n) for n in kpoints)}"
+def _sweep_key(state, ecutwfc, kpoints):
+    """Name of an E(V) sweep: "e70_k6x6x6", with "p2_" in front from the second pass."""
+    key = f"e{ecutwfc:g}_k{'x'.join(str(n) for n in kpoints)}"
+    current = state.get("pass", 1)
+    return key if current == 1 else f"p{current}_{key}"
 
 
 def _add_eos_sweep(config, state, phase, ecutwfc, kpoints, factors):
     """An E(V) sweep: one point per volume factor, at the starting structure
     of the E(V) (base_key), with the given cutoff and grid. Returns its key."""
-    key = _sweep_key(ecutwfc, kpoints)
+    key = _sweep_key(state, ecutwfc, kpoints)
     state["eos"][key] = {"ecutwfc": ecutwfc, "kpoints": list(kpoints), "fit": None,
                          "deviation": None}
     for index, factor in enumerate(factors):
@@ -188,7 +209,8 @@ def start(config, state, phase):
         for index in range(sweep.nstep + 1):
             _add_convergence_point(config, state, phase, index)
     elif phase == "vc-relax":
-        add_calculation(config, state, phase, 0, "vc-relax", *current_parameters(state))
+        add_calculation(config, state, phase, 0, "vc-relax", *current_parameters(state),
+                        structure=state.get("start"))
     elif phase == "relax":
         add_calculation(config, state, phase, 0, "relax", *current_parameters(state),
                         structure=base_key(state))
@@ -216,6 +238,10 @@ def decide(config, state, phase):
         state["structures"][phase] = structure_to_dict(relaxed)
         log.info("%s: new starting structure %s, V = %.4f A^3", phase,
                  relaxed.parameters or "(cell vectors)", calc["volume"])
+        if phase == "vc-relax":
+            moved = _recheck(config, state, "vc-relax", relaxed)
+            if moved:
+                return None if moved is True else moved
         return _next_phase(config, state, phase)
     if phase == "eos":
         status, message = _fit_or_extend(config, state, state["main"]["sweep"])
@@ -223,6 +249,9 @@ def decide(config, state, phase):
             return message
         state["main"]["factors"] = [c["volume_factor"]
                                     for c in sweep_calculations(state, state["main"]["sweep"])]
+        moved = _recheck(config, state, "V0", _at_v0(config, state))
+        if moved:
+            return None if moved is True else moved
         return _next_phase(config, state, phase)
     if phase == "verify":
         return _decide_round(config, state)
@@ -245,6 +274,70 @@ def _next_phase(config, state, phase):
     return None
 
 
+# ------------------------------------------------------------------ recheck
+
+def geometry_change(config, state, structure):
+    """How much `structure` differs from the start cell of the pass, where the
+    convergence sweeps were done: (volume change %, largest change % of the
+    k-point spacing along one axis, with the chosen grid). The spacing also
+    sees a change of shape (e.g. c/a) at the same volume (kpoints.spacings)."""
+    old = build_atoms(get_structure(config, state, state.get("start"))).cell.array
+    new = build_atoms(structure).cell.array
+    dv = abs(cell_volume(new) - cell_volume(old)) / cell_volume(old) * 100
+    grid = state["chosen"]["kpoints"]
+    dk = max(abs(n - o) / o * 100 for n, o in zip(spacings(new, grid), spacings(old, grid)))
+    return float(dv), float(dk)
+
+
+def _at_v0(config, state):
+    """The start structure of the E(V) sweep scaled to V0 of the main fit, as a
+    Structure (crystal coordinates): the geometry checked after the fit, and
+    the start cell of the next pass if it has moved."""
+    fit, _ = main_fit(state)
+    base = get_structure(config, state, base_key(state))
+    atoms = build_atoms(base, fit["v0"] / cell_volume(build_atoms(base).cell.array))
+    positions = tuple((s, tuple(x)) for s, x in zip(atoms.get_chemical_symbols(),
+                                                    atoms.get_scaled_positions().tolist()))
+    return relaxed_structure(base, atoms.cell.array, positions)
+
+
+def _recheck(config, state, where, structure):
+    """Compare `structure` with the start cell (geometry_change). Small change,
+    or recheck disabled: False. Larger than the tolerances: True, after making
+    `structure` the start cell of a new pass that begins with the cutoff sweep;
+    or a stop message if config.recheck.max_passes passes have been done."""
+    settings = config.recheck
+    if not settings.enabled:
+        return False
+    dv, dk = geometry_change(config, state, structure)
+    if dv <= settings.volume_tol and dk <= settings.spacing_tol:
+        log.info("recheck %s: volume %.2f %%, k-spacing %.2f %% from the cell of the "
+                 "convergence sweeps: within the tolerances", where, dv, dk)
+        return False
+    current = state.get("pass", 1)
+    if current >= settings.max_passes:
+        return (f"recheck {where}: the geometry still moves (volume {dv:.2f} %, k-spacing "
+                f"{dk:.2f} %) after {current} pass(es) (recheck.max_passes): check the starting "
+                "structure, or raise the tolerances")
+    new = current + 1
+    key = f"start.{new}"
+    state["structures"][key] = structure_to_dict(structure)
+    state.setdefault("rechecks", []).append(
+        {"pass": current, "where": where, "volume_change_percent": dv,
+         "spacing_change_percent": dk, "new_pass": new})
+    log.info("recheck %s: volume %.2f %%, k-spacing %.2f %% from the cell of the convergence "
+             "sweeps (> %g %%, %g %%): pass %d repeats the cutoff and k-point sweeps at the new "
+             "cell", where, dv, dk, settings.volume_tol, settings.spacing_tol, new)
+    # a new pass: new start cell, nothing chosen or relaxed yet
+    state["pass"], state["start"] = new, key
+    state["chosen"] = {"ecutwfc": None, "kpoints": None}
+    state["main"] = None
+    for old in ("vc-relax", "relax", "final_start", "final"):
+        state["structures"].pop(old, None)
+    start(config, state, "cutoff")
+    return True
+
+
 def current_parameters(state):
     """(ecutwfc, kpoints) in use: the converged ones, or those raised by the
     verification (state["main"])."""
@@ -264,7 +357,8 @@ def _add_convergence_point(config, state, phase, index):
         ecutwfc, grid = config.ecutwfc.value(index), grids[len(grids) // 2]
     else:
         ecutwfc, grid = state["chosen"]["ecutwfc"], config.kpoints.grid(index)
-    add_calculation(config, state, phase, index, "scf", ecutwfc, grid)
+    add_calculation(config, state, phase, index, "scf", ecutwfc, grid,
+                    structure=state.get("start"))
 
 
 def _decide_convergence(config, state, phase):
@@ -359,7 +453,7 @@ def _start_round(config, state):
                "kpoints": (ecutwfc, higher_k)}
     main["targets"] = {}
     for role, (e, k) in targets.items():
-        key = _sweep_key(e, k)
+        key = _sweep_key(state, e, k)
         if key not in state["eos"]:
             _add_eos_sweep(config, state, "verify", e, k, main["factors"])
         main["targets"][role] = key
