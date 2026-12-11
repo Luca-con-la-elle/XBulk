@@ -20,6 +20,9 @@ Two checks:
   every time an input is written.
 
 Both return a message (str) describing the first problem, or None.
+The relations are evaluated by rules.py, the engine shared with the sbatch
+options (sbatch_keys.py, planned); this module only says what value a key has
+(_value_of: the one written, else the default of the database).
 """
 
 import difflib
@@ -29,17 +32,17 @@ from pathlib import Path
 
 import yaml
 
+from . import rules
+
 DATABASE = Path(__file__).parent / "data" / "pw_input.yaml"
 
 # "name" or "name(i)" or "name(i,j,k)": group 1 = name, group 2 = index (or None)
 _KEY = re.compile(r"([a-z_][a-z0-9_]*)(?:\((\s*\d+\s*(?:,\s*\d+\s*)*)\))?")
 
-# Fields an entry of the database may have, and the range operators
+# Fields an entry of the database may have; the range operators (ge, gt, le,
+# lt) are those of rules.RANGE, shared with the relations
 _FIELDS = {"type", "indexed", "default", "values", "ge", "gt", "le", "lt"}
-_RANGE = {"ge": (">=", lambda a, b: a >= b), "gt": (">", lambda a, b: a > b),
-          "le": ("<=", lambda a, b: a <= b), "lt": ("<", lambda a, b: a < b)}
-# Tests allowed in a relation condition, besides a value or a list of values
-_TESTS = set(_RANGE) | {"ne", "not_in", "set", "integer"}
+_RANGE = rules.RANGE
 
 # pw.x type -> (Python types YAML gives for it, words for the message)
 _PYTHON_TYPES = {
@@ -72,16 +75,13 @@ def _load(path):
                 if problem:
                     raise RuntimeError(f"{where}: {value!r}: {problem}")
     relations = data["relations"]
-    for number, relation in enumerate(relations, start=1):
-        where = f"{path.name}: relation {number}"
-        if set(relation) - {"when", "then", "why", "source"} or "why" not in relation:
-            raise RuntimeError(f"{where}: unknown field or missing 'why'")
-        for key, test in {**relation["when"], **relation.get("then", {})}.items():
-            match = _KEY.fullmatch(key)
-            if match is None or match[1] not in namelist_of:
-                raise RuntimeError(f"{where}: unknown key {key}")
-            if isinstance(test, dict) and set(test) - _TESTS:
-                raise RuntimeError(f"{where}: unknown test in {test}")
+
+    # a key of a relation may carry an index ("hubbard_u(1)"): its name must exist
+    def is_known(key):
+        match = _KEY.fullmatch(key)
+        return match is not None and match[1] in namelist_of
+
+    rules.check_format(relations, is_known, path.name)
     return keys, namelist_of, relations
 
 
@@ -174,44 +174,11 @@ def _value_of(key, settings):
     return entry.get("default")
 
 
-def _same(a, b):
-    """Equality that keeps true/false apart from 1/0 (in Python True == 1)."""
-    return isinstance(a, bool) == isinstance(b, bool) and a == b
-
-
 def _holds(key, test, settings):
-    """Does the condition `key: test` hold? None if it cannot be decided
-    because the key (or a key it is compared with) has no value."""
-    if isinstance(test, dict) and "set" in test and test["set"] != (key in settings):
-        return False
-    value = _value_of(key, settings)
-    if value is None:
-        return None
-    if isinstance(test, list):
-        return any(_same(value, v) for v in test)
-    if not isinstance(test, dict):
-        return _same(value, test)
-    for op, x in test.items():
-        if op == "not_in" and any(_same(value, v) for v in x):
-            return False
-        if op == "ne" and _same(value, x):
-            return False
-        if op == "integer" and x and not (isinstance(value, (int, float))
-                                         and float(value).is_integer()):
-            return False
-        if op in _RANGE:
-            if isinstance(x, str):           # the name of another key
-                x = _value_of(x, settings)
-                if x is None:
-                    return None
-            if not _RANGE[op][1](value, x):
-                return False
-    return True
-
-
-def _describe(keys, settings):
-    """'occupations = 'smearing', degauss = 0.0' for the message."""
-    return ", ".join(f"{k} = {_value_of(k, settings)!r}" for k in keys)
+    """Does the condition `key: test` hold? None if it cannot be decided.
+    settings is flat ({key: value}). rules.holds with this database's
+    _value_of; kept here for tests/test_pw_keys.py."""
+    return rules.holds(key, test, settings, _value_of)
 
 
 def check_settings(settings):
@@ -220,24 +187,16 @@ def check_settings(settings):
 
     settings: {namelist: {key: value}}, complete (as built by qe_input._settings).
     First every entry alone (check_entry), then every relation of the
-    database: it applies when all its "when" conditions hold; then all its
-    "then" conditions must hold (a condition that cannot be decided is
-    skipped), and a relation without "then" forbids the combination.
+    database (rules.check_relations): it applies when all its "when"
+    conditions hold; then all its "then" conditions must hold (a condition
+    that cannot be decided is skipped), and a relation without "then" forbids
+    the combination.
     """
     for namelist, entries in settings.items():
         for key, value in entries.items():
             problem = check_entry(namelist, key, value)
             if problem:
                 return f"{namelist}.{key}: {problem}"
+    # relations ignore the namelists: every key name is unique in the database
     flat = {key: value for entries in settings.values() for key, value in entries.items()}
-    for relation in RELATIONS:
-        if not all(_holds(k, t, flat) for k, t in relation["when"].items()):
-            continue
-        then = relation.get("then")
-        failed = ([k for k, t in then.items() if _holds(k, t, flat) is False]
-                  if then is not None else list(relation["when"]))
-        if failed:
-            keys = list(dict.fromkeys(list(relation["when"]) + failed))
-            return (f"{relation['why']} (now: {_describe(keys, flat)}; "
-                    f"source: {relation.get('source', '?')})")
-    return None
+    return rules.check_relations(RELATIONS, flat, _value_of)

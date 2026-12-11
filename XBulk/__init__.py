@@ -6,7 +6,8 @@ How the modules work together (PLAN.md, section 6; README.md for the user):
       -> cli.py         resolve: the user's YAML, or a run folder (its copy input.yaml)
       -> config.py      load_config: reads and checks the YAML -> Config
                         (pw.x settings checked by pw_keys.py against data/pw_input.yaml,
-                        through qe_input.check_config)
+                        through qe_input.check_config; relations between keys
+                        evaluated by rules.py)
       -> orchestrator   advance: lock, state.json, copy of the input, then one step:
                         collect the ended calculations, decide, submit
            -> parser.py      read_output: energy (eV), pressure (kbar), volume,
