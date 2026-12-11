@@ -163,7 +163,8 @@ def _status_all():
 def _daemon(args, run):
     """XBulk daemon start | stop | status (daemon.py). Returns the exit code.
     start is idempotent: a live daemon means nothing to do (exit code 0), so
-    crontab can call it every few minutes. Used by main."""
+    crontab can call it every few minutes (with --quiet: then the environment
+    is not kept, it is cron's). Used by main."""
     if args.action == "status":
         print(daemon.status_line())
         return 0
@@ -172,23 +173,31 @@ def _daemon(args, run):
         return 0
     if args.interval < daemon.MIN_INTERVAL:
         raise ConfigError(f"--interval: at least {daemon.MIN_INTERVAL} s")
+    if not args.quiet:
+        # typed by the user: this environment is the one for the jobs
+        # (daemon.save_environment); --quiet is crontab's, almost empty
+        daemon.save_environment()
     if args.foreground:
         print(daemon.serve(args.interval, run=run))
         return 0
     started, message = daemon.start(args.interval)
-    if started or not args.quiet:
+    if started or not args.quiet or message.startswith("the daemon did not start"):
         print(message)
-    return 0
+    return 1 if message.startswith("the daemon did not start") else 0
 
 
 def _register_and_watch(config):
     """After "XBulk run": register the run (XBulk status lists it, the daemon
     moves it on) and start the daemon if it is not alive. Done whenever the run
     has a state, also when the command failed (e.g. sbatch refused once): the
-    daemon tries again at its next cycle. Used by main."""
+    daemon tries again at its next cycle. The environment of this shell is
+    kept for the daemon's SLURM commands (daemon.save_environment). Used by
+    main."""
     if load_state(config.run_folder) is None:
         return
     register(config)
+    # the environment of this shell is the one the daemon gives to the jobs
+    daemon.save_environment()
     started, message = daemon.start()
     print(message if started else daemon.status_line())
 

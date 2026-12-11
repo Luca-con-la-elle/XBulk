@@ -94,7 +94,7 @@ def daemon_checks(config, runner=subprocess.run):
       launches the daemon ("XBulk daemon status": imports everything, and
       changes nothing);
     - with notify.email, a mail command (daemon.find_mailer);
-    - crontab, as a NOTE: with it, "*/10 * * * * XBulk daemon start --quiet"
+    - crontab, as a NOTE: with it, daemon.CRONTAB_LINE
       restarts the daemon after a logout or a reboot of the login node.
     runner: subprocess.run (a fake in the tests). Used by start."""
     lines = []
@@ -114,7 +114,7 @@ def daemon_checks(config, runner=subprocess.run):
                      else "FAIL  no mail command (mail, mailx, sendmail): the daemon cannot "
                           f"write to {config.notify_email}")
     cron = shutil.which("crontab")
-    lines.append(f"NOTE  crontab available ({cron}): '*/10 * * * * XBulk daemon start --quiet' "
+    lines.append(f"NOTE  crontab available ({cron}): '{daemon.CRONTAB_LINE}' "
                  "restarts the daemon after a reboot" if cron
                  else "NOTE  no crontab: after a reboot of the login node, restart the daemon "
                       "by hand (XBulk daemon start)")

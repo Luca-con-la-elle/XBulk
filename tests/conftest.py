@@ -49,24 +49,39 @@ class FakePopen:
     """Stands in for subprocess.Popen in daemon.start: no real daemon is ever
     started by the tests. It writes daemon.json as a daemon that has just
     started would (with the pid of this test process, which exists), so that
-    daemon.start sees it at once. FakePopen.calls: the commands "started"."""
+    daemon.start sees it at once. FakePopen.calls: the commands "started";
+    FakePopen.envs: the environment each was given."""
     calls = []
+    envs = []
 
     def __init__(self, command, **kwargs):
         FakePopen.calls.append(command)
+        FakePopen.envs.append(kwargs.get("env"))
         self.pid = os.getpid()
         daemon._write_info({"pid": self.pid, "host": socket.gethostname(), "interval": 120,
                             "started": "test", "beat": time.time(), "beat_text": "test"})
+
+    def poll(self):
+        """Still running (subprocess.Popen.poll: None)."""
+        return None
 
 
 @pytest.fixture(autouse=True)
 def no_real_daemon(tmp_path, monkeypatch):
     """For EVERY test: the registry and the daemon's files in a temporary
-    XBULK_HOME (never ~/.xbulk), and daemon.spawn replaced by FakePopen."""
+    XBULK_HOME (never ~/.xbulk), daemon.spawn replaced by FakePopen, and
+    daemon.missing_commands told that sbatch / squeue / scancel exist."""
     monkeypatch.setenv("XBULK_HOME", str(tmp_path / "xbulk_home"))
     monkeypatch.setattr(daemon, "spawn", FakePopen)
-    FakePopen.calls = []
+    # this machine has no SLURM: the daemon must not refuse to start for that
+    # (tests/test_daemon.py tests the refusal itself)
+    monkeypatch.setattr(daemon, "missing_commands", lambda env: [])
+    FakePopen.calls, FakePopen.envs = [], []
     return FakePopen
+
+
+# the real daemon.missing_commands, before no_real_daemon replaces it
+REAL_MISSING_COMMANDS = daemon.missing_commands
 
 
 @pytest.fixture

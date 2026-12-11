@@ -52,8 +52,21 @@ All DFT calculations run on a SLURM cluster.
     never in the middle of an advance. Log `~/.xbulk/daemon.log` (rotated), output `daemon.out`.
   - **Restarts**: `XBulk daemon start` is idempotent (a live daemon: exit code 0), so after a logout or a
     reboot of the login node it is restarted by `XBulk run`, by hand, or by crontab
-    (`*/10 * * * * XBulk daemon start --quiet`). Everything is on disk, so a restarted daemon goes on
-    where the old one was (below: submissions and locks left in the middle).
+    (`*/10 * * * * bash -lc "$HOME/.local/bin/XBulk daemon start --quiet"`: a login shell and the full
+    path, cron knows neither `~/.local/bin` nor the modules). Everything is on disk, so a restarted
+    daemon goes on where the old one was (below: submissions and locks left in the middle).
+  - **Environment** (review of 2026-12-11): sbatch passes the environment of whoever submits to the job
+    (`--export=ALL`), and the daemon may have been started by crontab, with an almost empty one (no
+    `module` command, no SLURM in `PATH`). So `XBulk run` (and `XBulk daemon start` without `--quiet`)
+    keeps its environment in `~/.xbulk/environment.json` (0600; without `SLURM_*` and shell variables,
+    `daemon.save_environment`); the daemon is started with it and gives it to sbatch / squeue / scancel at
+    every cycle (`daemon.CachedRun`): the jobs get the environment of the user's last `XBulk run`. A
+    daemon without sbatch / squeue / scancel in `PATH` refuses to start, with the reason.
+  - **Never dies, never two** (review of 2026-12-11): an error outside the runs (runs.json unreadable,
+    the home full) is logged and the next cycle tries again; the beat is written after every run, and a
+    daemon that finds another live one named in `daemon.json` stops (`daemon.TakenOver`). A transient
+    SLURM error (controller unreachable) is only "try again" for 15 min (`TRANSIENT_GRACE`), then an
+    error with its mail: a restart of the controller does not send one mail per run.
   - Why one daemon and on the login node (discussion of 2026-12-11): one process and one squeue per cycle
     for every run, runs picked up without starting anything; on the login node sbatch/squeue are always
     there, no time limit, no queue, no cost, and no requirement on the compute nodes. A daemon as a job on
@@ -99,6 +112,11 @@ All DFT calculations run on a SLURM cluster.
 - **Folders of the jobs** (2026-12-11, `config._job_folder`): run folder and scratch folder without spaces,
   `%`, quotes or `\`, refused when the YAML is read: `#SBATCH --output=<run folder>/jobs/...` is not quoted
   and `%` is a SLURM placeholder.
+- **Registry** `~/.xbulk/runs.json`: written under a lock with a temporary file of the process
+  (`orchestrator.register`): two `XBulk run` at once never lose a run.
+- **Scratch**: pw.x's files of a good calculation are removed at once, those of a failed one when it runs
+  again from scratch (`orchestrator._resume`), and the whole `<scratch_dir>/<prefix>` when the run is done
+  (all unless `keep_tmp`).
 - The state lives in `<run>/state.json` (JSON, written atomically), never only in memory, with a hash of the
   YAML: if the physics of the YAML changes, XBulk stops (new prefix needed); `cluster`, `run_dir`,
   `scratch_dir`, `max_restarts`, `keep_tmp`, `max_extra`, `verification`, `recheck`, `notify` may change
@@ -631,9 +649,15 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 
 | Weak points (plan of 2026-12-11, second part) | `config.py`, new `cluster.py` + `validate.py`, `slurm.py`, `orchestrator.py`, `cli.py`, new `check.py`, `phases.py`, `sbatch_keys.py`, `results.py`; `input_template.yaml`, new `input_template_short.yaml`; tests: `conftest.py`, new `test_check.py`, new `test_references.py` | Steps 1-3 committed (af8f35d pseudopotentials: `dual` / `spin` required, UPF sha256 in the fingerprint; 1e563f4 alerts: exit codes, `error.json`, STALLED, sbatch retry; af8577e watchdog job; 425d887 `notify` section). Steps 4-8 committed (d26aa53, 2026-12-11): step 4, SLURM states from `squeue` only, `XBulk check`, CPU example in the template, lock without two holders, job folders without spaces / `%`; step 5, noise of the fits in the verification (`phases.compare_fits`); step 6, raised values kept across a recheck (`phases._with_floor`); step 7, `check_launch` from the QE 7.4.1 source, `test_references.py`, `cluster.py` + `validate.py` split from `config.py` (971 -> 698 lines); step 8, `input_template_short.yaml`. Step 9, documentation (141c9a6). Tested on the fake cluster only |
 
-| Daemon (plan of 2026-12-11, third part) | new `daemon.py`, `orchestrator.py` (`advance(resume)`, `_submit` in two steps, `_recover`, `_results`, `_slurm_problems`, `Lock._abandoned`), `slurm.py` (job script without python, `_queue`, `find_job`, new check script), `cluster.py` (watchdog and SLURM mail removed), `config.py` (`notify_email`), `cli.py` (`XBulk daemon`), `check.py`, `phases.py`; templates; tests: new `test_daemon.py`, `conftest.py` (FakePopen, no advance in the tasks) | Step 1, the daemon (141c9a6). **To commit** (2026-12-11): step 2, the distributed mechanism removed (watchdog, `XBulk advance`, python in the jobs); step 3, mails from the daemon; step 4, submission without doubles; step 5, clear stops, results that never fail the run, SLURM log among the problems, locks of dead processes freed at once; step 6, `XBulk check` for the daemon; step 7, this documentation. Tested on the fake cluster only, and the real detached daemon started / stopped locally (no runs) |
+| Daemon (plan of 2026-12-11, third part) | new `daemon.py`, `orchestrator.py` (`advance(resume)`, `_submit` in two steps, `_recover`, `_results`, `_slurm_problems`, `Lock._abandoned`), `slurm.py` (job script without python, `_queue`, `find_job`, new check script), `cluster.py` (watchdog and SLURM mail removed), `config.py` (`notify_email`), `cli.py` (`XBulk daemon`), `check.py`, `phases.py`; templates; tests: new `test_daemon.py`, `conftest.py` (FakePopen, no advance in the tasks) | Step 1, the daemon (141c9a6); steps 2-7 (675e873): step 2, the distributed mechanism removed (watchdog, `XBulk advance`, python in the jobs); step 3, mails from the daemon; step 4, submission without doubles; step 5, clear stops, results that never fail the run, SLURM log among the problems, locks of dead processes freed at once; step 6, `XBulk check` for the daemon; step 7, this documentation. Then a second review (seven points,
+to commit): the jobs get the environment of the last `XBulk run` (`environment.json`), the crontab line
+fixed (`bash -lc` and the full path), a daemon without SLURM in `PATH` refuses to start, errors outside the
+runs never kill the daemon, transient SLURM errors wait 15 min before an error mail, beat after each run
+and a daemon that finds another stops, the registry under a lock, the scratch of failed calculations and
+of finished runs removed. Tested on the fake cluster only, and the real detached daemon started / stopped
+locally (no runs) |
 
-- Tests: 811, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
+- Tests: 824, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
   (skipped where that folder does not exist) and check the pressures quoted in section 2.
 - Example inputs: `python examples/write_test_input.py <file.yaml>` writes the whole sequence in
   `<prefix>_inputs/<n>_<step>/<calculation name>.pwi` and the job script of each step in
@@ -710,6 +734,8 @@ against PBE literature values).
 - The daemon lives on the login node: a site that kills user processes at logout or reboots the login
   nodes stops it; nothing is lost (everything is on disk), but runs wait until it is started again
   (`XBulk run`, `XBulk daemon start`, crontab). Between two cycles (default 2 min) nothing moves.
+- The jobs get the environment of the LAST `XBulk run` (environment.json): modules changed later reach
+  them only with another `XBulk run` (or `XBulk daemon start` typed in a shell).
 - A lock left by a process of ANOTHER login node is freed only after 15 min (its pid cannot be checked
   from here); on the same host after a reboot, too, if the pid was given to another process.
 - If the daemon restarts and its first cycle cannot read a run's `input.yaml`, the address of `notify` is

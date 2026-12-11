@@ -114,11 +114,18 @@ with `XBulk daemon start` (nothing is lost: everything is on disk), or let cront
 do it:
 
 ```
-*/10 * * * * XBulk daemon start --quiet
+*/10 * * * * bash -lc "$HOME/.local/bin/XBulk daemon start --quiet"
 ```
 
-(ask the admins of the cluster whether a light background process is allowed on
-the login node).
+(a login shell and the full path: cron knows neither `~/.local/bin` nor your
+modules; ask the admins of the cluster whether a light background process is
+allowed on the login node).
+
+The jobs the daemon submits get the environment of your last `XBulk run` (kept in
+`~/.xbulk/environment.json`, readable by you only): load your modules before
+`XBulk run`, as you would before `sbatch`. A daemon whose `PATH` has no `sbatch`
+refuses to start and says why. When the scheduler cannot be reached for a moment,
+the daemon only tries again; it reports an error after 15 minutes.
 
 ## When something goes wrong
 

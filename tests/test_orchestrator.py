@@ -534,3 +534,31 @@ def test_lock_of_a_dead_process_on_this_host(tmp_path):
                 pass
         import shutil
         shutil.rmtree(lock)
+
+
+# ------------------------------------------------------------------ scratch
+
+@pytest.mark.parametrize("keep", [False, True])
+def test_scratch_removed_at_the_end(make_yaml, cluster, config_of, keep):
+    """keep_tmp false: when the run is done, its whole scratch folder goes
+    (also the files of calculations that failed and ran again); true: kept."""
+    config = start(make_yaml, cluster, config_of, lambda d: d.update(keep_tmp=keep))
+    leftover = config.scratch_folder / "1_cutoff" / "old_failed.save"
+    leftover.mkdir(parents=True)
+    cluster.run_all(config, converging)
+    assert load_state(config.run_folder)["phase"] == "done"
+    assert config.scratch_folder.exists() is keep
+
+
+def test_resume_cleans_the_scratch_of_failed_calculations(make_yaml, cluster, config_of):
+    """A failed calculation runs again from scratch: its old files go first."""
+    config = start(make_yaml, cluster, config_of)
+    first, *others = cluster.active()
+    name = cluster.task(config, first)["name"]
+    cluster.finish(config, first, kind="error")
+    for task in others:
+        cluster.finish(config, task, converging)
+    files = config.scratch_folder / "1_cutoff" / f"{name}.save"
+    files.mkdir(parents=True)
+    assert "submitted" in advance(config, run=cluster)          # XBulk run: resume
+    assert not files.exists()

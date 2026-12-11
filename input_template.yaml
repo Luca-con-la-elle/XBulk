@@ -547,8 +547,13 @@ recheck:
 # reads the outputs of the tasks that have ended, decides and submits the next
 # phase. "XBulk run" starts it if it is not running; "XBulk status" says if it
 # is. If the login node kills it (logout, reboot), "XBulk daemon start" (or
-# XBulk run) starts it again, or a crontab line does it for you:
-#   */10 * * * * XBulk daemon start --quiet
+# XBulk run) starts it again, or a crontab line does it for you (crontab -e; a
+# login shell and the full path, because cron knows neither ~/.local/bin nor the
+# modules):
+#   */10 * * * * bash -lc "$HOME/.local/bin/XBulk daemon start --quiet"
+# The jobs the daemon submits get the environment of your last "XBulk run" (kept
+# in ~/.xbulk/environment.json, readable by you only): load your modules before
+# XBulk run, as you would before sbatch.
 # To see the job scripts before submitting anything:
 #   python examples/write_test_input.py my.yaml   (<prefix>_inputs/jobs/, one per phase)
 #

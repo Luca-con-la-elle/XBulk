@@ -53,10 +53,11 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
   (`phases._with_floor`), `check_launch` from the QE 7.4.1 source, `tests/test_references.py`, `cluster.py` +
   `validate.py` out of `config.py`, `input_template_short.yaml`; step 9, docs (141c9a6).
 - 2026-12-11, the daemon (plan in 7 steps, PLAN.md section 9): one background process per user on the
-  login node moves every run (`daemon.py`); the jobs only run pw.x. Step 1 committed (141c9a6); steps 2-7
-  to commit: watchdog and `XBulk advance` removed, mails from the daemon, submission in two steps
+  login node moves every run (`daemon.py`); the jobs only run pw.x. Step 1 committed (141c9a6), steps 2-7
+  committed (675e873): watchdog and `XBulk advance` removed, mails from the daemon, submission in two steps
   (`_recover`), clear stops / safe results / SLURM log in the problems / locks of dead processes freed,
-  `XBulk check` for the daemon, docs. 811 tests pass. Next: the test cluster (`XBulk check`, a small Au
+  `XBulk check` for the daemon, docs; then a second review, to commit (environment of the jobs, crontab line,
+  daemon that never dies / never two, transient SLURM errors, registry lock, scratch cleanup). 824 tests pass. Next: the test cluster (`XBulk check`, a small Au
   run, the daemon across a logout, a deliberate `scancel`), then leonardo.
 - VSCode once undid PLAN.md to an old version (an "undo" on an open tab). If PLAN.md looks
   old (e.g. lattice names like cF or the package called qe_eos), stop and tell the user.
@@ -104,7 +105,10 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
   the compute nodes). The daemon (`daemon.py`, one per user, on the login node, `~/.xbulk/daemon.json`)
   calls `orchestrator.advance(..., resume=False)` on every registered run each cycle (default 120 s); it
   sends the mails of `notify` (done, stopped, new error). `XBulk run` starts it; `XBulk daemon start` is
-  idempotent (crontab can restart it). State in `<run>/state.json`, log in `<run>/xbulk.log`, lock
+  idempotent (crontab, with `bash -lc "$HOME/.local/bin/XBulk daemon start --quiet"`, can restart it).
+  The jobs get the environment of the last `XBulk run` (`~/.xbulk/environment.json`, passed to every
+  SLURM command of the daemon); transient SLURM errors wait 15 min before an error; a daemon that finds
+  another in `daemon.json` stops. State in `<run>/state.json`, log in `<run>/xbulk.log`, lock
   `<run>/lock` (+ `lock.break`; a lock of a dead process on this host is freed at once), failures of the
   daemon's advance in `<run>/error.json`, copy of the YAML in `<run>/input.yaml` (the daemon reads it).
   Each submission has its own job name and is saved in two steps (`orchestrator._submit`, `_recover`).

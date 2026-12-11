@@ -342,3 +342,163 @@ def test_no_mail_command(monkeypatch, make_yaml, cluster, capsys):
     capsys.readouterr()
     main(["status", str(path)], run=cluster)
     assert "WARNING: no mail command" in capsys.readouterr().out
+
+
+# ------------------------------------------- the environment of the jobs
+
+class Recorder:
+    """A fake SLURM that records the environment of every command."""
+
+    def __init__(self, cluster):
+        self.cluster, self.envs = cluster, []
+
+    def __call__(self, command, **kwargs):
+        self.envs.append((command[0], kwargs.get("env")))
+        return self.cluster(command, **kwargs)
+
+
+def test_environment_is_kept_private_and_clean():
+    """environment.json: no variables of a SLURM job or of the shell, readable
+    by the user only."""
+    daemon.save_environment({"PATH": "/opt/slurm/bin:/usr/bin", "MODULEPATH": "/m",
+                             "SLURM_JOB_ID": "77", "PWD": "/somewhere", "XBULK_DAEMON": "1"})
+    assert daemon.load_environment() == {"PATH": "/opt/slurm/bin:/usr/bin", "MODULEPATH": "/m"}
+    assert (daemon.home() / daemon.ENV_FILE).stat().st_mode & 0o777 == 0o600
+
+
+def test_slurm_commands_get_the_users_environment(make_yaml, cluster, config_of):
+    """The daemon gives sbatch and squeue the environment of the last
+    "XBulk run", whatever its own (e.g. started by crontab)."""
+    config = start_run(make_yaml, cluster, config_of)
+    daemon.save_environment({"PATH": "/opt/slurm/bin:/usr/bin", "LOADEDMODULES": "qe"})
+    for task in cluster.active():
+        cluster.finish(config, task, advance_now=False)
+    recorder = Recorder(cluster)
+    daemon.cycle(recorder)
+    assert recorder.envs and all(env["LOADEDMODULES"] == "qe" for _, env in recorder.envs)
+    assert "sbatch" in [name for name, _ in recorder.envs]
+
+
+def test_run_keeps_the_environment_and_start_uses_it(make_yaml, cluster, no_real_daemon,
+                                                     monkeypatch):
+    """XBulk run keeps the environment of its shell; the daemon is started
+    with it; a "daemon start --quiet" (crontab) does not overwrite it."""
+    monkeypatch.setenv("LOADEDMODULES", "python/3.11")
+    main(["run", str(make_yaml())], run=cluster)
+    assert daemon.load_environment()["LOADEDMODULES"] == "python/3.11"
+    assert no_real_daemon.envs[0]["LOADEDMODULES"] == "python/3.11"
+    monkeypatch.setenv("LOADEDMODULES", "")
+    daemon.home().joinpath(daemon.DAEMON_FILE).unlink()      # the daemon has died
+    main(["daemon", "start", "--quiet"])
+    assert daemon.load_environment()["LOADEDMODULES"] == "python/3.11"
+    assert no_real_daemon.envs[1]["LOADEDMODULES"] == "python/3.11"
+
+
+def test_daemon_without_slurm_refuses_to_start(cluster, monkeypatch, tmp_path):
+    """sbatch / squeue / scancel not in PATH (e.g. crontab's environment): the
+    daemon does not start, and says how to start it."""
+    import conftest
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    for name in daemon.SLURM_COMMANDS:
+        (folder / name).write_text("#!/bin/sh\n")
+        (folder / name).chmod(0o755)
+    assert conftest.REAL_MISSING_COMMANDS({"PATH": str(folder)}) == []
+    assert conftest.REAL_MISSING_COMMANDS({"PATH": "/nowhere"}) == list(daemon.SLURM_COMMANDS)
+    monkeypatch.setattr(daemon, "missing_commands", lambda env: ["sbatch"])
+    message = daemon.serve(60, run=cluster, max_cycles=1)
+    assert message.startswith("sbatch not found in PATH") and "bash -lc" in message
+    assert daemon.read_info() is None
+
+
+# ------------------------------------------------ a daemon that does not die
+
+def test_cycle_error_outside_the_runs_does_not_kill_the_daemon(cluster):
+    """runs.json unreadable: the cycle fails, the daemon logs it and goes on."""
+    daemon.home().mkdir(parents=True, exist_ok=True)
+    (daemon.home() / "runs.json").write_text("{not json")
+    assert daemon.serve(60, run=cluster, sleep=lambda s: None, max_cycles=2) \
+        == "daemon stopped after 2 cycle(s)"
+    log = (daemon.home() / daemon.LOG_FILE).read_text()
+    assert "the cycle failed" in log and "runs.json is not valid JSON" in log
+
+
+def test_a_daemon_that_finds_another_in_its_place_stops(cluster):
+    """It looked dead (a long cycle), another one started: the old one sees
+    daemon.json name the other at its next beat, and stops, leaving it alone."""
+    def sleep(seconds):
+        daemon._write_info(info(os.getppid()))      # another live daemon took over
+    message = daemon.serve(60, run=cluster, sleep=sleep, max_cycles=5)
+    assert message == "daemon stopped after 1 cycle(s)"
+    assert daemon.read_info()["pid"] == os.getppid()
+    assert "this one stops" in (daemon.home() / daemon.LOG_FILE).read_text()
+
+
+def test_beat_after_each_run(make_yaml, cluster, config_of):
+    configs = [start_run(make_yaml, cluster, config_of, name) for name in ("A.yaml", "B.yaml")]
+    beats = []
+    daemon.cycle(cluster, beat=lambda: beats.append(1))
+    assert len(beats) == len(configs)
+
+
+# ------------------------------------------ SLURM unreachable for a moment
+
+class Unreachable:
+    """squeue fails as when the controller restarts (a transient error)."""
+
+    def __init__(self, cluster):
+        self.cluster = cluster
+
+    def __call__(self, command, **kwargs):
+        if command[0] == "squeue":
+            import subprocess
+            return subprocess.CompletedProcess(command, 1, "", "slurm_load_jobs error: "
+                                               "Unable to contact slurm controller")
+        return self.cluster(command, **kwargs)
+
+
+def test_transient_slurm_error_waits_before_complaining(make_yaml, cluster, config_of):
+    """For TRANSIENT_GRACE seconds: "try again", no error.json, no mail; then
+    an error like the others (one mail)."""
+    config = start_run(make_yaml, cluster, config_of, change=with_mail)
+    box = Mailbox()
+    message = daemon.cycle(Unreachable(cluster), mail=box)[str(config.run_folder)]
+    assert message.startswith("SLURM not reachable")
+    assert not (config.run_folder / ERROR_FILE).exists() and box.mails == []
+    daemon._transient_since[str(config.run_folder)] -= daemon.TRANSIENT_GRACE + 1
+    daemon.cycle(Unreachable(cluster), mail=box)
+    assert (config.run_folder / ERROR_FILE).exists() and box.subjects == ["XBulk Au: error"]
+    # SLURM is back: the clock starts again next time
+    daemon.cycle(cluster, mail=box)
+    assert str(config.run_folder) not in daemon._transient_since
+
+
+# ----------------------------------------------------------------- registry
+
+def test_registry_keeps_every_run_and_names_a_broken_file(make_yaml, cluster, config_of):
+    for name in ("A.yaml", "B.yaml", "C.yaml"):
+        start_run(make_yaml, cluster, config_of, name)
+    assert len(json.loads((daemon.home() / "runs.json").read_text())) == 3
+    assert not list(daemon.home().glob("*.tmp"))
+    (daemon.home() / "runs.json").write_text("{")
+    from XBulk.orchestrator import registered_runs
+    with pytest.raises(ValueError, match="runs.json is not valid JSON"):
+        registered_runs()
+
+
+def test_start_reports_a_daemon_that_ended_at_once(monkeypatch, capsys):
+    """The new process ends before its first beat (e.g. no sbatch in PATH):
+    "XBulk daemon start" says why at once, with exit code 1."""
+    class Ended:
+        def __init__(self, command, **kwargs):
+            self.pid = 2 ** 22 + 1
+            kwargs["stdout"].write("sbatch, squeue, scancel not found in PATH (/usr/bin)\n")
+
+        def poll(self):
+            return 1
+    monkeypatch.setattr(daemon, "spawn", Ended)
+    started, message = daemon.start(120, sleep=lambda s: None)
+    assert not started
+    assert message == "the daemon did not start: sbatch, squeue, scancel not found in PATH (/usr/bin)"
+    assert main(["daemon", "start", "--quiet"]) == 1
+    assert "did not start" in capsys.readouterr().out

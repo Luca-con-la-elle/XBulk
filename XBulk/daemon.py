@@ -19,13 +19,20 @@ is shared by the login nodes, so the daemon is seen from all of them):
     daemon.log     what the daemon did (rotated: 1 MB x 3)
     daemon.out     its standard output and error (crashes before the log starts)
     daemon.stop    a request to stop, written by "XBulk daemon stop"
+    environment.json  the environment of the user's last "XBulk run" (or
+                   "XBulk daemon start"), readable by the user only: the daemon
+                   gives it to sbatch / squeue / scancel at every cycle, so the
+                   jobs get the environment of a login shell (PATH, the
+                   "module" command, ...) also when the daemon itself was
+                   started by crontab, whose environment is almost empty
     lock/          taken while a daemon starts (orchestrator.Lock): never two
 
 Alive: the last beat is younger than 3 intervals + 60 s, and, when it runs on
 this host, its process exists. "XBulk daemon start" is idempotent (a live
 daemon: nothing to do, exit code 0), so a crontab line can restart it after
-a logout or a reboot of the login node:
-    */10 * * * * XBulk daemon start --quiet
+a logout or a reboot of the login node (a login shell, bash -l, and the full
+path: cron knows neither ~/.local/bin nor the modules):
+    */10 * * * * bash -lc "$HOME/.local/bin/XBulk daemon start --quiet"
 
 E-mails (notify section of the YAML, Config.notify_email): the daemon writes
 when a run ends, when it stops (the reason), and when an advance fails with
@@ -52,11 +59,14 @@ from pathlib import Path
 
 from .orchestrator import (BusyError, Lock, advance, load_state, process_alive, read_error,
                            record_error, registered_runs, registry_path)
+from .slurm import SlurmError
 
 DAEMON_FILE = "daemon.json"
 LOG_FILE = "daemon.log"
 OUT_FILE = "daemon.out"
 STOP_FILE = "daemon.stop"
+ENV_FILE = "environment.json"
+CRONTAB_LINE = '*/10 * * * * bash -lc "$HOME/.local/bin/XBulk daemon start --quiet"'
 
 DEFAULT_INTERVAL = 120       # s between two cycles
 MIN_INTERVAL = 30            # s: schedulers ask users not to call squeue too often
@@ -65,6 +75,22 @@ MIN_INTERVAL = 30            # s: schedulers ask users not to call squeue too of
 DAEMON_LOCK_WAIT = 10        # s
 # Seconds to wait, after starting a detached daemon, for its first beat
 START_WAIT = 10
+# A TRANSIENT SLURM error (the controller busy or unreachable, slurm.SlurmError
+# .transient) of a run is only "try again" for this long; then it is an error
+# like the others (error.json, a mail). A restart of the controller must not
+# send one mail per run.
+TRANSIENT_GRACE = 900        # s
+# Commands the daemon needs in its PATH
+SLURM_COMMANDS = ("sbatch", "squeue", "scancel")
+# Variables of the environment not to keep (environment.json): those of the
+# current shell or SLURM job (a "XBulk run" typed inside an allocation must
+# not give its job's variables to every later job), and the daemon's own mark
+ENV_DROP = ("PWD", "OLDPWD", "SHLVL", "_", "XBULK_DAEMON")
+ENV_DROP_PREFIXES = ("SLURM_",)
+
+
+class TakenOver(Exception):
+    """daemon.json names another live daemon: this one must stop (_beat)."""
 
 # The program that starts a detached daemon: subprocess.Popen, replaced in the
 # tests (tests/conftest.py) so that no real daemon is ever started there
@@ -109,6 +135,44 @@ def is_alive(info, clock=time.time):
     if info["host"] == socket.gethostname() and not process_alive(info["pid"]):
         return False
     return True
+
+
+# ------------------------------------------------------------- environment
+
+def save_environment(env=None):
+    """Keep the environment of this command (default os.environ) in
+    environment.json, without ENV_DROP and SLURM_*, readable and writable by
+    the user only (0600: it may hold tokens). Called by cli.py for "XBulk run"
+    and "XBulk daemon start" typed by the user (not with --quiet: crontab's
+    environment is the one NOT to keep). Read by load_environment."""
+    data = {key: value for key, value in (os.environ if env is None else env).items()
+            if key not in ENV_DROP and not key.startswith(ENV_DROP_PREFIXES)}
+    folder = home()
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / ENV_FILE
+    temporary = folder / f"{ENV_FILE}.{os.getpid()}.tmp"
+    # os.open with mode 0o600: the file is born private (no window where
+    # others could read it)
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w") as file:
+        json.dump(data, file)
+    os.replace(temporary, path)
+
+
+def load_environment():
+    """The environment kept by save_environment, or None. Used by start (the
+    daemon's own environment) and cycle (the SLURM commands, every cycle: the
+    last "XBulk run" counts)."""
+    try:
+        return json.loads((home() / ENV_FILE).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def missing_commands(env):
+    """The SLURM_COMMANDS not found in the PATH of env. Used by serve: a daemon
+    that cannot submit or ask the queue refuses to start, with the reason."""
+    return [name for name in SLURM_COMMANDS if shutil.which(name, path=env.get("PATH", "")) is None]
 
 
 # ------------------------------------------------------------------ e-mails
@@ -185,12 +249,16 @@ class CachedRun:
     Every run asks "squeue -h -r -u <user> ..." (slurm.job_states), the same
     command: the first answer is kept and given to the others, so one cycle
     calls squeue once whatever the number of runs. Other commands (sbatch,
-    scancel) always run. A failure is not kept: the next run asks again."""
+    scancel) always run. A failure is not kept: the next run asks again.
+    env: the environment of every command (load_environment), or None (the
+    daemon's own)."""
 
-    def __init__(self, run):
-        self.run, self.answers = run, {}
+    def __init__(self, run, env=None):
+        self.run, self.answers, self.env = run, {}, env
 
     def __call__(self, command, **kwargs):
+        if self.env is not None:
+            kwargs.setdefault("env", self.env)
         if command[0] != "squeue":
             return self.run(command, **kwargs)
         key = tuple(command)
@@ -203,13 +271,25 @@ class CachedRun:
 
 
 def _beat(info):
-    """Update the beat in daemon.json (time of this cycle)."""
+    """Update the beat in daemon.json. Done at the start of each cycle and
+    after each run (a long cycle must not look like a dead daemon). If
+    daemon.json names another daemon that is alive (one started while this
+    one looked dead), raise TakenOver: this one stops, never two at once.
+    Used by serve."""
+    current = read_info()
+    if (current and (current["pid"], current["host"]) != (info["pid"], info["host"])
+            and is_alive(current)):
+        raise TakenOver(current)
     info["beat"] = time.time()
     info["beat_text"] = datetime.now().isoformat(timespec="seconds")
     _write_info(info)
 
 
-def cycle(run=subprocess.run, mail=None):
+# when each run first met the transient SLURM error it still has (cycle)
+_transient_since = {}
+
+
+def cycle(run=subprocess.run, mail=None, beat=None):
     """One look at every registered run: advance those that are neither done
     nor stopped. Returns {run folder: what advance said, or the error}.
 
@@ -220,12 +300,17 @@ def cycle(run=subprocess.run, mail=None):
     resumes a run the user, or XBulk, has stopped.
     mail(address, subject, body): notify, or a fake in the tests; called for
     the events of runs with an address (_events; a new error).
+    beat(): called after each run (serve: _beat), may raise TakenOver.
+    A transient SLURM error (the controller unreachable for a moment) is only
+    "try again" during TRANSIENT_GRACE seconds: no error.json, no mail.
+    SLURM commands get the environment of the user's last "XBulk run"
+    (load_environment, read at every cycle).
     Used by serve and the tests.
     """
     mail = mail or notify
     # imported here: cli.py imports this module
     from .cli import resolve, setup_logging
-    cached = CachedRun(run)
+    cached = CachedRun(run, load_environment())
     results = {}
     for name in registered_runs():
         folder = Path(name)
@@ -243,6 +328,7 @@ def cycle(run=subprocess.run, mail=None):
             setup_logging(config.run_folder, echo=False)
             logged = True
             message = advance(config, run=cached, lock_wait=DAEMON_LOCK_WAIT, resume=False)
+            _transient_since.pop(str(folder), None)
             address = config.notify_email
             if address:
                 after = load_state(folder)
@@ -251,6 +337,15 @@ def cycle(run=subprocess.run, mail=None):
         except BusyError:
             message = "busy (another XBulk holds its lock): next cycle"
         except Exception as error:                     # noqa: BLE001 (one run must not stop the others)
+            if isinstance(error, SlurmError) and error.transient:
+                since = _transient_since.setdefault(str(folder), time.time())
+                if time.time() - since < TRANSIENT_GRACE:
+                    message = f"SLURM not reachable ({error}): next cycle"
+                    results[str(folder)] = message
+                    dlog.warning("%s: %s", folder.name, message)
+                    if beat:
+                        beat()
+                    continue
             dlog.exception("%s: advance failed", folder)
             if logged:                  # else the handler still points to the previous run
                 logging.getLogger("XBulk").exception("the daemon could not move the run on")
@@ -266,6 +361,8 @@ def cycle(run=subprocess.run, mail=None):
                      "It tries again at every cycle; fix the cause (XBulk status for details).")
         results[str(folder)] = message
         dlog.info("%s: %s", folder.name, message)
+        if beat:
+            beat()
     return results
 
 
@@ -312,6 +409,13 @@ def serve(interval=DEFAULT_INTERVAL, run=subprocess.run, sleep=time.sleep, max_c
     sets a flag. max_cycles: for the tests. Used by cli.py
     ("XBulk daemon start --foreground")."""
     _setup_log()
+    missing = missing_commands(os.environ)
+    if missing:
+        message = (f"{', '.join(missing)} not found in PATH ({os.environ.get('PATH', '')}): "
+                   "the daemon could not submit or watch jobs. Start it from a login shell "
+                   f"(XBulk run, XBulk daemon start; in crontab: {CRONTAB_LINE})")
+        dlog.error(message)
+        return message
     other = claim(interval)
     if other is not None:
         return f"a daemon is already running on {other['host']} (pid {other['pid']})"
@@ -330,8 +434,17 @@ def serve(interval=DEFAULT_INTERVAL, run=subprocess.run, sleep=time.sleep, max_c
     cycles = 0
     try:
         while not stopping and not (home() / STOP_FILE).exists():
-            _beat(info)
-            cycle(run)
+            try:
+                _beat(info)
+                cycle(run, beat=lambda: _beat(info))
+            except TakenOver as other:
+                dlog.warning("another daemon runs on %s (pid %s): this one stops",
+                             other.args[0]["host"], other.args[0]["pid"])
+                break
+            except Exception:                  # noqa: BLE001 (the daemon must not die)
+                # outside the runs (runs.json unreadable, the home full, ...):
+                # logged, and the next cycle tries again
+                dlog.exception("the cycle failed; trying again at the next one")
             cycles += 1
             if max_cycles is not None and cycles >= max_cycles:
                 break
@@ -360,8 +473,10 @@ def start(interval=DEFAULT_INTERVAL, clock=time.time, sleep=time.sleep):
     The new process is "python -m XBulk daemon start --foreground", with the
     same python (absolute path) and environment, in a new session
     (start_new_session: it survives the end of this command and of the
-    terminal), stdin from /dev/null, output appended to daemon.out. Then wait
-    up to START_WAIT s for its first beat. Idempotent: with a live daemon,
+    terminal), stdin from /dev/null, output appended to daemon.out, with the
+    environment of environment.json (load_environment). Then wait
+    up to START_WAIT s for its first beat; if it ends before (e.g. no sbatch in
+    its PATH), its last line is the answer. Idempotent: with a live daemon,
     nothing is started. Used by cli.py ("XBulk daemon start", "XBulk run")."""
     if interval < MIN_INTERVAL:
         raise ValueError(f"interval: at least {MIN_INTERVAL} s (schedulers ask users not to "
@@ -371,16 +486,25 @@ def start(interval=DEFAULT_INTERVAL, clock=time.time, sleep=time.sleep):
         return False, f"daemon already running on {info['host']} (pid {info['pid']})"
     folder = home()
     folder.mkdir(parents=True, exist_ok=True)
+    # the environment of the user's last "XBulk run" (save_environment), also
+    # when this command comes from crontab: the daemon's python may need the
+    # libraries of a module (LD_LIBRARY_PATH), and its SLURM commands a PATH
+    environment = load_environment() or dict(os.environ)
     with open(folder / OUT_FILE, "a") as out:
         process = spawn([sys.executable, "-m", "XBulk", "daemon", "start", "--foreground",
                          "--interval", str(int(interval))],
                         stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
-                        cwd=folder, start_new_session=True)
+                        cwd=folder, start_new_session=True, env=environment)
     for _ in range(START_WAIT):
         info = read_info()
         if info and info["pid"] == process.pid:
             return True, f"daemon started on {info['host']} (pid {process.pid}), " \
                          f"a cycle every {int(interval)} s"
+        if process.poll() is not None:
+            # it has already ended: its reason is the last line it printed
+            lines = (folder / OUT_FILE).read_text(errors="replace").strip().splitlines()
+            return False, ("the daemon did not start: " + (lines[-1] if lines else
+                                                            f"see {folder / OUT_FILE}"))
         sleep(1)
     return True, (f"daemon launched (pid {process.pid}) but it has not reported yet: "
                   f"XBulk daemon status, and {folder / OUT_FILE} if it does not start")

@@ -382,7 +382,7 @@ def advance(config, *, dry_run=False, run=subprocess.run, lock_wait=LOCK_WAIT, r
         if state["stop_reason"]:
             if not resume:
                 return f"stopped: {state['stop_reason']}"
-            _resume(state)
+            _resume(config, state)
 
         before = (state["phase"], state["stop_reason"])
         message = _step(config, state, run)
@@ -394,6 +394,11 @@ def advance(config, *, dry_run=False, run=subprocess.run, lock_wait=LOCK_WAIT, r
         if (state["phase"], state["stop_reason"]) != before and (
                 state["phase"] == "done" or state["stop_reason"]):
             _results(config, state)
+        if state["phase"] == "done" and before[0] != "done" and not config.keep_tmp:
+            # nothing will run again: all of pw.x's files of this run go (also
+            # those of calculations that failed and ran again from scratch)
+            shutil.rmtree(config.scratch_folder, ignore_errors=True)
+            log.info("scratch folder %s removed (keep_tmp: false)", config.scratch_folder)
         return message
 
 
@@ -411,16 +416,18 @@ def _results(config, state):
     save_state(config.run_folder, state)
 
 
-def _resume(state):
+def _resume(config, state):
     """"XBulk run" on a stopped run: failed calculations of the current phase
-    run again from scratch (the old output is kept as <name>.pwo.failed), and
-    the rule is applied again (e.g. after max_extra was raised in the YAML)."""
+    run again from scratch (the old output is kept as <name>.pwo.failed; their
+    files in the scratch, useless now, are removed), and the rule is applied
+    again (e.g. after max_extra was raised in the YAML)."""
     log.info("resuming after stop: %s", state["stop_reason"])
     state["stop_reason"] = None
     for calc in phase_calculations(state, state["phase"]):
         if calc["status"] == "failed":
             calc.update(status="pending", restarts=0, problems=[], job=None)
             calc["retry_output"] = True
+            _clean_scratch(config, calc)
 
 
 def _step(config, state, run):
@@ -605,7 +612,9 @@ def exit_meaning(code):
 
 
 def _clean_scratch(config, calc):
-    """Remove pw.x's files of a good run (<prefix>.save/, wavefunctions, ...)."""
+    """Remove pw.x's files of a calculation (<prefix>.save/, wavefunctions, ...):
+    after a good run (unless keep_tmp), or before one that starts again from
+    scratch (_resume)."""
     for path in scratch_dir(config, calc["phase"]).glob(f"{calc['name']}.*"):
         if path.is_dir():
             shutil.rmtree(path, ignore_errors=True)
@@ -915,24 +924,37 @@ def registry_path():
 
 
 def registered_runs():
-    """{run folder: YAML file} of every run started with "XBulk run"."""
+    """{run folder: YAML file} of every run started with "XBulk run".
+    Raises ValueError, naming the file, if it is not valid JSON (it is
+    written under a lock, so this means a hand edit or a full disk)."""
     path = registry_path()
-    return json.loads(path.read_text()) if path.exists() else {}
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text())
+    except ValueError as error:
+        raise ValueError(f"{path} is not valid JSON ({error}): fix or remove it, then "
+                         "XBulk run each run again") from None
 
 
 def register(config):
-    """Add this run to the registry, so that "XBulk status" lists it, with the
-    user's YAML (state.json's "yaml" when the Config was read from the copy)."""
-    runs = registered_runs()
+    """Add this run to the registry, so that "XBulk status" lists it and the
+    daemon moves it on, with the user's YAML (state.json's "yaml" when the
+    Config was read from the copy). Read, change and write under the lock of
+    the registry's folder, with a temporary file of this process only: two
+    "XBulk run" at the same time must not lose a run (the daemon would never
+    see it) or mix their writes. Used by cli.py ("XBulk run")."""
     source = str(config.source)
     if is_copy(config):
         state = load_state(config.run_folder)
         source = state["yaml"] if state else source
-    if runs.get(str(config.run_folder)) == source:
-        return
-    runs[str(config.run_folder)] = source
     path = registry_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(runs, indent=1))
-    os.replace(temporary, path)
+    with Lock(path.parent):
+        runs = registered_runs()
+        if runs.get(str(config.run_folder)) == source:
+            return
+        runs[str(config.run_folder)] = source
+        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        temporary.write_text(json.dumps(runs, indent=1))
+        os.replace(temporary, path)
