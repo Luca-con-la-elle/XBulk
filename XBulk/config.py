@@ -25,7 +25,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -33,8 +33,8 @@ from ase.data import chemical_symbols
 
 # The cluster and notify sections live in cluster.py; imported here so that
 # "from XBulk.config import Cluster, KINDS, walltime_seconds" keeps working
-from .cluster import (KINDS, NOTIFY_OPTIONS, OLD_CLUSTER_KEYS, WATCHDOG_DEFAULTS,  # noqa: F401
-                      WATCHDOG_GROUPS, Cluster, read_cluster, read_notify, walltime_seconds)
+from .cluster import (KINDS, OLD_CLUSTER_KEYS, Cluster,  # noqa: F401
+                      read_cluster, read_notify, walltime_seconds)
 from .pw_keys import check_entry
 # ConfigError and the checks of single values (validate.py), under the names
 # this module has always used
@@ -229,6 +229,9 @@ class Config:
     # field(default_factory=dict): a new {} for each Config (a dict default would
     # be shared by all of them)
     pseudo_hashes: dict = field(default_factory=dict)
+    # the address of the notify section, or None: the daemon writes to it when
+    # the run ends, stops or meets an error (daemon.notify); status shows it
+    notify_email: str | None = None
 
     @property
     def run_folder(self):
@@ -661,8 +664,7 @@ def load_config(path, base=None, default_prefix=None):
         pseudos=pseudos,
         ecutwfc=cutoff,
         kpoints=kpoints,
-        # the mail options of notify go into every job (Cluster.mail)
-        cluster=replace(read_cluster(data["cluster"]), mail=read_notify(data.get("notify"))),
+        cluster=read_cluster(data["cluster"]),
         dual=dual,
         energy_tol=_number(tol.get("energy_meV_atom", 1.0), "energy_meV_atom", 0),
         pressure_tol=_number(tol.get("pressure_kbar", 0.5), "pressure_kbar", 0),
@@ -689,6 +691,7 @@ def load_config(path, base=None, default_prefix=None):
         keep_tmp=_boolean(data.get("keep_tmp", False), "keep_tmp"),
         verification=_verification(data.get("verification", {})),
         recheck=_recheck(data.get("recheck", {})),
+        notify_email=read_notify(data.get("notify")),
     )
     # 6. The relations between pw.x keys (pw_keys.check_settings) need the
     #    complete settings of each calculation, which qe_input builds from

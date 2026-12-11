@@ -176,15 +176,14 @@ def fake_output(model, inp, reference, offset=(0.0, 0.0), kind="ok"):
 class FakeCluster:
     """Stands in for subprocess.run (SLURM) and for the compute nodes.
 
-    sbatch: a new job id (1000, 1001, ...), all tasks PENDING. A watchdog
-            (--dependency=afterany:<array>, no --array) is one PENDING job,
-            remembered in self.watchdogs; run_watchdogs starts it when its
-            array has ended.
+    sbatch: a new job id (1000, 1001, ...), all tasks PENDING (a job without
+            --array is one task, listed by squeue as "<id>").
     squeue: the tasks still PENDING (in the queue); ended ones are not listed.
     scancel: tasks CANCELLED.
     finish(): what one task does on a node: write the output (fake pw.x on the
-    task's input) and the marker, then run "XBulk advance"
-    (orchestrator.advance with from_job=True).
+    task's input) and the marker; then, unless told not to, one look of the
+    daemon (orchestrator.advance with resume=False, as daemon.cycle calls it),
+    as if a cycle came right after.
     model: the physics of the fake pw.x (Model).
     """
 
@@ -194,8 +193,9 @@ class FakeCluster:
         self.next_id = 1000
         self.model = Model()
         self.inputs = []               # every input "run", as read by read_input
-        self.refuse_sbatch = 0         # the next N sbatch fail (e.g. from a compute node)
-        self.watchdogs = {}            # watchdog job id -> the array it waits for
+        self.refuse_sbatch = 0         # the next N sbatch fail (e.g. the controller busy)
+        self.singles = set()           # jobs submitted without --array
+        self.names = {}                # job id -> job name (#SBATCH --job-name of its script)
         self.arrays = 0                # job arrays accepted by sbatch
 
     def __call__(self, command, **kwargs):
@@ -209,24 +209,26 @@ class FakeCluster:
             array = re.search(r"--array=0-(\d+)", " ".join(command))
             job = str(self.next_id)
             self.next_id += 1
+            name = re.search(r"#SBATCH --job-name=(\S+)", Path(command[-1]).read_text())
+            self.names[job] = name[1] if name else "job"
             if array:
                 self.jobs[job] = ["PENDING"] * (int(array[1]) + 1)
                 self.arrays += 1
-            else:                                    # a watchdog: one task
-                after = re.search(r"--dependency=afterany:(\d+)", " ".join(command))[1]
+            else:                                    # a single job: one task
                 self.jobs[job] = ["PENDING"]
-                self.watchdogs[job] = after
+                self.singles.add(job)
             out = f"{job}\n"
         elif command[0] == "squeue":
-            # like the real squeue -h -r -u <user> -o "%i|%T": every job of the
-            # user STILL IN THE QUEUE, one line per array task; ended ones are
-            # gone (slurm.job_states reads a missing task as ended)
-            assert "-r" in command and "-u" in command, command
+            # like the real squeue -h -r -u <user> -o "%i|%j|%T": every job of
+            # the user STILL IN THE QUEUE, one line per array task, with its
+            # name; ended ones are gone (slurm.job_states: missing = ended)
+            assert "-r" in command and "-u" in command and command[-1] == "%i|%j|%T", command
             for job, states in self.jobs.items():
-                if job in self.watchdogs:            # a single job: "<id>|STATE"
-                    out += f"{job}|{states[0]}\n" if states[0] == "PENDING" else ""
+                name = self.names.get(job, "job")
+                if job in self.singles:              # a single job: "<id>|name|STATE"
+                    out += f"{job}|{name}|{states[0]}\n" if states[0] == "PENDING" else ""
                     continue
-                out += "".join(f"{job}_{i}|{s}\n" for i, s in enumerate(states)
+                out += "".join(f"{job}_{i}|{name}|{s}\n" for i, s in enumerate(states)
                                if s == "PENDING")
         elif command[0] == "sacct":
             raise AssertionError("XBulk asks squeue, never sacct")
@@ -237,7 +239,7 @@ class FakeCluster:
 
     @property
     def submissions(self):
-        """Job arrays accepted by sbatch (watchdogs and refused ones not counted)."""
+        """Job arrays accepted by sbatch (refused ones not counted)."""
         return self.arrays
 
     def task(self, config, job_task):
@@ -249,8 +251,8 @@ class FakeCluster:
                exit_code=0):
         """Task job_task ends. physics(calc) -> (meV/atom, kbar) offsets on top
         of the model; kind as in fake_output, or "nothing" (no output at all).
-        Then the marker <name>.end with pw.x's exit_code, and advance from the
-        job (unless told not to)."""
+        Then the marker <name>.end with pw.x's exit_code, and one look of the
+        daemon (unless told not to): its message is returned."""
         calc = self.task(config, job_task)
         folder = config.run_folder / phase_folder(config, calc["phase"])
         if kind != "nothing":
@@ -265,32 +267,24 @@ class FakeCluster:
         job, i = job_task.split("_")
         self.jobs[job][int(i)] = "COMPLETED" if kind != "nothing" else "FAILED"
         if advance_now:
-            return advance(config, from_job=True, run=self, lock_wait=0)
+            return advance(config, run=self, lock_wait=0, resume=False)
 
     def active(self):
-        """Every task of a job array still PENDING, as "<job>_<i>" (watchdogs
-        are not tasks: see run_watchdogs)."""
-        return [f"{job}_{i}" for job, states in self.jobs.items() if job not in self.watchdogs
+        """Every task of a job array still PENDING, as "<job>_<i>"."""
+        return [f"{job}_{i}" for job, states in self.jobs.items() if job not in self.singles
                 for i, s in enumerate(states) if s == "PENDING"]
 
-    def run_watchdogs(self, config):
-        """Start every PENDING watchdog whose array has ended (no PENDING task),
-        as SLURM does with --dependency=afterany: "XBulk advance --watchdog".
-        Returns the messages of advance."""
-        messages = []
-        # list(...): advance may submit new watchdogs while this loop runs
-        for job, after in list(self.watchdogs.items()):
-            if self.jobs[job] == ["PENDING"] and "PENDING" not in self.jobs[after]:
-                self.jobs[job] = ["COMPLETED"]
-                messages.append(advance(config, watchdog=after, run=self, lock_wait=0))
-        return messages
-
     def run_all(self, config, physics=None):
-        """Let the cluster work until nothing is left: the whole run (tasks,
-        then the watchdogs whose arrays have ended)."""
-        while self.active() or self.run_watchdogs(config):
+        """Let the cluster and the daemon work until nothing is left: every task
+        ends (each followed by a look of the daemon, finish); when the queue is
+        empty, one more cycle (the daemon tries again a failed sbatch there)."""
+        while True:
             for job_task in self.active():
                 self.finish(config, job_task, physics)
+            if not self.active():
+                advance(config, run=self, lock_wait=0, resume=False)
+                if not self.active():
+                    return
 
 
 @pytest.fixture

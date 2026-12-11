@@ -105,7 +105,7 @@ def all_references():
 
 def test_the_package_has_modules():
     assert {"config", "orchestrator", "phases", "slurm"} <= set(MODULES)
-    assert {"sbatch", "sbatch_by_kind", "setup", "pw_command", "watchdog"} == YAML_KEYS["cluster"]
+    assert {"sbatch", "sbatch_by_kind", "setup", "pw_command"} == YAML_KEYS["cluster"]
 
 
 def test_references_exist():

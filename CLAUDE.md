@@ -51,8 +51,13 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
   `squeue` instead of `sacct`, `XBulk check` (`check.py`), lock with `lock.break` + token, job folders without
   spaces / `%`, fit noise in the verification (`phases.compare_fits`), raised values kept across a recheck
   (`phases._with_floor`), `check_launch` from the QE 7.4.1 source, `tests/test_references.py`, `cluster.py` +
-  `validate.py` out of `config.py`, `input_template_short.yaml`; step 9 (docs) to commit. 782 tests pass. Next: the test cluster
-  (`XBulk check`, a small Au run, a deliberate `scancel`), then leonardo.
+  `validate.py` out of `config.py`, `input_template_short.yaml`; step 9, docs (141c9a6).
+- 2026-12-11, the daemon (plan in 7 steps, PLAN.md section 9): one background process per user on the
+  login node moves every run (`daemon.py`); the jobs only run pw.x. Step 1 committed (141c9a6); steps 2-7
+  to commit: watchdog and `XBulk advance` removed, mails from the daemon, submission in two steps
+  (`_recover`), clear stops / safe results / SLURM log in the problems / locks of dead processes freed,
+  `XBulk check` for the daemon, docs. 811 tests pass. Next: the test cluster (`XBulk check`, a small Au
+  run, the daemon across a logout, a deliberate `scancel`), then leonardo.
 - VSCode once undid PLAN.md to an old version (an "undo" on an open tab). If PLAN.md looks
   old (e.g. lattice names like cF or the package called qe_eos), stop and tell the user.
 
@@ -92,15 +97,18 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 ## Cluster
 - leonardo (CINECA), GPU partition `boost_usr_prod`, QE 7.4.1; values in `input_template.yaml`.
 - SLURM. Never run pw.x or any heavy computation on the login node.
-- The commands (`XBulk run / status / log / stop / check`) must finish quickly; no long polling loops.
-- Each phase is one job array; each task runs `XBulk advance` after pw.x, and the last one moves the run
-  forward. With each array a watchdog job (`--dependency=afterany`, 10 min, 1 CPU) moves the run on if no
-  task did; normally it is cancelled before it starts (`cluster.watchdog: false` disables it).
-  State in `<run>/state.json`, log in `<run>/xbulk.log`, lock `<run>/lock` (+ `lock.break`), failures of a
-  job's advance in `<run>/error.json`, copy of the YAML in `<run>/input.yaml` (the jobs run
-  `XBulk advance <run folder>`). A job fails (exit 1 error, 3 run stopped) only when the user is needed:
-  SLURM mails them if `notify.email` is set.
-- New cluster: `XBulk check` first (login-node tests + two small jobs). SLURM states from `squeue` only.
+- The commands (`XBulk run / status / log / stop / check / daemon`) must finish quickly. The only
+  long-lived process is the daemon (decision of 2026-12-11), which sleeps between short cycles; no other
+  polling loop.
+- Each phase is one job array; each task only runs pw.x and writes `<name>.end` (no python, no sbatch on
+  the compute nodes). The daemon (`daemon.py`, one per user, on the login node, `~/.xbulk/daemon.json`)
+  calls `orchestrator.advance(..., resume=False)` on every registered run each cycle (default 120 s); it
+  sends the mails of `notify` (done, stopped, new error). `XBulk run` starts it; `XBulk daemon start` is
+  idempotent (crontab can restart it). State in `<run>/state.json`, log in `<run>/xbulk.log`, lock
+  `<run>/lock` (+ `lock.break`; a lock of a dead process on this host is freed at once), failures of the
+  daemon's advance in `<run>/error.json`, copy of the YAML in `<run>/input.yaml` (the daemon reads it).
+  Each submission has its own job name and is saved in two steps (`orchestrator._submit`, `_recover`).
+- New cluster: `XBulk check` first (login-node tests + one small job). SLURM states from `squeue` only.
 
 ## Commands
 - Install (once per machine): `./install.sh [python]`: venv, `pip install -e ".[dev]"`, command `XBulk` in
@@ -117,4 +125,6 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - Runs: `XBulk run file.yaml [--dry-run]`, `XBulk status [file.yaml]`, `XBulk log file.yaml [-n N]`,
   `XBulk stop file.yaml` (also `python -m XBulk ...`; every command also takes the run folder).
   --dry-run is an optional check (new run only).
+- Daemon: `XBulk daemon start [--interval S] [--foreground] [--quiet]`, `XBulk daemon stop`,
+  `XBulk daemon status`; its log `~/.xbulk/daemon.log`. Tests never start a real one (`conftest.FakePopen`).
 - New cluster: `XBulk check file.yaml` (then again to read the reports; `--new` to redo it).

@@ -227,3 +227,118 @@ def test_daemon_command(no_real_daemon, capsys):
     assert main(["daemon", "start", "--quiet"]) == 0
     assert capsys.readouterr().out == ""                    # already running: silent
     assert main(["daemon", "start", "--interval", "5"]) == 1
+
+
+# ----------------------------------------------------------------- e-mails
+
+class Mailbox:
+    """Stands in for daemon.notify: keeps (address, subject, body)."""
+
+    def __init__(self):
+        self.mails = []
+
+    def __call__(self, address, subject, body):
+        self.mails.append((address, subject, body))
+        return True
+
+    @property
+    def subjects(self):
+        return [subject for _, subject, _ in self.mails]
+
+
+def with_mail(data):
+    data["notify"] = {"email": "me@uni.it"}
+
+
+def test_mail_when_the_run_is_done(make_yaml, cluster, config_of):
+    """One mail when the daemon brings the run to "done", none at later cycles."""
+    config = start_run(make_yaml, cluster, config_of, change=with_mail)
+    box = Mailbox()
+    for _ in range(100):
+        finish_tasks(cluster, [config])
+        daemon.cycle(cluster, mail=box)
+        if load_state(config.run_folder)["phase"] == "done":
+            break
+    daemon.cycle(cluster, mail=box)
+    assert box.subjects == ["XBulk Au: done"]
+    address, _, body = box.mails[0]
+    assert address == "me@uni.it" and body.startswith("done: ecutwfc") \
+        and f"XBulk status {config.run_folder}" in body
+
+
+def test_mail_when_the_run_stops(make_yaml, cluster, config_of):
+    """A failed calculation stops the run: one mail with the reason."""
+    config = start_run(make_yaml, cluster, config_of, change=with_mail)
+    first, *others = cluster.active()
+    cluster.finish(config, first, kind="error", advance_now=False)
+    for task in others:
+        cluster.finish(config, task, advance_now=False)
+    box = Mailbox()
+    daemon.cycle(cluster, mail=box)
+    daemon.cycle(cluster, mail=box)
+    assert box.subjects == ["XBulk Au: stopped"]
+    assert "pw.x error" in box.mails[0][2] and "XBulk run to resume" in box.mails[0][2]
+
+
+def test_one_mail_per_new_error(make_yaml, cluster, config_of):
+    """The same error at every cycle: one mail. Another error: one more. The
+    address is the one seen at the last good cycle, also when the error is
+    that input.yaml cannot be read."""
+    config = start_run(make_yaml, cluster, config_of, change=with_mail)
+    box = Mailbox()
+    daemon.cycle(cluster, mail=box)                            # a good cycle: address known
+    (config.run_folder / "input.yaml").write_text("structure: [not, valid\n")
+    for _ in range(3):
+        daemon.cycle(cluster, mail=box)
+    assert box.subjects == ["XBulk Au: error"]
+    assert "not valid YAML" in box.mails[0][2]
+    (config.run_folder / "input.yaml").write_text("structure: {}\n")
+    daemon.cycle(cluster, mail=box)
+    assert box.subjects == ["XBulk Au: error", "XBulk Au: error"]
+
+
+def test_no_notify_no_mail(make_yaml, cluster, config_of):
+    config = start_run(make_yaml, cluster, config_of)
+    first, *others = cluster.active()
+    cluster.finish(config, first, kind="error", advance_now=False)
+    for task in others:
+        cluster.finish(config, task, advance_now=False)
+    box = Mailbox()
+    daemon.cycle(cluster, mail=box)
+    assert load_state(config.run_folder)["stop_reason"] and box.mails == []
+
+
+class FakeCommand:
+    def __init__(self, returncode=0):
+        self.returncode, self.calls = returncode, []
+
+    def __call__(self, command, **kwargs):
+        self.calls.append((command, kwargs["input"]))
+        import subprocess
+        return subprocess.CompletedProcess(command, self.returncode, "", "relay refused")
+
+
+def test_notify_with_mail_and_sendmail(monkeypatch):
+    """mail / mailx: -s subject address, body on stdin; sendmail -t: headers
+    and body on stdin. A refused mail is False, never an exception."""
+    run = FakeCommand()
+    monkeypatch.setattr(daemon, "find_mailer", lambda: ("mail", "/usr/bin/mail"))
+    assert daemon.notify("me@uni.it", "XBulk Au: done", "body", run=run)
+    assert run.calls[-1] == (["/usr/bin/mail", "-s", "XBulk Au: done", "me@uni.it"], "body\n")
+    monkeypatch.setattr(daemon, "find_mailer", lambda: ("sendmail", "/usr/sbin/sendmail"))
+    assert daemon.notify("me@uni.it", "XBulk Au: done", "body", run=run)
+    assert run.calls[-1] == (["/usr/sbin/sendmail", "-t"],
+                             "To: me@uni.it\nSubject: XBulk Au: done\n\nbody\n")
+    assert not daemon.notify("me@uni.it", "s", "b", run=FakeCommand(returncode=1))
+
+
+def test_no_mail_command(monkeypatch, make_yaml, cluster, capsys):
+    """No mail command on this host: notify says False (a warning in the
+    daemon's log), and "XBulk status" of a run with notify warns."""
+    monkeypatch.setattr(daemon, "find_mailer", lambda: None)
+    assert not daemon.notify("me@uni.it", "s", "b")
+    path = make_yaml(with_mail)
+    main(["run", str(path)], run=cluster)
+    capsys.readouterr()
+    main(["status", str(path)], run=cluster)
+    assert "WARNING: no mail command" in capsys.readouterr().out

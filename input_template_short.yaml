@@ -4,8 +4,9 @@
 # XBulk does with it, examples, the list of every sbatch option) is in
 # input_template.yaml. Copy this file, rename it, fill it in.
 # Empty entries count as not given: OPTIONAL ones get their default.
-#   XBulk check my.yaml    (new cluster: tests sbatch, squeue, python, pw.x, folders)
-#   XBulk run my.yaml      (start or resume)      XBulk status my.yaml   (where it is)
+#   XBulk check my.yaml    (new cluster: tests sbatch, squeue, python, mail, pw.x, folders)
+#   XBulk run my.yaml      (start or resume; starts the daemon)   XBulk status my.yaml
+#   XBulk daemon status    (the background process that moves every run forward)
 # =============================================================================
 
 # ---------------------------------------------------------------- PART 1. PHYSICS
@@ -68,7 +69,6 @@ cluster:                 # REQUIRED to submit; filled for leonardo GPU (every op
     cpus-per-task: 8     # OpenMP threads per process
     gres: "gpu:1"
   sbatch_by_kind:        # per kind (scf relax vc-relax vc-relax-shape), e.g. vc-relax: {time: "06:00:00"}
-  watchdog:              # empty: on; false: off; or sbatch options, e.g. {partition: <serial>}
   setup:                 # shell lines before pw.x
     - export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
     - export OMP_PLACES=cores
@@ -78,7 +78,7 @@ cluster:                 # REQUIRED to submit; filled for leonardo GPU (every op
     - module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas
   pw_command: "mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1"
 notify:
-  email:                 # an address (or your user name on the cluster): mail when a job fails
+  email:                 # an address (or your user name): the daemon writes when the run ends, stops or fails
 run_dir:                 # default: the folder of this YAML; no spaces, %, quotes or \
 scratch_dir:             # default: $SCRATCH/XBulk if $SCRATCH exists, else <run folder>/tmp
 max_restarts:            # integer >= 0, default 5: restarts after max_seconds

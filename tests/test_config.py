@@ -293,7 +293,7 @@ def test_short_template(tmp_path):
     copy_.write_text(yaml.safe_dump(data))
     c = load_config(copy_)
     assert c.prefix == "mine" and c.eos_points == 9 and c.verification.volume_tol == 0.1
-    assert c.cluster.missing_for_submit() == [] and c.cluster.mail == {}
+    assert c.cluster.missing_for_submit() == [] and c.notify_email is None
 
 
 # ---------------------------------------------------------------- cluster section
@@ -443,31 +443,14 @@ def test_verification_mistakes(load, section, message):
 
 # ------------------------------------------------------------------ watchdog
 
-def test_watchdog_options(load):
-    """The watchdog inherits where to run (queue options of cluster.sbatch),
-    not the resources of pw.x; then 10 minutes, 1 task, 1 CPU; then
-    cluster.watchdog; then the e-mail of notify. false switches it off."""
-    def change(d):
-        cluster_with(sbatch_mem="100G")(d)
-        d["notify"] = {"email": "me@uni.it"}
-    c = load(change).cluster
-    assert c.watchdog_options() == {"account": "ABC", "partition": "boost_usr_prod",
-                                    "time": "00:10:00", "ntasks": 1, "cpus-per-task": 1,
-                                    "mail-type": "FAIL", "mail-user": "me@uni.it"}
-    c = load(cluster_with(watchdog={"partition": "serial", "time": "00:05:00"})).cluster
-    assert c.watchdog_options()["partition"] == "serial"
-    assert c.watchdog_options()["time"] == "00:05:00"
-    assert load(cluster_with(watchdog=False)).cluster.watchdog_options() is None
-
-
-@pytest.mark.parametrize("watchdog, message", [
-    ({"partiton": "serial"}, "cluster.watchdog.partiton: unknown sbatch option"),
-    ({"time-min": "00:20:00"}, "cluster.watchdog .*time-min must not be longer than time"),
-    ("yes", "cluster.watchdog: expected"),
-])
-def test_watchdog_mistakes(load, watchdog, message):
-    with pytest.raises(ConfigError, match=message):
+@pytest.mark.parametrize("watchdog", [False, True, {"partition": "serial"}])
+def test_watchdog_was_removed(load, watchdog):
+    """cluster.watchdog no longer exists (the daemon watches the jobs): any
+    value is refused with the reason; left empty, as in old templates, it
+    counts as not given."""
+    with pytest.raises(ConfigError, match="cluster.watchdog: removed on 2026-12-11"):
         load(cluster_with(watchdog=watchdog))
+    assert load(cluster_with(watchdog=None)).cluster.missing_for_submit() == []
 
 
 # ------------------------------------------------------------------ notify
@@ -479,29 +462,30 @@ def test_no_notify_no_mail(load, notify):
         cluster_with()(d)
         if notify is not None:
             d["notify"] = notify
-    c = load(change).cluster
-    assert c.mail == {} and "mail-type" not in c.options("scf")
+    assert load(change).notify_email is None
 
 
 @pytest.mark.parametrize("email", ["me@uni.it", "lpezone"])
-def test_notify_mail_in_every_job(load, email):
-    """An address (or a user name of the cluster): mail-type FAIL and mail-user
-    in the jobs of every kind and in the watchdog."""
+def test_notify_address(load, email):
+    """An address (or a user name of the cluster) for the daemon's e-mails;
+    nothing of it goes into the job scripts."""
     def change(d):
-        cluster_with(sbatch_by_kind={"vc-relax": {"time": "06:00:00"}})(d)
+        cluster_with()(d)
         d["notify"] = {"email": email}
-    c = load(change).cluster
-    for kind in (None, "scf", "vc-relax"):
-        assert c.options(kind)["mail-type"] == "FAIL" and c.options(kind)["mail-user"] == email
-    assert c.watchdog_options()["mail-user"] == email
+    c = load(change)
+    assert c.notify_email == email and "mail-user" not in c.cluster.options("scf")
+
+
+def test_mail_options_of_sbatch_are_plain_options(load):
+    """mail-type / mail-user in cluster.sbatch: SLURM's own mails, allowed."""
+    c = load(cluster_with(sbatch_mail_type="FAIL", sbatch_mail_user="me@uni.it")).cluster
+    assert c.options("scf")["mail-type"] == "FAIL"
 
 
 @pytest.mark.parametrize("change, message", [
     (lambda d: d.update(notify={"email": "me at uni"}), "notify.email: expected an e-mail"),
     (lambda d: d.update(notify={"email": "me@uni"}), "notify.email: expected an e-mail"),
     (lambda d: d.update(notify={"mail": "me@uni.it"}), "notify: unknown or not allowed: mail"),
-    (cluster_with(sbatch_mail_type="FAIL"), "cluster.sbatch.mail-type: e-mails are set in the notify"),
-    (cluster_with(watchdog={"mail-user": "x@y.it"}), "cluster.watchdog.mail-user: e-mails"),
 ])
 def test_notify_mistakes(load, change, message):
     with pytest.raises(ConfigError, match=message):

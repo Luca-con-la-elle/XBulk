@@ -2,12 +2,13 @@
 The checks of the cluster section itself are in tests/test_config.py."""
 
 import subprocess
+from pathlib import Path
 
 import pytest
 
 from XBulk.config import Cluster
-from XBulk.slurm import (SlurmError, cancel_jobs, is_finished, job_script, job_states,
-                         submit_job, submit_watchdog, watchdog_script)
+from XBulk.slurm import (SlurmError, cancel_jobs, find_job, is_finished, job_script,
+                         job_states, submit_job)
 
 CLUSTER = Cluster(sbatch={"account": "ABC", "time": "02:00:00", "gres": "gpu:1"},
                   setup=("module purge", "module load qe"),
@@ -33,9 +34,7 @@ class FakeRun:
 
 def script(**changes):
     args = dict(job_name="Au_1_cutoff", workdir="/run/Au/1_cutoff",
-                names=["Au_ecut_50", "Au_ecut_60"], config_path="/home/me/Au.yaml",
-                log_dir="/run/Au/jobs", python="/home/me/XBulk/.venv/bin/python",
-                library_path="/opt/python/lib")
+                names=["Au_ecut_50", "Au_ecut_60"], log_dir="/run/Au/jobs")
     args.update(changes)
     return job_script(CLUSTER, **args)
 
@@ -51,32 +50,35 @@ def test_script_header():
 
 
 def test_script_body_order():
-    """setup -> pw.x -> marker -> advance, in this order."""
+    """setup -> pw.x -> marker with pw.x's code -> exit with it, in this order;
+    nothing of XBulk runs in the job (the daemon does the rest)."""
     text = script()
     order = ["names=(Au_ecut_50 Au_ecut_60)", 'name="${names[$SLURM_ARRAY_TASK_ID]}"',
              "cd /run/Au/1_cutoff", "module purge", "module load qe",
              'mpirun -np $SLURM_NTASKS pw.x -nk 1 -input "$name.pwi" > "$name.pwo"',
-             'echo $? > "$name.end"',
-             "LD_LIBRARY_PATH=/opt/python/lib /home/me/XBulk/.venv/bin/python -m XBulk "
-             "advance /home/me/Au.yaml"]
+             "code=$?", 'echo $code > "$name.end"', "exit $code"]
     positions = [text.index(piece) for piece in order]
     assert positions == sorted(positions)
-    assert "set -e" not in text                  # advance must run even if pw.x fails
+    assert "set -e" not in text                  # the marker is written even if pw.x fails
+    assert "-m XBulk" not in text and "python" not in text and "advance" not in text
 
 
 def test_script_quotes_paths():
-    text = script(workdir="/my runs/Au", config_path="/home/me/my Au.yaml")
-    assert "cd '/my runs/Au' || exit 1" in text
-    assert "-m XBulk advance '/home/me/my Au.yaml'" in text
+    assert "cd '/my runs/Au' || exit 1" in script(workdir="/my runs/Au")
 
 
-def test_script_uses_this_python():
-    """By default: the python running now, with the current LD_LIBRARY_PATH
-    (empty value quoted as '' so that the line stays valid)."""
-    import sys
-    text = job_script(CLUSTER, job_name="j", workdir="/w", names=["a"], config_path="c.yaml",
-                      log_dir="/l", library_path="")
-    assert f"LD_LIBRARY_PATH='' {sys.executable} -m XBulk advance c.yaml" in text
+def test_marker_has_the_code_of_pw():
+    """Run the body for real (pw.x replaced by a command that fails with 3):
+    the marker holds 3 and the task ends with 3 (a FAILED task in SLURM)."""
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as folder:
+        cluster = Cluster(sbatch={"time": "01:00:00"}, pw_command="bash -c 'exit 3' --")
+        text = job_script(cluster, job_name="j", workdir=folder, names=["a"], log_dir=folder)
+        result = subprocess.run(["bash", "-c", text], env={**os.environ,
+                                                           "SLURM_ARRAY_TASK_ID": "0"})
+        assert result.returncode == 3
+        assert Path(folder, "a.end").read_text().strip() == "3"
 
 
 def test_script_writes_options_as_sbatch_wants():
@@ -84,7 +86,7 @@ def test_script_writes_options_as_sbatch_wants():
     between quotes (sbatch_keys.format_option)."""
     cluster = Cluster(sbatch={"time": "02:00:00", "exclusive": True, "contiguous": False,
                               "comment": "Au fcc"}, pw_command="pw.x")
-    lines = job_script(cluster, job_name="j", workdir="/w", names=["a"], config_path="c",
+    lines = job_script(cluster, job_name="j", workdir="/w", names=["a"],
                        log_dir="/l").splitlines()
     assert "#SBATCH --exclusive" in lines and '#SBATCH --comment="Au fcc"' in lines
     assert not any("contiguous" in line for line in lines)
@@ -97,14 +99,14 @@ def test_script_options_of_the_kind():
                       by_kind={"vc-relax": {"time": "06:00:00", "nodes": 2}})
 
     def options(kind):
-        text = job_script(cluster, job_name="j", workdir="/w", names=["a"], config_path="c",
+        text = job_script(cluster, job_name="j", workdir="/w", names=["a"],
                           log_dir="/l", kind=kind)
         return [line for line in text.splitlines() if line.startswith("#SBATCH --")][3:]
     assert options("vc-relax") == ["#SBATCH --account=ABC", "#SBATCH --time=06:00:00",
                                    "#SBATCH --nodes=2"]
     assert options("scf") == options(None) == ["#SBATCH --account=ABC",
                                                "#SBATCH --time=02:00:00"]
-    vc = job_script(cluster, job_name="j", workdir="/w", names=["a"], config_path="c",
+    vc = job_script(cluster, job_name="j", workdir="/w", names=["a"],
                     log_dir="/l", kind="vc-relax")
     assert "# Kind of calculation: vc-relax (cluster.sbatch + sbatch_by_kind)." in vc
 
@@ -176,31 +178,36 @@ def test_submit_does_not_retry_real_errors():
     assert not error.value.transient and len(run.commands) == 1
 
 
-def test_script_ends_with_the_code_of_advance():
-    """The task fails in SLURM (mail-type FAIL) only if advance fails."""
-    lines = script().rstrip().splitlines()
-    assert lines[-1] == "exit $?" and "XBulk advance" in lines[-6]
-
-
 # ------------------------------------------------------------------ job_states
 
 def test_states():
-    """squeue lists every job of the user, one line per task: only the asked
-    jobs are kept; a grouped pending line (old squeue) is expanded; a task just
-    ended (still listed for a few minutes) keeps its state."""
-    run = FakeRun(stdout="100_0|COMPLETED\n100_1|RUNNING\n100_[2-4,7%2]|PENDING\n"
-                         "101|PENDING\n555_0|RUNNING\n556|RUNNING\n")
+    """squeue lists every job of the user, one line per task, with its name:
+    only the asked jobs are kept; a grouped pending line (old squeue) is
+    expanded; a task just ended (still listed for a few minutes) keeps its state."""
+    run = FakeRun(stdout="100_0|Au_001_cutoff|COMPLETED\n100_1|Au_001_cutoff|RUNNING\n"
+                         "100_[2-4,7%2]|Au_001_cutoff|PENDING\n101|x|PENDING\n"
+                         "555_0|other|RUNNING\n556|a|b|RUNNING\n")
     states = job_states(["100", "101"], run=run, user="me")
     assert states == {"100_0": "COMPLETED", "100_1": "RUNNING", "100_2": "PENDING",
                       "100_3": "PENDING", "100_4": "PENDING", "100_7": "PENDING",
                       "101": "PENDING"}
-    assert run.commands == [["squeue", "-h", "-r", "-u", "me", "-o", "%i|%T"]]
+    assert run.commands == [["squeue", "-h", "-r", "-u", "me", "-o", "%i|%j|%T"]]
+
+
+def test_find_job_by_name():
+    """The array of a submission whose id was not saved, found by its name;
+    a "|" inside the name of another job does no harm."""
+    run = FakeRun(stdout="100_0|Au_001_cutoff|PENDING\n100_1|Au_001_cutoff|PENDING\n"
+                         "101_0|Au_002_kpoints|RUNNING\n200|odd|name|RUNNING\n")
+    assert find_job("Au_002_kpoints", run=run, user="me") == "101"
+    assert find_job("odd|name", run=run, user="me") == "200"
+    assert find_job("Au_003_eos", run=run, user="me") is None
 
 
 def test_missing_task_has_ended():
     """A task that squeue no longer lists has left the queue: ended. This is
     how a task that died without its marker is found (orchestrator._step)."""
-    states = job_states(["100"], run=FakeRun(stdout="100_1|RUNNING\n"), user="me")
+    states = job_states(["100"], run=FakeRun(stdout="100_1|Au_001_cutoff|RUNNING\n"), user="me")
     assert is_finished(states.get("100_0")) and not is_finished(states.get("100_1"))
 
 
@@ -231,26 +238,3 @@ def test_cancel():
     run = FakeRun()
     cancel_jobs(["100", "101"], run=run)
     assert run.commands == [["scancel", "100", "101"]]
-
-
-# ------------------------------------------------------------------ watchdog
-
-def test_watchdog_script_and_submission():
-    """The watchdog: its own options (no pw.x, no setup), "XBulk advance
-    --watchdog <array>", the exit code of advance; submitted with afterany."""
-    cluster = Cluster(sbatch={"account": "ABC", "time": "02:00:00", "gres": "gpu:1"},
-                      setup=("module purge",), pw_command="pw.x", watchdog={},
-                      mail={"mail-type": "FAIL", "mail-user": "me@uni.it"})
-    text = watchdog_script(cluster, job_name="Au_watchdog", array_id="77", config_path="/run",
-                           log_dir="/run/jobs", python="/venv/python", library_path="")
-    lines = text.splitlines()
-    assert "#SBATCH --account=ABC" in lines and "#SBATCH --mail-type=FAIL" in lines
-    assert "#SBATCH --time=00:10:00" in lines and not any("gres" in line for line in lines)
-    assert "module purge" not in text and "pw.x" not in text
-    assert "/venv/python -m XBulk advance --watchdog 77 /run" in text and lines[-1] == "exit $?"
-    result = subprocess.run(["bash", "-n"], input=text, text=True, capture_output=True)
-    assert result.returncode == 0, result.stderr
-    run = FakeRun(stdout="78\n")
-    assert submit_watchdog("w.sh", "77", run=run) == "78"
-    assert run.commands == [["sbatch", "--parsable", "--dependency=afterany:77",
-                             "--kill-on-invalid-dep=yes", "w.sh"]]

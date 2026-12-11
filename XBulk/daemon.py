@@ -27,14 +27,21 @@ daemon: nothing to do, exit code 0), so a crontab line can restart it after
 a logout or a reboot of the login node:
     */10 * * * * XBulk daemon start --quiet
 
+E-mails (notify section of the YAML, Config.notify_email): the daemon writes
+when a run ends, when it stops (the reason), and when an advance fails with
+an error different from the last one (notify, with the mail command of the
+login node: mail / mailx, else sendmail). One mail per event: a run stuck on
+the same error does not write at every cycle.
+
 Used by cli.py ("XBulk daemon start | stop | status"; "XBulk run" starts it if
-it is not alive; "XBulk status" shows status_line).
+it is not alive; "XBulk status" shows status_line, and find_mailer).
 """
 
 import json
 import logging
 import logging.handlers
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -43,8 +50,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from .orchestrator import (BusyError, Lock, advance, load_state, record_error, registered_runs,
-                           registry_path)
+from .orchestrator import (BusyError, Lock, advance, load_state, process_alive, read_error,
+                           record_error, registered_runs, registry_path)
 
 DAEMON_FILE = "daemon.json"
 LOG_FILE = "daemon.log"
@@ -91,19 +98,6 @@ def _write_info(info):
     os.replace(temporary, path)
 
 
-def _process_exists(pid):
-    """True if a process with this pid exists on this host. os.kill with
-    signal 0 sends nothing: it only checks (PermissionError: it exists, but
-    belongs to someone else)."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def is_alive(info, clock=time.time):
     """True if the daemon described by info (read_info) is running: its last
     beat is younger than 3 intervals + 60 s, and, if it runs on this host, its
@@ -112,9 +106,75 @@ def is_alive(info, clock=time.time):
         return False
     if clock() - info["beat"] > 3 * info["interval"] + 60:
         return False
-    if info["host"] == socket.gethostname() and not _process_exists(info["pid"]):
+    if info["host"] == socket.gethostname() and not process_alive(info["pid"]):
         return False
     return True
+
+
+# ------------------------------------------------------------------ e-mails
+
+# Where sendmail usually is when it is not in PATH
+SENDMAIL_PLACES = ("/usr/sbin/sendmail", "/usr/lib/sendmail")
+# The address of each run seen in a good cycle: for the mail of an error that
+# prevents reading its input.yaml (then the address is not known otherwise)
+_addresses = {}
+_no_mailer_warned = []
+
+
+def find_mailer():
+    """The mail command of this host: ("mail", path) for mail or mailx (they
+    take -s <subject> <address> and the body on stdin), ("sendmail", path)
+    (headers and body on stdin, -t: the address from the To: header), or
+    None. Used by notify and cli.py (status warns if there is none)."""
+    for name in ("mail", "mailx"):
+        path = shutil.which(name)
+        if path:
+            return "mail", path
+    path = shutil.which("sendmail") or next(
+        (place for place in SENDMAIL_PLACES if os.access(place, os.X_OK)), None)
+    return ("sendmail", path) if path else None
+
+
+def notify(address, subject, body, run=subprocess.run):
+    """Send one e-mail; True if the mail command accepted it. Never raises: a
+    mail that cannot be sent is a warning in the daemon's log (no mail command
+    on this host: said once). Used by cycle (the events of the runs)."""
+    mailer = find_mailer()
+    if mailer is None:
+        if not _no_mailer_warned:
+            dlog.warning("no mail command (mail, mailx, sendmail) on this host: e-mails of "
+                         "the notify section are not sent")
+            _no_mailer_warned.append(True)
+        return False
+    kind, path = mailer
+    if kind == "mail":
+        command, text = [path, "-s", subject, address], body + "\n"
+    else:
+        command, text = [path, "-t"], f"To: {address}\nSubject: {subject}\n\n{body}\n"
+    try:
+        result = run(command, input=text, text=True, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        dlog.warning("mail to %s not sent: %s", address, error)
+        return False
+    if result.returncode != 0:
+        dlog.warning("mail to %s not sent: %s", address, result.stderr.strip())
+        return False
+    dlog.info("mail to %s: %s", address, subject)
+    return True
+
+
+def _events(folder, before, after, message):
+    """The e-mails one advance calls for: (subject, body) for a run that has
+    just ended, or just stopped. Used by cycle."""
+    events = []
+    where = f"run folder: {folder}\nXBulk status {folder}  (details; the log: XBulk log {folder})"
+    if after["phase"] == "done" and before["phase"] != "done":
+        events.append((f"XBulk {folder.name}: done", f"{message}\n\n{where}"))
+    if after["stop_reason"] and not before["stop_reason"]:
+        events.append((f"XBulk {folder.name}: stopped",
+                       f"The run has stopped: {after['stop_reason']}\n\n{where}\n"
+                       "Fix the cause, then XBulk run to resume it."))
+    return events
 
 
 # ------------------------------------------------------------------ one cycle
@@ -149,7 +209,7 @@ def _beat(info):
     _write_info(info)
 
 
-def cycle(run=subprocess.run):
+def cycle(run=subprocess.run, mail=None):
     """One look at every registered run: advance those that are neither done
     nor stopped. Returns {run folder: what advance said, or the error}.
 
@@ -157,8 +217,12 @@ def cycle(run=subprocess.run):
     next cycle looks again. An error of one run is written to its error.json
     (orchestrator.record_error, shown by "XBulk status") and to the daemon's
     log, and the other runs go on. advance gets resume=False: the daemon never
-    resumes a run the user, or XBulk, has stopped. Used by serve and the tests.
+    resumes a run the user, or XBulk, has stopped.
+    mail(address, subject, body): notify, or a fake in the tests; called for
+    the events of runs with an address (_events; a new error).
+    Used by serve and the tests.
     """
+    mail = mail or notify
     # imported here: cli.py imports this module
     from .cli import resolve, setup_logging
     cached = CachedRun(run)
@@ -175,17 +239,31 @@ def cycle(run=subprocess.run):
         logged = False                  # the "XBulk" logger points to this run's xbulk.log
         try:
             config = resolve(folder)
+            _addresses[str(folder)] = config.notify_email
             setup_logging(config.run_folder, echo=False)
             logged = True
             message = advance(config, run=cached, lock_wait=DAEMON_LOCK_WAIT, resume=False)
+            address = config.notify_email
+            if address:
+                after = load_state(folder)
+                for subject, body in _events(folder, state, after, message):
+                    mail(address, subject, body)
         except BusyError:
             message = "busy (another XBulk holds its lock): next cycle"
         except Exception as error:                     # noqa: BLE001 (one run must not stop the others)
             dlog.exception("%s: advance failed", folder)
             if logged:                  # else the handler still points to the previous run
                 logging.getLogger("XBulk").exception("the daemon could not move the run on")
-            record_error(folder, f"{type(error).__name__}: {error}")
-            message = f"error: {type(error).__name__}: {error}"
+            text = f"{type(error).__name__}: {error}"
+            previous = read_error(folder)
+            record_error(folder, text)
+            message = f"error: {text}"
+            address = _addresses.get(str(folder))
+            # one mail per new error, not one per cycle
+            if address and not (previous and previous["message"] == text):
+                mail(address, f"XBulk {folder.name}: error",
+                     f"The daemon could not move the run on:\n{text}\n\nrun folder: {folder}\n"
+                     "It tries again at every cycle; fix the cause (XBulk status for details).")
         results[str(folder)] = message
         dlog.info("%s: %s", folder.name, message)
     return results

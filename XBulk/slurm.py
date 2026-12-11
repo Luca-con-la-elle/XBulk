@@ -1,33 +1,27 @@
 """Talk to SLURM: write the job script of a phase, submit it, read job states.
 
 One phase of the sequence (e.g. the cutoff sweep) is ONE job array: task i
-runs calculation number i. Each task, after pw.x, writes a marker file
-<name>.end and runs "XBulk advance": the last task to finish moves
-the run forward (orchestrator.py; PLAN.md, section 1). So no extra
-job is needed, and nothing heavy runs on the login node.
+runs calculation number i. Each task runs pw.x and writes a marker file
+<name>.end with pw.x's exit code, and nothing else: the XBulk daemon, on the
+login node, sees the markers and moves the run forward (daemon.py,
+orchestrator.py; PLAN.md, section 1). So the compute nodes need neither
+python nor sbatch, and every SLURM command of this module runs on the login
+node.
 
 Every function that calls a SLURM command takes run=subprocess.run: the tests
 pass a fake one, so SLURM is never needed to run pytest.
 
-Each job array also gets a WATCHDOG job (watchdog_script, submit_watchdog):
-a tiny job that SLURM starts only when the whole array has ended
-(--dependency=afterany), whatever happened to its tasks. It runs "XBulk
-advance --watchdog <array id>": if no task moved the run forward (the last one
-died at the walltime, its advance failed, ...), the watchdog does. In the
-normal case the last task cancels it, so it never runs.
-
-Who uses this module: orchestrator.py: job_script, watchdog_script,
-submit_job, submit_watchdog, job_states, cancel_jobs, is_finished. The cluster settings come from
+Who uses this module: orchestrator.py: job_script, submit_job, job_states,
+find_job, cancel_jobs, is_finished; check.py: check_script, test_only, submit_single,
+job_states, job_script, cancel_jobs. The cluster settings come from
 config.Cluster (checked by cluster.read_cluster against data/sbatch_options.yaml);
 each "#SBATCH" line is written by sbatch_keys.format_option.
 """
 
 import getpass
-import os
 import re
 import shlex
 import subprocess
-import sys
 import time
 
 from .sbatch_keys import format_option
@@ -44,8 +38,8 @@ FINISHED_STATES = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL",
 TIMEOUT = 60
 
 # sbatch is tried again after these pauses (s) when the error is TRANSIENT (the
-# controller busy or unreachable for a moment): from a job, a lost sbatch
-# would leave the run stalled (PLAN.md, section 1). At most ~40 s more.
+# controller busy or unreachable for a moment), so that a cycle of the daemon
+# does not fail for a hiccup of the scheduler. At most ~40 s more.
 RETRY_PAUSES = (10, 30)
 
 # Words of SLURM errors that go away by themselves (stderr of sbatch); any
@@ -89,8 +83,7 @@ def _call(command, run):
 
 # --------------------------------------------------------------- job script
 
-def job_script(cluster, *, job_name, workdir, names, config_path, log_dir, kind=None,
-               python=sys.executable, library_path=None):
+def job_script(cluster, *, job_name, workdir, names, log_dir, kind=None):
     """Text of the job-array script of one phase.
 
     cluster:     config.Cluster (sbatch options, setup lines, pw_command)
@@ -101,26 +94,15 @@ def job_script(cluster, *, job_name, workdir, names, config_path, log_dir, kind=
     job_name:    e.g. "Au_1_cutoff" (seen in squeue)
     workdir:     folder of the phase, with the <name>.pwi files
     names:       calculation names, in task order: task i runs names[i]
-    config_path: what "python -m XBulk advance" gets: the run folder
-                 (orchestrator._submit), where cli.resolve reads input.yaml
     log_dir:     folder of the SLURM logs (%x = job name, %A = array id, %a = task)
 
-    python:      the python that runs XBulk now (default: this one). Its
-                 absolute path is written in the script, so the job uses the
-                 same virtual environment without activating it.
-    library_path: LD_LIBRARY_PATH for that python (default: the current one).
-                 A python from a module may need the module's libraries; the
-                 script's "module purge" would remove them. The value is given
-                 to the advance command only, so pw.x's environment is untouched.
-
     Each task: setup lines, pw.x on its input, the marker <name>.end with
-    pw.x's exit code, "XBulk advance". There is no "set -e", so advance runs
-    even when pw.x fails: the orchestrator then reads the output and decides
-    (restart, failure, ...).
-    Paths and names are quoted with shlex.quote, so spaces cannot break them.
+    pw.x's exit code, and it ends with that code (a failed pw.x shows as a
+    FAILED task in SLURM). The marker is written whatever pw.x did: the
+    daemon reads the output and decides (restart, failure, ...). No python
+    runs here. Paths and names are quoted with shlex.quote.
+    Used by orchestrator._submit, check.start, examples/write_test_input.py.
     """
-    if library_path is None:
-        library_path = os.environ.get("LD_LIBRARY_PATH", "")
     if not names:
         raise ValueError("a job needs at least one calculation")
     q = shlex.quote
@@ -145,85 +127,37 @@ def job_script(cluster, *, job_name, workdir, names, config_path, log_dir, kind=
         "# --- environment of pw.x (cluster.setup)",
         *cluster.setup,
         "",
-        "# --- the calculation; the marker tells the orchestrator this task has ended",
+        "# --- the calculation; the marker tells the XBulk daemon this task has ended",
         f'{cluster.pw_command} -input "$name.pwi" > "$name.pwo"',
-        'echo $? > "$name.end"',
-        "",
-        "# --- move the run forward: only the last task to finish does something.",
-        "# Same python (and libraries) as the XBulk that submitted this job.",
-        f"LD_LIBRARY_PATH={q(library_path)} {q(str(python))} -m XBulk advance "
-        f"{q(str(config_path))}",
-        "# The task ends with the exit code of advance: 0 normally, not 0 if XBulk",
-        "# failed or stopped the run. SLURM then marks the task FAILED, and with",
-        "# cluster.sbatch mail-type: FAIL you get an e-mail. A failed pw.x does not",
-        "# count: advance reads its output and decides (restart, stop, ...).",
-        "exit $?",
+        "code=$?",
+        'echo $code > "$name.end"',
+        "exit $code",
         "",
     ]
     return "\n".join(lines)
 
 
-def watchdog_script(cluster, *, job_name, array_id, config_path, log_dir,
-                    python=sys.executable, library_path=None):
-    """Text of the watchdog script of one job array (see the module docstring).
-
-    cluster:     config.Cluster; its watchdog_options() are written as #SBATCH
-                 lines (queue and mail options of cluster.sbatch, 10 minutes,
-                 1 task, 1 CPU, cluster.watchdog)
-    array_id:    the job array it watches (passed to advance --watchdog)
-    config_path, log_dir, python, library_path: as in job_script.
-    No setup lines and no pw.x: only "XBulk advance", with the same python.
-    It ends with the exit code of advance: not 0 if it failed or stopped the
-    run (a mail with mail-type FAIL). Used by orchestrator._submit_watchdog.
-    """
-    if library_path is None:
-        library_path = os.environ.get("LD_LIBRARY_PATH", "")
-    q = shlex.quote
-    options = [format_option(k, v) for k, v in cluster.watchdog_options().items()]
-    return "\n".join([
-        "#!/bin/bash",
-        f"#SBATCH --job-name={job_name}",
-        f"#SBATCH --output={log_dir}/%x-%j.out",
-        f"#SBATCH --error={log_dir}/%x-%j.err",
-        *[line for line in options if line is not None],
-        "",
-        f"# Written by XBulk (slurm.watchdog_script). Starts when job array {array_id}",
-        "# has ended (sbatch --dependency=afterany): if no task moved the run forward,",
-        "# this does. Normally the last task cancels it before it starts.",
-        f"LD_LIBRARY_PATH={q(library_path)} {q(str(python))} -m XBulk advance "
-        f"--watchdog {array_id} {q(str(config_path))}",
-        "exit $?",
-        "",
-    ])
-
-
-def check_script(*, options, setup, job_name, report, log_dir, tested_script, run_folder,
-                 scratch=None, pw_program=None, python=sys.executable, library_path=None):
-    """Text of a job of "XBulk check" (check.py): it tests, ON A COMPUTE NODE,
+def check_script(*, options, setup, job_name, report, log_dir, run_folder, scratch=None,
+                 pw_program=None):
+    """Text of the job of "XBulk check" (check.py): it tests, ON A COMPUTE NODE,
     what the jobs of a run need, and writes one line per test, "OK ..." or
-    "FAIL ...", to the file `report`.
+    "FAIL ...", to the file `report`. Since the daemon (2026-12-11) a task only
+    runs pw.x and writes its marker, so that is all there is to test: no
+    python and no SLURM command run on the nodes.
 
-    options:       sbatch options of the job (check.start: those of the
-                   tasks, check.task_options, or those of the watchdog), written
-                   as #SBATCH lines
-    setup:         cluster.setup lines, run first as in a task ([] for the
-                   watchdog, which has none): the tests after them see the
-                   environment the real job would see (e.g. after "module purge")
-    pw_program:    pw.x as written in pw_command (check.pw_program), looked up
-                   with "command -v" after setup; None: not tested
-    tested_script: a job script given to "sbatch --test-only" from the node:
-                   can a job submit the next phase from there?
-    run_folder:    must be writable from the node (markers, state.json)
-    scratch:       pw.x's outdir parent, must be writable; None: not tested
-    python, library_path: as in job_script (the python of "XBulk advance").
+    options:    sbatch options of the job (check.task_options: those of an scf
+                task, with 10 minutes), written as #SBATCH lines
+    setup:      cluster.setup lines, run first as in a task: the tests after them
+                see the environment the real job would see (e.g. after "module purge")
+    pw_program: pw.x as written in pw_command (check.pw_program), looked up with
+                "command -v" after setup; None: not tested
+    run_folder: must be writable from the node (outputs, markers)
+    scratch:    pw.x's outdir parent, must be writable; None: not tested
 
-    Plain bash, no python needed: the report is written even when python
-    itself does not start, which is one of the things tested. It is written
-    to report.tmp and renamed at the end (mv in one folder is atomic): a
-    report that exists is complete. No "set -e": every test runs.
+    Plain bash. The report is written to report.tmp and renamed at the end (mv
+    in one folder is atomic): a report that exists is complete. No "set -e":
+    every test runs. Used by check.start.
     """
-    if library_path is None:
-        library_path = os.environ.get("LD_LIBRARY_PATH", "")
     q = shlex.quote
     tmp = f"{report}.tmp"
     lines = ["#!/bin/bash",
@@ -240,8 +174,6 @@ def check_script(*, options, setup, job_name, report, log_dir, tested_script, ru
         ': > "$report"',
         'ok()   { echo "OK    $*" >> "$report"; }',
         'fail() { echo "FAIL  $*" >> "$report"; }',
-        "# the first line of a command's error output, for the report",
-        'first() { head -n 1 | cut -c 1-300; }',
         f'echo "job $SLURM_JOB_ID on $(hostname), $(date \'+%Y-%m-%d %H:%M:%S\')" >> "$report"',
         "",
     ]
@@ -257,26 +189,7 @@ def check_script(*, options, setup, job_name, report, log_dir, tested_script, ru
             f'    fail "{pw_program} not found after the setup lines (cluster.setup, pw_command)"',
             "fi",
         ]
-    lines += [
-        "# --- the python of \"XBulk advance\" (after the setup lines, as in a task)",
-        f"if out=$(LD_LIBRARY_PATH={q(library_path)} {q(str(python))} -m XBulk --help 2>&1); then",
-        f'    ok "python starts XBulk: {python}"',
-        "else",
-        f'    fail "python cannot start XBulk ({python}): $(echo "$out" | tail -n 1 | cut -c 1-300)"',
-        "fi",
-        "# --- SLURM from the node: squeue (the watchdog asks it), sbatch (next phase)",
-        'if out=$(squeue -h -u "$(id -un)" -o %i 2>&1); then',
-        '    ok "squeue works on the node"',
-        "else",
-        '    fail "squeue fails on the node: $(echo "$out" | first)"',
-        "fi",
-        f"if out=$(sbatch --test-only {q(str(tested_script))} 2>&1); then",
-        '    ok "sbatch accepts a job from the node: $(echo "$out" | first)"',
-        "else",
-        '    fail "sbatch refuses from the node: $(echo "$out" | first)"',
-        "fi",
-        "# --- folders: markers and state in the run folder, pw.x's files in the scratch",
-    ]
+    lines += ["# --- folders: outputs and markers in the run folder, pw.x's files in the scratch"]
     folders = [("run folder", run_folder)] + ([("scratch", scratch)] if scratch else [])
     for label, folder in folders:
         # $$ (the PID of this shell) outside the quotes, so bash expands it
@@ -322,7 +235,7 @@ def _sbatch(command, run, sleep):
     """Run an sbatch command and return the job id. A transient error
     (SlurmError.transient) is tried again after each pause of RETRY_PAUSES;
     any other error, or the last one, is raised. --parsable makes sbatch print
-    only "<id>" (or "<id>;<cluster>"). Used by submit_job, submit_watchdog."""
+    only "<id>" (or "<id>;<cluster>"). Used by submit_job, submit_single."""
     for pause in RETRY_PAUSES + (None,):
         try:
             output = _call(command, run)
@@ -345,15 +258,6 @@ def submit_job(script, n_tasks, run=subprocess.run, sleep=time.sleep):
     return _sbatch(["sbatch", "--parsable", f"--array=0-{n_tasks - 1}", str(script)], run, sleep)
 
 
-def submit_watchdog(script, array_id, run=subprocess.run, sleep=time.sleep):
-    """Submit the watchdog of job array array_id and return its id.
-    --dependency=afterany: it starts when every task of the array has ended,
-    in any state; --kill-on-invalid-dep=yes: if the array is gone (e.g.
-    cancelled by XBulk stop) the watchdog is removed instead of waiting forever."""
-    return _sbatch(["sbatch", "--parsable", f"--dependency=afterany:{array_id}",
-                    "--kill-on-invalid-dep=yes", str(script)], run, sleep)
-
-
 def _expand(task_list):
     """Task numbers of a pending array line: "0-3,5%2" -> [0, 1, 2, 3, 5]
     (%2 is the limit of tasks running together, not a task)."""
@@ -362,6 +266,37 @@ def _expand(task_list):
         first, _, last = part.partition("-")
         tasks += range(int(first), int(last or first) + 1)
     return tasks
+
+
+def _queue(run, user=None):
+    """Every job of the user that squeue lists, one entry per array task:
+    [(job id, job name, state), ...], e.g. ("123_0", "Au_001_cutoff", "RUNNING").
+
+    squeue options: -h no title line; -r one line per array task (pending
+    tasks would otherwise be printed together, as "123_[0-5]": expanded here
+    anyway, for an old squeue); -u the jobs of this user (not -j: squeue fails
+    with "Invalid job id" when a job has left the queue, which would look like
+    a broken SLURM); -o three columns: job id (%i: "<array>_<task>", or "<id>"),
+    job name (%j) and state (%T, in full). The name sits between the first and
+    the last "|", so a "|" inside a name of another job does no harm.
+    One command, always the same: the daemon asks it once per cycle
+    (daemon.CachedRun). Used by job_states and find_job."""
+    output = _call(["squeue", "-h", "-r", "-u", user or getpass.getuser(),
+                    "-o", "%i|%j|%T"], run)
+    rows = []
+    for line in output.splitlines():
+        parts = [part.strip() for part in line.split("|")]
+        if len(parts) < 2:
+            continue
+        job, name, state = parts[0], "|".join(parts[1:-1]), parts[-1]
+        state = state.split()[0] if state.split() else "UNKNOWN"
+        # still grouped: "123_[0-5%2]" -> 123_0 ... 123_5
+        pending = re.fullmatch(r"(\d+)_\[(.+)\]", job)
+        if pending:
+            rows += [(f"{pending[1]}_{task}", name, state) for task in _expand(pending[2])]
+        else:
+            rows.append((job, name, state))
+    return rows
 
 
 def job_states(job_ids, run=subprocess.run, user=None):
@@ -377,37 +312,27 @@ def job_states(job_ids, run=subprocess.run, user=None):
     the job (a task just submitted is always listed), and because a failure of
     squeue (controller unreachable, timeout) raises SlurmError instead of
     giving an empty answer that would mean "everything ended".
-
-    squeue options: -h no title line; -r one line per array task (pending
-    tasks would otherwise be printed together, as "123_[0-5]"); -u the jobs of
-    this user (not -j: squeue fails with "Invalid job id" when a job has left
-    the queue, which would look like a broken SLURM); -o the two columns, job
-    id (%i: "<array>_<task>", or "<id>" for a single job) and state (%T, in
-    full). The jobs of other runs of the user are filtered out here.
-    user: whose jobs (default: the user running XBulk, getpass.getuser()).
-    Used by orchestrator._step (tasks that died without a marker) and
-    orchestrator.status_text (SLURM column, STALLED).
+    The jobs of other runs of the user are filtered out here (_queue lists
+    them all). user: whose jobs (default: the user running XBulk).
+    Used by orchestrator._step (tasks that died without a marker),
+    orchestrator.status_text (SLURM column) and check.py.
     """
     if not job_ids:
         return {}
-    output = _call(["squeue", "-h", "-r", "-u", user or getpass.getuser(),
-                    "-o", "%i|%T"], run)
     wanted = set(job_ids)
-    states = {}
-    for line in output.splitlines():
-        if "|" not in line:
-            continue
-        job, state = (part.strip() for part in line.split("|", 1))
-        state = state.split()[0] if state.split() else "UNKNOWN"
-        # still grouped (an old squeue without -r): "123_[0-5%2]" -> 123_0 ... 123_5
-        pending = re.fullmatch(r"(\d+)_\[(.+)\]", job)
-        if pending:
-            if pending[1] in wanted:
-                for task in _expand(pending[2]):
-                    states[f"{pending[1]}_{task}"] = state
-        elif job.split("_")[0] in wanted:
-            states[job] = state
-    return states
+    return {job: state for job, _, state in _queue(run, user) if job.split("_")[0] in wanted}
+
+
+def find_job(job_name, run=subprocess.run, user=None):
+    """The id of the job (array) of the user with this name that squeue still
+    lists, or None. XBulk gives every submission a name of its own
+    (<prefix>_<nnn>_<phase>, orchestrator._submit), so the name finds a job
+    that was submitted but whose id was never saved (the daemon killed right
+    after sbatch). Used by orchestrator._recover."""
+    for job, name, _ in _queue(run, user):
+        if name == job_name:
+            return job.split("_")[0]
+    return None
 
 
 def is_finished(state):

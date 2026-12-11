@@ -15,78 +15,99 @@ All DFT calculations run on a SLURM cluster.
 ## 1. Constraints (cluster)
 
 - Scheduler: **SLURM**. No calculation may run on the login node: every `pw.x` run goes through `sbatch`.
-- The Python driver runs on the login node **only for short operations** (writing inputs, calling `sbatch`/`squeue`, parsing). No long polling loops.
+- The Python driver runs on the login node: the commands only for short operations (writing inputs,
+  calling `sbatch`/`squeue`, parsing), and one background process per user, the **daemon**, which sleeps
+  between short cycles (below). No other long-lived process.
 - XBulk is a command (`XBulk`, installed by `install.sh` in `~/.local/bin`; no venv to activate). Commands
   finish immediately (`cli.py`):
-  - `XBulk run file.yaml [--dry-run]`: starts a run, or resumes a stopped one (failed calculations run again,
-    the rule is applied again). `--dry-run` is an optional check (new run only: inputs and job script, no sbatch);
-  - `XBulk status [file.yaml]`: all runs (registry `~/.xbulk/runs.json`), or one run in detail (table, SLURM
-    state, last log lines);
+  - `XBulk run file.yaml [--dry-run]`: starts a run (its first phase is submitted at once), or resumes a
+    stopped one (failed calculations run again, the rule is applied again); registers it and starts the
+    daemon if it is not alive. `--dry-run` is an optional check (new run only: inputs and job script, no
+    sbatch);
+  - `XBulk status [file.yaml]`: the daemon's line, then all runs (registry `~/.xbulk/runs.json`), or one
+    run in detail (table, SLURM state, last log lines);
   - `XBulk log file.yaml [-n N]`, `XBulk stop file.yaml` (cancels the jobs; `XBulk run` resumes);
-  - `XBulk check file.yaml [--new]` (2026-12-11, `check.py`): test of a new cluster before the first run.
-    On the login node: `squeue`, `sbatch --test-only` of the job script of every kind used and of the
-    watchdog. Then two small jobs (options of the scf tasks with 10 min; options of the watchdog) that test
-    on the node: pw.x after `setup`, the python of XBulk, `squeue` and `sbatch --test-only` from the node,
-    run folder and scratch writable (report in bash, `<run>/check/report_<role>.txt`). Called again it
-    shows the reports; it never waits and never touches the run;
-  - `XBulk advance file.yaml`: run by the jobs themselves (hidden from the help).
-- **The jobs move the run forward** (decision of 2026-12-09; revised on 2026-12-11 with the watchdog job,
-  below): each phase is one **job array** (`sbatch --array=0-N`; task i runs calculation i). Each task, after pw.x, writes
-  `<name>.end` and runs `XBulk advance` with the same python (absolute path, same `LD_LIBRARY_PATH`) as the
-  `XBulk run` that started the run. Only the last task to finish (all markers present) acts: it reads the
-  outputs, restarts the runs stopped by `max_seconds` (`restart_mode='restart'`, at most `max_restarts`),
-  applies the convergence rule (one more point, or the next phase) and submits. A task that dies without a
-  marker (walltime, node failure) is found by the watchdog or `XBulk run`, which ask `squeue`.
-- **Watchdog job** (decision of 2026-12-11, revising "no extra job"; `slurm.watchdog_script`,
-  `orchestrator._submit_watchdog`): with each job array XBulk submits a tiny job,
-  `sbatch --dependency=afterany:<array> --kill-on-invalid-dep=yes`, that SLURM starts only when the whole
-  array has ended. It runs `XBulk advance --watchdog <array>`: if a task of that array is still "submitted"
-  (died without its marker) or calculations wait to be submitted (the last task's sbatch failed), it moves
-  the run on as `XBulk run` would; otherwise it exits at once. The task that moves the run on cancels the
-  watchdogs no longer needed (`_cancel_spent_watchdogs`), so normally none runs. Options
-  (`Cluster.watchdog_options`): the `queue` group of `cluster.sbatch` (account, partition, qos, ...), then
-  10 min / 1 task / 1 CPU, then `cluster.watchdog`, then the mail of `notify`; `watchdog: false` disables
-  it. A refused watchdog leaves the array running, with a warning in the log and in status.
-- **Failures and alerts** (2026-12-11): nobody watches a job, so
+  - `XBulk daemon start [--interval S] [--foreground] [--quiet] | stop | status` (`daemon.py`);
+  - `XBulk check file.yaml [--new]` (`check.py`): test of a new cluster before the first run. On the login
+    node: `squeue`; `sbatch --test-only` of the job script of every kind used; python starts XBulk in a
+    detached process (as the daemon); a mail command (with `notify`); crontab (a NOTE). Then one small job
+    (options of the scf tasks, 10 min) that tests on the node: pw.x after `setup`, run folder and scratch
+    writable (report in bash, `<run>/check/report_task.txt`). Called again it shows the report; it never
+    waits and never touches the run.
+- **The daemon moves every run forward** (decision of 2026-12-11, replacing "the jobs move the run forward"
+  of 2026-12-09 and the watchdog jobs; `daemon.py`). Each phase is one **job array** (`sbatch --array=0-N`;
+  task i runs calculation i); each task only runs pw.x and writes `<name>.end` with pw.x's exit code
+  (`slurm.job_script`): no python, no sbatch on the compute nodes. The daemon, one process per user on the
+  login node, every `interval` s (default 120, at least 30) does one **cycle** (`daemon.cycle`): for every
+  registered run not done and not stopped, `cli.resolve(<run folder>)` (the copy `input.yaml`, so
+  operational changes arrive by themselves) and `orchestrator.advance(..., resume=False)`: when every task
+  of the phase has ended (its marker, or squeue no longer lists it) it reads the outputs, restarts the runs
+  stopped by `max_seconds` (`restart_mode='restart'`, at most `max_restarts`), applies the rule and
+  submits. One squeue per cycle for all runs (`daemon.CachedRun`). A run whose lock is held is skipped
+  until the next cycle; an error of one run goes to its `error.json` and does not stop the others; the
+  daemon never resumes a stopped run (only `XBulk run` does).
+  - **One daemon**, also with several login nodes (the home is shared): `~/.xbulk/daemon.json` (pid, host,
+    beat, interval); alive = beat younger than 3 intervals + 60 s and, on this host, its process exists;
+    starting is protected by a mkdir lock. SIGTERM or `~/.xbulk/daemon.stop`: it stops between two cycles,
+    never in the middle of an advance. Log `~/.xbulk/daemon.log` (rotated), output `daemon.out`.
+  - **Restarts**: `XBulk daemon start` is idempotent (a live daemon: exit code 0), so after a logout or a
+    reboot of the login node it is restarted by `XBulk run`, by hand, or by crontab
+    (`*/10 * * * * XBulk daemon start --quiet`). Everything is on disk, so a restarted daemon goes on
+    where the old one was (below: submissions and locks left in the middle).
+  - Why one daemon and on the login node (discussion of 2026-12-11): one process and one squeue per cycle
+    for every run, runs picked up without starting anything; on the login node sbatch/squeue are always
+    there, no time limit, no queue, no cost, and no requirement on the compute nodes. A daemon as a job on
+    a serial partition would survive logouts, but needs sbatch from the compute nodes and a chain of
+    resubmissions that can break silently. Ask the admins whether a light persistent process on the login
+    node is allowed.
+- **Failures and alerts** (2026-12-11): nobody watches the daemon, so
   - the marker holds pw.x's exit code, explained among the problems of a failed calculation
-    (`orchestrator.exit_meaning`: 137 = SIGKILL, out of memory?, ...);
+    (`orchestrator.exit_meaning`: 137 = SIGKILL, out of memory?, ...), with the SLURM state of a task that
+    ended without its marker (TIMEOUT, OUT_OF_MEMORY, ...) and the last 5 lines of its SLURM log
+    (`orchestrator._slurm_problems`: a module that does not load, an MPI error);
   - sbatch is tried again after 10 and 30 s on transient errors (controller busy, timeout); a refused
     option fails at once (`slurm._sbatch`);
-  - a task waits for the lock longer than a stale lock lives (`JOB_LOCK_WAIT` = 15 min + 60 s): it may be
-    the last one;
-  - the job ends with the exit code of `XBulk advance`: 1 if it failed (the error also goes to
-    `<run>/error.json`, `orchestrator.record_error`), 3 if it has just stopped the run. SLURM then marks the
-    task FAILED and, with an address in the `notify` section, mails the user (`mail-type=FAIL`,
-    `mail-user`, in every job and watchdog; mail options in `cluster.sbatch` are refused: one place only);
-  - `XBulk status` shows `PROBLEM` (error.json), `STALLED` (every task ended but the run did not move on,
-    and no watchdog is coming; or calculations wait to be submitted with nothing in the queue), or that the
-    watchdog will move the run on; `XBulk run` clears error.json and moves the run forward.
+  - a decision that cannot be made (`ValueError` / `LinAlgError` in `phases.decide`, e.g. a relaxed cell
+    that left its lattice) stops the run with the reason; other exceptions are bugs;
+  - results that cannot be written (matplotlib, disk) never fail the run: `state["results_error"]`, shown
+    by status; `XBulk results` writes them again;
+  - an advance of the daemon that fails writes `<run>/error.json` (`record_error`), shown by status as
+    `PROBLEM`; the next advance that succeeds removes it;
+  - **e-mails** (`notify: {email: ...}`, `Config.notify_email`): the daemon writes with the mail command of
+    the login node (`mail`/`mailx`, else `sendmail`; `daemon.notify`) when a run ends ("done", with the
+    result), stops (the reason), or meets an error different from the last one (one mail, not one per
+    cycle). `mail-type` / `mail-user` in `cluster.sbatch` are plain sbatch options (SLURM's own mails).
+- **Submission without doubles** (2026-12-11, `orchestrator._submit`, `_recover`): every submission has
+  its own job name, `<prefix>_<nnn>_<phase>`. Before sbatch, `state["submitting"]` (name, calculations) is
+  saved; right after it, the id. If the daemon dies in between, the next advance (or `XBulk stop`) asks
+  squeue for that name (`slurm.find_job`): found → adopted; not in the queue but markers present → adopted
+  as `lost<n>` and collected; neither → submitted again, once. A failed sbatch also leaves `submitting`: a
+  timeout may hide a job the controller accepted.
 - **SLURM states from `squeue` only** (decision of 2026-12-11, `slurm.job_states`; `sacct` needs the
-  accounting database, not configured everywhere): `squeue -h -r -u <user> -o "%i|%T"`, filtered by job id
-  (not `-j`: squeue fails with "Invalid job id" for a job that has left the queue). A task **not listed has
-  ended** (`is_finished(None)`): safe because sbatch returns only after the controller has stored the job,
-  and a failing squeue raises `SlurmError` (never an empty answer), so a live task is never taken for dead.
-- **Lock**: a folder `<run>/lock` made with `os.mkdir` (atomic also on GPFS/Lustre); whoever finds it waits,
-  a lock older than 15 min is removed. Each task writes its marker before taking the lock, so the last one
-  always sees every marker. Never two holders (2026-12-11, `orchestrator.Lock`): a stale lock is removed
-  under a second lock, `<run>/lock.break` (mkdir; left by a dead process after 60 s), and only if it is
-  still stale once that is held (two processes that saw the same old lock: the second would otherwise remove
-  the new lock of the first); each lock holds a random token in `lock/owner`, and its holder removes it only
-  if the token is still its own (a holder slower than 15 min does not remove the lock of the next one).
+  accounting database, not configured everywhere): `squeue -h -r -u <user> -o "%i|%j|%T"` (`slurm._queue`,
+  shared with `find_job`), filtered by job id (not `-j`: squeue fails with "Invalid job id" for a job that
+  has left the queue). A task **not listed has ended** (`is_finished(None)`): safe because sbatch returns
+  only after the controller has stored the job, and a failing squeue raises `SlurmError` (never an empty
+  answer), so a live task is never taken for dead.
+- **Lock**: a folder `<run>/lock` made with `os.mkdir` (atomic also on GPFS/Lustre); whoever finds it waits
+  (a user command up to 5 min, the daemon 10 s, then the next cycle). Abandoned (`Lock._abandoned`), and
+  removed: older than 15 min, or at once if its owner ran on this host and its process is gone (the daemon
+  killed in an advance, a reboot): `lock/owner` holds token, host, pid, who, when. Never two holders: an
+  abandoned lock is removed under a second lock, `<run>/lock.break` (mkdir; left by a dead process after
+  60 s), and only if it is still abandoned once that is held; the holder removes the lock only if its
+  token is still the one in `lock/owner`.
 - **Folders of the jobs** (2026-12-11, `config._job_folder`): run folder and scratch folder without spaces,
   `%`, quotes or `\`, refused when the YAML is read: `#SBATCH --output=<run folder>/jobs/...` is not quoted
   and `%` is a SLURM placeholder.
 - The state lives in `<run>/state.json` (JSON, written atomically), never only in memory, with a hash of the
   YAML: if the physics of the YAML changes, XBulk stops (new prefix needed); `cluster`, `run_dir`,
   `scratch_dir`, `max_restarts`, `keep_tmp`, `max_extra`, `verification`, `recheck`, `notify` may change
-  (`config.OPERATIONAL`). Every action
-  goes to `<run>/xbulk.log`.
+  (`config.OPERATIONAL`). Every action goes to `<run>/xbulk.log`.
 - **Run folder** (decision of 2026-12-10): each run is `<run_dir>/<prefix>/` and keeps a copy of the YAML,
   `input.yaml` (`orchestrator.copy_input`: on a new run and on every `XBulk run` of the user's YAML, after
-  the fingerprint check, so operational changes reach the jobs). The jobs run `XBulk advance <run folder>`;
-  every command accepts the YAML, the run folder or its `input.yaml` (`cli.resolve`: relative paths of the
-  copy start from the user's folder, `state.json` → `source_dir`; a moved folder is refused).
-- `sbatch` must work from the compute nodes: `XBulk check` tests it (above) before the first run on a cluster.
+  the fingerprint check, so operational changes reach the daemon, which reads the copy); every command
+  accepts the YAML, the run folder or its `input.yaml` (`cli.resolve`: relative paths of the copy start
+  from the user's folder, `state.json` → `source_dir`; a moved folder is refused).
 - **SLURM options** (decision of 2026-12-11; `sbatch_keys.py`, `data/sbatch_options.yaml`): every option of
   `sbatch` (man page of Slurm 26.11) can be given in `cluster.sbatch`, and is checked when the YAML is read,
   like the pw.x keys (section 5): name (typos with a hint, short forms refused), type and value (time,
@@ -453,8 +474,9 @@ XBulk/
 │   ├── data/
 │   │   ├── pw_input.yaml       # pw.x database: keys, types, defaults, values, ranges, relations (QE 7.5)
 │   │   └── sbatch_options.yaml # sbatch database: options, types, syntax, reserved, relations (Slurm 26.11)
-│   ├── slurm.py         # job-array, watchdog and check scripts; sbatch, squeue, scancel
-│   ├── check.py         # XBulk check: test a new cluster (login node + two small jobs)
+│   ├── slurm.py         # job-array and check scripts; sbatch, squeue (job_states, find_job), scancel
+│   ├── daemon.py        # the background process: a cycle (advance on every run) every interval; mails
+│   ├── check.py         # XBulk check: test a new cluster (login node + one small job)
 │   ├── orchestrator.py  # state.json, lock, inputs, submission, outputs, restarts, status, registry
 │   ├── phases.py        # the phases: which calculations, what to decide (convergence, fit, verify, final)
 │   ├── parser.py        # parse pw.x outputs (energy, pressure, volume, convergence, JOB DONE)
@@ -465,6 +487,7 @@ XBulk/
 ├── tests/
 │   ├── conftest.py          # fake cluster (SLURM + a fake pw.x following a Birch–Murnaghan model)
 │   ├── test_references.py   # every "module.name" in comments and docstrings must exist
+│   ├── test_daemon.py       # the daemon: cycles, one daemon only, start / stop, mails
 │   └── data/                # real pw.x outputs used by test_parser.py (origin in its README.md)
 ├── examples/
 │   ├── Au_fcc.yaml          # filled example: fcc gold, scf E(V)
@@ -606,9 +629,11 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 
 | SLURM options | `rules.py`, `sbatch_keys.py`, `data/sbatch_options.yaml`; `config.py` (now `cluster.py`: `read_cluster`, `Cluster.options`, `time_seconds(kind)`, `KINDS`), `qe_input.py` (`max_seconds` per kind), `slurm.py`, `orchestrator.py`; template PART 3, `Au_hex.yaml`, `write_test_input.py` (job scripts) | 2026-12-11, committed (e83378d ... a47a40b). Every sbatch option checked against the man page (Slurm 26.11), relations, agreement with pw_command; `sbatch_by_kind`; `max_seconds` from the time of each kind. Tested on the fake cluster (`test_sbatch_keys.py`, `test_rules.py`, `test_phases.py`) |
 
-| Weak points (plan of 2026-12-11, second part) | `config.py`, new `cluster.py` + `validate.py`, `slurm.py`, `orchestrator.py`, `cli.py`, new `check.py`, `phases.py`, `sbatch_keys.py`, `results.py`; `input_template.yaml`, new `input_template_short.yaml`; tests: `conftest.py`, new `test_check.py`, new `test_references.py` | Steps 1-3 committed (af8f35d pseudopotentials: `dual` / `spin` required, UPF sha256 in the fingerprint; 1e563f4 alerts: exit codes, `error.json`, STALLED, sbatch retry; af8577e watchdog job; 425d887 `notify` section). Steps 4-8 committed (d26aa53, 2026-12-11): step 4, SLURM states from `squeue` only, `XBulk check`, CPU example in the template, lock without two holders, job folders without spaces / `%`; step 5, noise of the fits in the verification (`phases.compare_fits`); step 6, raised values kept across a recheck (`phases._with_floor`); step 7, `check_launch` from the QE 7.4.1 source, `test_references.py`, `cluster.py` + `validate.py` split from `config.py` (971 -> 698 lines); step 8, `input_template_short.yaml`. Step 9 (this documentation) to commit. Tested on the fake cluster only |
+| Weak points (plan of 2026-12-11, second part) | `config.py`, new `cluster.py` + `validate.py`, `slurm.py`, `orchestrator.py`, `cli.py`, new `check.py`, `phases.py`, `sbatch_keys.py`, `results.py`; `input_template.yaml`, new `input_template_short.yaml`; tests: `conftest.py`, new `test_check.py`, new `test_references.py` | Steps 1-3 committed (af8f35d pseudopotentials: `dual` / `spin` required, UPF sha256 in the fingerprint; 1e563f4 alerts: exit codes, `error.json`, STALLED, sbatch retry; af8577e watchdog job; 425d887 `notify` section). Steps 4-8 committed (d26aa53, 2026-12-11): step 4, SLURM states from `squeue` only, `XBulk check`, CPU example in the template, lock without two holders, job folders without spaces / `%`; step 5, noise of the fits in the verification (`phases.compare_fits`); step 6, raised values kept across a recheck (`phases._with_floor`); step 7, `check_launch` from the QE 7.4.1 source, `test_references.py`, `cluster.py` + `validate.py` split from `config.py` (971 -> 698 lines); step 8, `input_template_short.yaml`. Step 9, documentation (141c9a6). Tested on the fake cluster only |
 
-- Tests: 782, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
+| Daemon (plan of 2026-12-11, third part) | new `daemon.py`, `orchestrator.py` (`advance(resume)`, `_submit` in two steps, `_recover`, `_results`, `_slurm_problems`, `Lock._abandoned`), `slurm.py` (job script without python, `_queue`, `find_job`, new check script), `cluster.py` (watchdog and SLURM mail removed), `config.py` (`notify_email`), `cli.py` (`XBulk daemon`), `check.py`, `phases.py`; templates; tests: new `test_daemon.py`, `conftest.py` (FakePopen, no advance in the tasks) | Step 1, the daemon (141c9a6). **To commit** (2026-12-11): step 2, the distributed mechanism removed (watchdog, `XBulk advance`, python in the jobs); step 3, mails from the daemon; step 4, submission without doubles; step 5, clear stops, results that never fail the run, SLURM log among the problems, locks of dead processes freed at once; step 6, `XBulk check` for the daemon; step 7, this documentation. Tested on the fake cluster only, and the real detached daemon started / stopped locally (no runs) |
+
+- Tests: 811, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
   (skipped where that folder does not exist) and check the pressures quoted in section 2.
 - Example inputs: `python examples/write_test_input.py <file.yaml>` writes the whole sequence in
   `<prefix>_inputs/<n>_<step>/<calculation name>.pwi` and the job script of each step in
@@ -625,12 +650,16 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 
 ### To check with pw.x (on the cluster)
 - On every new cluster: `sbatch --version` (the database is for Slurm 26.11), then `XBulk check run.yaml`
-  until every line is OK (it runs `sbatch --test-only` on the job scripts, and tests sbatch / squeue /
-  python / pw.x / folders on the nodes).
-- The watchdog and the alerts, for real: a deliberate `scancel` of a task in the middle (the watchdog must
-  collect it and the run go on); with `notify.email`, a run stopped on purpose (e.g. `max_extra: 0` and a
-  sweep that cannot converge) must send one mail; `XBulk status` must show STALLED with `watchdog: false`
-  after a `scancel` of the last task.
+  until every line is OK (login node: squeue, `sbatch --test-only` of the job scripts, python in a
+  detached process, mail command, crontab; node: pw.x, folders). Ask the admins whether a light
+  persistent process (the daemon) is allowed on the login node.
+- The daemon, for real: it survives the logout (log out, log in, `XBulk status`: "running", last cycle
+  recent)? If not: tmux/screen, or the crontab line. Killed with `kill -9` in the middle of a run: after
+  `XBulk daemon start` the run goes on (no double submission, no 15-minute wait for the lock).
+- The alerts, for real: a deliberate `scancel` of a task in the middle (the daemon collects it, its
+  SLURM state and log among the problems, the run stops; `XBulk run` resumes it); with `notify.email`, a
+  run stopped on purpose (e.g. `max_extra: 0` and a sweep that cannot converge) must send one mail (does
+  `mail` work on the login node?).
 - `check_launch`, not found in the QE source (2026-12-11): which communicator limits `-nd` (pool or band
   group: the caller of `laxlib_start_drv` was not found; XBulk compares `-nd` with all the processes only),
   and how GPUs are given to the MPI processes (no device selection in `UtilXlib/mp.f90`, `mp_global.f90`,
@@ -638,9 +667,9 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
   per rank: check it in the first run.
 - **First run of XBulk on a cluster** (stages 7–8; the test cluster first, then leonardo): `./install.sh`
   with a python module (>= 3.10) and `XBulk --help` in a new shell, `XBulk check`; a tiny Au run (cutoff 30–60 Ry, k 6–12, short time): `XBulk run --dry-run`,
-  then `XBulk run`, `XBulk status` until "done". Check: the last task of the cutoff submits the k-point phase
-  (sbatch from a compute node; the python of the venv works after `module purge`); a run with
-  `max_seconds: 60` restarts from pw.x's files (`disk_io = 'low'`); the scratch is cleaned after good runs.
+  then `XBulk run`, `XBulk status` until "done". Check: the daemon submits the k-point phase after the
+  cutoff; a run with `max_seconds: 60` restarts from pw.x's files (`disk_io = 'low'`); the scratch is
+  cleaned after good runs.
 - `Au_hex_inputs/3_vc-relax`: c/a must stay √6 (it is fcc gold). Stronger: start from a wrong c/a
   (e.g. `c: 7.0`): it must go back to √6, and V/atom to the fcc value. Then check that
   `structure.relaxed_structure` on the parsed output gives a, c with c/a = √6.
@@ -656,8 +685,9 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 
 ### Next step
 On the test cluster (not leonardo, 2026-12-11): `./install.sh`, then `XBulk check run.yaml` until
-every line is OK, then `XBulk run --dry-run` and a small Au run up to "done"; then a deliberate `scancel`
-of a task in the middle (the watchdog must collect it and the run go on).
+every line is OK, then `XBulk run --dry-run` and a small Au run up to "done" (the daemon starts with
+`XBulk run`; watch it with `XBulk status` and `~/.xbulk/daemon.log`); then the checks of the daemon and of
+the alerts above.
 Then, as before: the first run on leonardo, as soon as the login nodes are back (above), now up to "done": a small Au fcc
 run, then `Au_hex.yaml` with `vc_relax` (c/a must stay √6). Then stage 10 (end-to-end validation
 against PBE literature values).
@@ -677,6 +707,13 @@ against PBE literature values).
   mpirun / mpiexec / srun; a node range (`nodes: "1-2"`) makes the number of tasks unknown (not compared).
 - `sbatch_by_kind` cannot remove an option of `cluster.sbatch` for one kind, only change its value (or
   switch a flag off).
+- The daemon lives on the login node: a site that kills user processes at logout or reboots the login
+  nodes stops it; nothing is lost (everything is on disk), but runs wait until it is started again
+  (`XBulk run`, `XBulk daemon start`, crontab). Between two cycles (default 2 min) nothing moves.
+- A lock left by a process of ANOTHER login node is freed only after 15 min (its pid cannot be checked
+  from here); on the same host after a reboot, too, if the pid was given to another process.
+- If the daemon restarts and its first cycle cannot read a run's `input.yaml`, the address of `notify` is
+  not known yet: that error mail is not sent (the error is in error.json and status).
 - `pseudo_dir` is written as an absolute path of the machine that writes the input:
   inputs for the cluster must be written on the cluster.
 - `shape_is_fixed` ignores the magnetization. With `noncolin` and a magnetization, pw.x uses fewer
@@ -705,8 +742,16 @@ against PBE literature values).
 - A YAML in a folder with spaces needs `run_dir` (the run folder is refused).
 
 ### Decisions taken in the discussion (also written in the sections above)
+- 2026-12-11, daemon (third part, after a critical review): one background process per user on the login
+  node moves every run (as the colleagues' orchestrators); the jobs only run pw.x and write their marker;
+  watchdog jobs and `XBulk advance` in the jobs removed; mails sent by the daemon (done, stopped, new
+  error); submission in two steps with a job name per submission; clear stops for decisions that fail,
+  results that never fail a run, the SLURM log among the problems, locks of dead processes freed at once;
+  `XBulk check` adapted. Not done, the user's choice: checks of the structure (distances, equilibrium:
+  the user's responsibility), a change of the fit, local tests with a real pw.x.
 - 2026-12-11, weak points (second part): `dual` and `spin` required, the content of the UPF files in the
-  fingerprint; a watchdog job per job array (revises "no extra job" of 2026-12-09), exit codes of the jobs,
+  fingerprint; a watchdog job per job array (revises "no extra job" of 2026-12-09; replaced by the daemon
+  the same day), exit codes of the jobs,
   mails only through `notify`, `error.json`, STALLED in status; a test cluster other than leonardo first, so
   `XBulk check`; SLURM states from `squeue`, never `sacct` (the user: squeue works better); a lock with
   `lock.break` and a token; job folders without spaces / `%` / quotes / `\`; the verification stops when a
@@ -731,7 +776,7 @@ against PBE literature values).
   side; verification (phase C) included, with tolerances in a `verification` section; plots PNG + PDF,
   written by the run when it ends or stops; `XBulk results` only to redraw them.
 - 2026-12-09, running on SLURM: leonardo GPU first; the jobs advance the run (no job on the serial
-  partition; revised on 2026-12-11: a watchdog job per job array); state in JSON; restart of pw.x after max_seconds; command `XBulk` (no venv activation),
+  partition; revised on 2026-12-11: a watchdog job per job array, then the daemon); state in JSON; restart of pw.x after max_seconds; command `XBulk` (no venv activation),
   `XBulk status` lists every run, every action logged in `<run>/xbulk.log`.
 - Order: cutoff → k-points → E(V) → verification. A full E(V) for every cutoff is not needed
   (Au data in section 2).

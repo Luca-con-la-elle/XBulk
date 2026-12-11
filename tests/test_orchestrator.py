@@ -6,10 +6,11 @@ import os
 import time
 
 import pytest
-from conftest import converging
+from conftest import converging, fake_output, read_input
 
 from XBulk.config import ConfigError
 from XBulk.slurm import SlurmError
+from XBulk.structure import build_atoms
 from XBulk.orchestrator import (BusyError, Lock, advance, load_state,
                                 phase_calculations, status_text, stop)
 
@@ -52,10 +53,9 @@ def test_files_of_a_run(make_yaml, cluster, config_of):
     assert f"outdir           = '{config.scratch_folder / '1_cutoff'}'" in text
     assert "restart_mode     = 'from_scratch'" in text
     script = (config.run_folder / "jobs" / "001_cutoff.sh").read_text()
-    assert "#SBATCH --account=ABC" in script and "-m XBulk advance" in script
-    # the jobs advance the run folder, where the copy of the YAML is
-    # the last command is advance, and the task ends with its exit code
-    assert f"-m XBulk advance {config.run_folder}\n" in script and script.rstrip().endswith("exit $?")
+    # the job runs pw.x and writes the marker, nothing of XBulk (the daemon does the rest)
+    assert "#SBATCH --account=ABC" in script and "XBulk advance" not in script
+    assert script.rstrip().endswith("exit $code")
     assert (config.run_folder / "input.yaml").read_text() == config.source.read_text()
     # every name the job will run has its input: names contain dots (a_4.0800),
     # which once made the inputs be written as "..._a_4.pwi"
@@ -63,24 +63,26 @@ def test_files_of_a_run(make_yaml, cluster, config_of):
     assert sorted(f"{n}.pwi" for n in names) == [p.name for p in inputs]
 
 
-def test_only_the_last_task_moves_on(make_yaml, cluster, config_of):
+def test_the_run_moves_on_when_every_task_has_ended(make_yaml, cluster, config_of):
+    """The daemon looks after each task (FakeCluster.finish): nothing happens
+    until the last one has ended."""
     config = start(make_yaml, cluster, config_of)
     tasks = cluster.active()
     for job_task in tasks[:-1]:
-        assert "still running" in cluster.finish(config, job_task, converging)
+        assert "still queued or running" in cluster.finish(config, job_task, converging)
     assert cluster.submissions == 1
     cluster.finish(config, tasks[-1], converging)
     assert cluster.submissions == 2                 # the added point 90 Ry
 
 
 def test_tasks_ending_together(make_yaml, cluster, config_of):
-    """All markers written before any advance: the second advance finds the
+    """All markers written before the daemon looks: the second look finds the
     work done and must not submit again."""
     config = start(make_yaml, cluster, config_of)
     for job_task in cluster.active():
         cluster.finish(config, job_task, converging, advance_now=False)
-    advance(config, from_job=True, run=cluster)
-    advance(config, from_job=True, run=cluster)
+    advance(config, run=cluster, resume=False)
+    advance(config, run=cluster, resume=False)
     assert cluster.submissions == 2
 
 
@@ -122,22 +124,22 @@ def test_failure_stops_and_submit_retries(make_yaml, cluster, config_of):
     state = load_state(config.run_folder)
     assert "50 Ry (pw.x error" in state["stop_reason"]
     assert cluster.submissions == 1
-    # a job does not resume a stopped run; XBulk run (by hand) does
-    assert advance(config, from_job=True, run=cluster).startswith("stopped")
+    # the daemon does not resume a stopped run; XBulk run (by hand) does
+    assert advance(config, run=cluster, resume=False).startswith("stopped")
     assert "submitted" in advance(config, run=cluster)
     assert cluster.submissions == 2
     assert list((config.run_folder / "1_cutoff").glob("*.pwo.failed"))
 
 
 def test_task_died_without_marker(make_yaml, cluster, config_of):
-    """A task killed by SLURM never runs advance: the run waits until XBulk
-    run asks SLURM, sees the task finished, and stops on it."""
+    """A task killed by SLURM writes no marker: when squeue no longer lists it
+    and the others have ended, the daemon collects it and stops the run on it."""
     config = start(make_yaml, cluster, config_of)
     first, *others = cluster.active()
     cluster.finish(config, first, kind="nothing", marker=False, advance_now=False)
-    for job_task in others:
-        assert "still running" in cluster.finish(config, job_task, converging)
-    message = advance(config, run=cluster)
+    for job_task in others[:-1]:
+        assert "still queued or running" in cluster.finish(config, job_task, converging)
+    message = cluster.finish(config, others[-1], converging)
     assert "no output" in message and message.startswith("stopped")
 
 
@@ -157,10 +159,9 @@ def test_not_converged_after_max_extra(make_yaml, cluster, config_of):
 def test_stop_and_resume(make_yaml, cluster, config_of):
     config = start(make_yaml, cluster, config_of)
     assert stop(config, run=cluster) == "cancelled 4 calculation(s)"
-    # the array 1000 and its watchdog 1001
-    assert ["scancel", "1000", "1001"] in cluster.commands
+    assert ["scancel", "1000"] in cluster.commands
     assert "stopped by the user" in load_state(config.run_folder)["stop_reason"]
-    assert "submitted job 1002" in advance(config, run=cluster)
+    assert "submitted job 1001" in advance(config, run=cluster)
 
 
 # ------------------------------------------------------------- YAML changes
@@ -297,41 +298,12 @@ def test_changed_pseudopotential_is_named(make_yaml, cluster, config_of):
         advance(config_of(path), run=cluster)
 
 
-# ------------------------------------------------------------------ watchdog
+# -------------------------------------------------------- refused sbatch
 
-def test_watchdog_is_cancelled_when_a_task_moves_on(make_yaml, cluster, config_of):
-    """Normal case: each array has its watchdog (afterany), and the last task,
-    moving the run on, cancels it: it never runs."""
-    config = start(make_yaml, cluster, config_of)
-    assert cluster.watchdogs == {"1001": "1000"}
-    script = (config.run_folder / "jobs" / "001_cutoff_watchdog.sh").read_text()
-    assert "--watchdog 1000" in script and "#SBATCH --time=00:10:00" in script
-    assert "#SBATCH --account=ABC" in script and "--gres" not in script
-    for task in cluster.active():
-        cluster.finish(config, task)
-    assert cluster.jobs["1001"] == ["CANCELLED"] and cluster.run_watchdogs(config) == []
-    state = load_state(config.run_folder)
-    assert state["jobs"][0]["watchdog"] == "1001" and state["jobs"][0]["watchdog_done"]
-
-
-def test_watchdog_collects_a_task_that_died(make_yaml, cluster, config_of):
-    """The last task dies at the walltime (no output, no marker, no advance):
-    when the array has ended, the watchdog collects it (failed: the run
-    stops with the reason) instead of leaving the run stalled."""
-    config = start(make_yaml, cluster, config_of)
-    *others, last = cluster.active()
-    for task in others:
-        cluster.finish(config, task)
-    cluster.finish(config, last, kind="nothing", marker=False, advance_now=False)
-    cluster.jobs[last.split("_")[0]][int(last.split("_")[1])] = "TIMEOUT"
-    messages = cluster.run_watchdogs(config)
-    assert messages and messages[0].startswith("stopped: cutoff: failed")
-    assert "no output" in load_state(config.run_folder)["stop_reason"]
-
-
-def test_watchdog_moves_on_when_the_last_advance_failed(make_yaml, cluster, config_of):
-    """The advance of the last task could not submit the next phase (sbatch
-    refused from the node): the watchdog submits it, and the run goes to the end."""
+def test_refused_sbatch_is_tried_again(make_yaml, cluster, config_of):
+    """The daemon cannot submit the next phase (sbatch refused once): the
+    state was saved before sbatch, so the next cycle submits it, and the run
+    goes to the end."""
     config = start(make_yaml, cluster, config_of)
     *others, last = cluster.active()
     for task in others:
@@ -340,48 +312,225 @@ def test_watchdog_moves_on_when_the_last_advance_failed(make_yaml, cluster, conf
     with pytest.raises(SlurmError):
         cluster.finish(config, last)
     assert cluster.submissions == 1
-    assert "submitted job" in cluster.run_watchdogs(config)[0]
+    assert "submitted job" in advance(config, run=cluster, resume=False)
     assert cluster.submissions == 2
     cluster.run_all(config, converging)
     assert load_state(config.run_folder)["phase"] == "done"
 
 
-def test_watchdog_can_be_switched_off(make_yaml, cluster, config_of):
-    """cluster.watchdog: false -> no watchdog jobs."""
-    config = start(make_yaml, cluster, config_of, lambda d: d["cluster"].update(watchdog=False))
-    assert cluster.watchdogs == {} and load_state(config.run_folder)["jobs"][0]["watchdog"] is None
-
-
-def test_watchdog_that_cannot_be_submitted(make_yaml, cluster, config_of):
-    """sbatch refuses the watchdog (not the array): the run goes on, with a warning."""
-    config = start(make_yaml, cluster, config_of)
-    for task in cluster.active():
-        cluster.finish(config, task, advance_now=False)
-    cluster.refuse_sbatch = 0
-    original = cluster.__call__
-
-    def refuse_watchdogs(command, **kwargs):
-        if command[0] == "sbatch" and any("--dependency" in a for a in command):
-            import subprocess
-            return subprocess.CompletedProcess(command, 1, "", "Invalid qos specification")
-        return original(command, **kwargs)
-    advance(config, run=refuse_watchdogs)
-    entry = load_state(config.run_folder)["jobs"][-1]
-    assert entry["watchdog"] is None and "Invalid qos" in entry["watchdog_error"]
-
-
-def test_notify_reaches_every_job(make_yaml, cluster, config_of):
-    """notify.email: the job scripts and their watchdogs ask SLURM for an
-    e-mail when a task fails; status says so. Without it, no mail lines."""
+def test_notify_is_not_in_the_jobs(make_yaml, cluster, config_of):
+    """notify.email: the daemon writes (daemon.notify), not SLURM: no mail lines
+    in the job scripts; status says where the e-mails go."""
     config = start(make_yaml, cluster, config_of, lambda d: d.update(notify={"email": "me@uni.it"}))
-    jobs = config.run_folder / "jobs"
-    for name in ("001_cutoff.sh", "001_cutoff_watchdog.sh"):
-        text = (jobs / name).read_text()
-        assert "#SBATCH --mail-type=FAIL" in text and "#SBATCH --mail-user=me@uni.it" in text
-    assert "e-mails: to me@uni.it when the run needs you" in status_text(config, run=cluster)
+    assert "--mail-" not in (config.run_folder / "jobs" / "001_cutoff.sh").read_text()
+    assert "e-mails: to me@uni.it when the run ends, stops or meets an error" in \
+        status_text(config, run=cluster)
 
 
 def test_no_notify_no_mail_lines(make_yaml, cluster, config_of):
     config = start(make_yaml, cluster, config_of)
     assert "--mail-" not in (config.run_folder / "jobs" / "001_cutoff.sh").read_text()
     assert "e-mails: off" in status_text(config, run=cluster)
+
+
+# ------------------------------------------------- submission without doubles
+
+class Killed(Exception):
+    """The process of XBulk killed (a reboot of the login node)."""
+
+
+class KillAtSbatch:
+    """subprocess.run that dies at the first sbatch: after it reached the
+    cluster (the job exists, its id is never saved), or before."""
+
+    def __init__(self, cluster, after=True):
+        self.cluster, self.after, self.done = cluster, after, False
+
+    def __call__(self, command, **kwargs):
+        if command[0] == "sbatch" and not self.done:
+            self.done = True
+            if self.after:
+                self.cluster(command, **kwargs)
+            raise Killed
+        return self.cluster(command, **kwargs)
+
+
+def test_each_submission_has_its_own_name(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of)
+    for task in cluster.active():
+        cluster.finish(config, task, converging)
+    jobs = load_state(config.run_folder)["jobs"]
+    assert [j["job_name"] for j in jobs] == ["Au_001_cutoff", "Au_002_cutoff"]
+    assert "#SBATCH --job-name=Au_002_cutoff" in (config.run_folder / "jobs" /
+                                                  "002_cutoff.sh").read_text()
+    assert "submitting" not in load_state(config.run_folder)
+
+
+def test_killed_after_sbatch_the_job_is_taken_back(make_yaml, cluster, config_of):
+    """Killed after sbatch, before the id was saved: the next advance finds the
+    job by its name and adopts it; nothing is submitted twice, the run ends."""
+    config = config_of(make_yaml())
+    with pytest.raises(Killed):
+        advance(config, run=KillAtSbatch(cluster))
+    assert load_state(config.run_folder)["submitting"]["job_name"] == "Au_001_cutoff"
+    assert "still queued or running" in advance(config, run=cluster, resume=False)
+    state = load_state(config.run_folder)
+    assert cluster.submissions == 1 and "submitting" not in state
+    assert state["jobs"][0]["id"] == "1000" and state["jobs"][0]["recovered"]
+    cluster.run_all(config, converging)
+    assert load_state(config.run_folder)["phase"] == "done"
+
+
+def test_killed_before_sbatch_reached_slurm(make_yaml, cluster, config_of):
+    """The job never reached the controller: no such name in the queue, no
+    markers: submitted now, once."""
+    config = config_of(make_yaml())
+    with pytest.raises(Killed):
+        advance(config, run=KillAtSbatch(cluster, after=False))
+    assert cluster.submissions == 0
+    assert "submitted job 1000" in advance(config, run=cluster, resume=False)
+    assert cluster.submissions == 1
+
+
+def test_lost_job_that_has_already_run(make_yaml, cluster, config_of):
+    """The adopted job ran and left the queue before anyone looked: its markers
+    are there, so it is taken back with a made-up id and collected."""
+    config = config_of(make_yaml())
+    with pytest.raises(Killed):
+        advance(config, run=KillAtSbatch(cluster))
+    state = load_state(config.run_folder)
+    names = [state["calculations"][k]["name"] for k in state["submitting"]["keys"]]
+    for task, name in zip(cluster.active(), names):
+        folder = config.run_folder / "1_cutoff"
+        inp = read_input(folder / f"{name}.pwi")
+        (folder / f"{name}.pwo").write_text(fake_output(
+            cluster.model, inp, build_atoms(config.structure).cell.array, converging(
+                {"ecutwfc": inp["ecutwfc"], "kpoints": inp["kpoints"]})))
+        (folder / f"{name}.end").write_text("0\n")
+        cluster.jobs["1000"][int(task.split("_")[1])] = "COMPLETED"
+    message = advance(config, run=cluster, resume=False)
+    state = load_state(config.run_folder)
+    assert state["jobs"][0]["id"] == "lost1"
+    assert all(c["status"] == "done" for c in state["calculations"].values()
+               if c["phase"] == "cutoff" and c["index"] < 4)
+    assert "submitted job" in message and cluster.submissions == 2
+
+
+def test_stop_cancels_a_job_not_yet_saved(make_yaml, cluster, config_of):
+    config = config_of(make_yaml())
+    with pytest.raises(Killed):
+        advance(config, run=KillAtSbatch(cluster))
+    assert stop(config, run=cluster) == "cancelled 4 calculation(s)"
+    assert ["scancel", "1000"] in cluster.commands
+
+
+# ------------------------------------------ clear stops, results, SLURM logs
+
+def test_a_decision_that_fails_stops_the_run(make_yaml, cluster, config_of, monkeypatch):
+    """A result XBulk cannot use (ValueError in phases.decide): the run stops
+    with the reason, instead of failing at every cycle of the daemon."""
+    from XBulk import phases
+
+    def broken(config, state, phase):
+        raise ValueError("these vectors are not a hex lattice")
+    monkeypatch.setattr(phases, "decide", broken)
+    config = start(make_yaml, cluster, config_of)
+    tasks = cluster.active()
+    for task in tasks:
+        message = cluster.finish(config, task)
+    assert message.startswith("stopped: cutoff: XBulk could not decide: these vectors")
+
+
+def test_relaxed_cell_that_left_its_lattice(make_yaml, config_of):
+    """pw.x broke the hex symmetry (a != b): a message that says what to do."""
+    from XBulk import phases
+    config = config_of(make_yaml(lambda d: d.update(structure={
+        "bravais": "hex", "a": 2.9, "c": 4.7, "positions_crystal": [["Au", 0, 0, 0]]})))
+    calc = {"structure": None, "positions": [["Au", [0, 0, 0]]], "kind": "vc-relax",
+            "name": "Au_vc", "cell": [[2.9, 0, 0], [-1.6, 2.6, 0], [0, 0, 4.7]]}
+    with pytest.raises(ValueError, match="no longer a hex lattice.*cell_vectors"):
+        phases._relaxed(config, {"structures": {}}, calc)
+
+
+def test_results_that_fail_do_not_fail_the_run(make_yaml, cluster, config_of, monkeypatch,
+                                               capsys):
+    """write_results raises (e.g. matplotlib): the run is "done" anyway, status
+    says the results are missing, "XBulk results" writes them and clears it."""
+    import XBulk.orchestrator as orchestrator
+    from XBulk.cli import main
+
+    def broken(config, state):
+        raise OSError("disk full")
+    monkeypatch.setattr(orchestrator, "write_results", broken)
+    config = start(make_yaml, cluster, config_of)
+    cluster.run_all(config, converging)
+    state = load_state(config.run_folder)
+    assert state["phase"] == "done" and state["results_error"] == "OSError: disk full"
+    assert "results.json / plots not written: OSError: disk full" in status_text(config, cluster)
+    monkeypatch.undo()
+    assert main(["results", str(config.source)], run=cluster) == 0
+    assert "results_error" not in load_state(config.run_folder)
+
+
+def test_slurm_log_of_a_failed_task(make_yaml, cluster, config_of):
+    """pw.x never ran (a module that does not load): the problems say so with
+    the last lines of the task's SLURM log, where the reason is."""
+    config = start(make_yaml, cluster, config_of)
+    first, *others = cluster.active()
+    (config.run_folder / "jobs" / f"Au_001_cutoff-{first}.err").write_text(
+        "line 1\n\nmodule: command not found\n")
+    cluster.finish(config, first, kind="nothing", exit_code=127, advance_now=False)
+    for task in others:
+        message = cluster.finish(config, task, converging)
+    problems = next(c for c in load_state(config.run_folder)["calculations"].values()
+                    if c["status"] == "failed")["problems"]
+    assert "no output: the task ended before pw.x started" in problems
+    assert (f"SLURM log Au_001_cutoff-{first}.err: line 1 | module: command not found"
+            in problems)
+    assert "module: command not found" in message
+
+
+def test_task_without_marker_says_why(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of)
+    first, *others = cluster.active()
+    # pw.x killed in the middle: a partial output, no marker
+    cluster.finish(config, first, kind="error", marker=False, advance_now=False)
+    for task in others:
+        cluster.finish(config, task, converging)
+    problems = next(c for c in load_state(config.run_folder)["calculations"].values()
+                    if c["status"] == "failed")["problems"]
+    assert ("the task ended without its marker: time limit, node failure or out of memory"
+            in problems)
+
+
+def test_two_calculations_with_one_key(make_yaml, config_of):
+    """A guard against a bug: the same key for two different calculations."""
+    from XBulk import phases
+    config = config_of(make_yaml())
+    state = {"calculations": {}, "structures": {}}
+    phases.add_calculation(config, state, "cutoff", 0, "scf", 50, (4, 4, 4))
+    next(iter(state["calculations"].values()))["signature"] = "something else"
+    with pytest.raises(ValueError, match="two different calculations named cutoff/"):
+        phases.add_calculation(config, state, "cutoff", 0, "scf", 50, (4, 4, 4))
+
+
+# ----------------------------------------------- the lock of a dead process
+
+def test_lock_of_a_dead_process_on_this_host(tmp_path):
+    """The daemon was killed while holding the lock: on this host its pid no
+    longer exists, so the lock is free at once (no 15-minute wait). A fresh
+    lock of another host, or of an old owner file, is respected."""
+    import socket
+    lock = tmp_path / "lock"
+    lock.mkdir()
+    (lock / "owner").write_text(f"abc {socket.gethostname()} {2 ** 22 + 12345} daemon x\n")
+    with Lock(tmp_path, wait=0):
+        assert (lock / "owner").read_text().split()[2] == str(os.getpid())
+    for owner in (f"abc other-host {2 ** 22 + 12345} x", "abc me@host 2026-12-11T10:00:00"):
+        lock.mkdir()
+        (lock / "owner").write_text(owner + "\n")
+        with pytest.raises(BusyError):
+            with Lock(tmp_path, wait=0):
+                pass
+        import shutil
+        shutil.rmtree(lock)

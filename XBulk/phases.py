@@ -185,7 +185,17 @@ def _relaxed(config, state, calc):
     orchestrator._collect), with the parameters of the structure it started from."""
     start = get_structure(config, state, calc["structure"])
     positions = tuple((label, tuple(x)) for label, x in calc["positions"])
-    return relaxed_structure(start, np.array(calc["cell"]), positions)
+    try:
+        return relaxed_structure(start, np.array(calc["cell"]), positions)
+    except ValueError as error:
+        # pw.x keeps the symmetry it finds; it finds less than the lattice has
+        # when the atoms or a magnetization break it, and then the cell can
+        # leave its lattice (e.g. a hex cell with a != b). orchestrator._step
+        # stops the run with this message.
+        raise ValueError(f"{calc['kind']} {calc['name']}: the relaxed cell is no longer a "
+                         f"{start.bravais} lattice ({error}); pw.x kept less symmetry "
+                         "(atomic positions, magnetization). Give the structure as "
+                         "cell_vectors, with a new prefix") from None
 
 
 # ------------------------------------------------------- adding calculations
@@ -222,6 +232,11 @@ def add_calculation(config, state, phase, index, kind, ecutwfc, kpoints, volume_
     current = state.get("pass", 1)
     key = f"{phase}/{name}" if current == 1 else f"p{current}/{phase}/{name}"
     sign = signature(config, state, kind, ecutwfc, kpoints, volume_factor, structure)
+    # two different calculations under one key would share their files: a bug
+    old = state["calculations"].get(key)
+    if old is not None and old.get("signature") not in (None, sign):
+        raise ValueError(f"two different calculations named {key} (a bug of XBulk: the "
+                         "calculation name does not tell them apart)")
     calc = {
         "phase": phase, "index": index, "name": name, "kind": kind, "ecutwfc": ecutwfc,
         "kpoints": list(kpoints), "volume_factor": volume_factor, "structure": structure,

@@ -10,8 +10,10 @@ cluster. Starting from a guess of the cell, XBulk
 4. checks the result with a stricter cutoff and grid,
 5. gives the lattice parameters at V₀ (with a last relaxation at V₀ if requested).
 
-Every calculation runs in SLURM jobs; the jobs themselves move the run forward,
-so nothing heavy runs on the login node and no command waits.
+Every calculation runs in SLURM jobs, which only run pw.x. A small background
+process of yours on the login node, the XBulk **daemon**, looks at every run every
+2 minutes and moves it forward (collects the results, decides, submits the next
+calculations). Nothing heavy runs on the login node and no command waits.
 The design and the physics behind each choice are in [PLAN.md](PLAN.md).
 
 ## Install (once per machine)
@@ -27,10 +29,10 @@ XBulk --help
 cp input_template.yaml Si.yaml      # fill in PART 1 (physics) and PART 2 (computation)
                                     # (or input_template_short.yaml: one line per entry)
 python examples/write_test_input.py Si.yaml   # optional: every pw.x input and job script, no SLURM
-XBulk check Si.yaml                 # on a new cluster: tests on the login node + two small jobs;
-XBulk check Si.yaml                 #   again, later: their reports (every line must be OK)
+XBulk check Si.yaml                 # on a new cluster: tests on the login node + a small job;
+XBulk check Si.yaml                 #   again, later: its report (every line must be OK)
 XBulk run Si.yaml --dry-run         # optional: inputs and job script of the first phase
-XBulk run Si.yaml                   # start (or resume) the run
+XBulk run Si.yaml                   # start (or resume) the run; starts the daemon if needed
 XBulk status                        # all runs, one line each
 XBulk status Si.yaml                # this run in detail
 ```
@@ -52,7 +54,8 @@ more time for a vc-relax); XBulk checks them, and their agreement with
 | `XBulk status [file.yaml]` | all registered runs, or one run in detail (table, SLURM state, last log lines) |
 | `XBulk log file.yaml [-n N]` | the log of the run |
 | `XBulk stop file.yaml` | cancel the jobs of the run (`XBulk run` resumes) |
-| `XBulk check file.yaml [--new]` | on a new cluster, before the first run: tests sbatch, squeue, python, pw.x and the folders, on the login node and in two small jobs; again: shows their reports |
+| `XBulk check file.yaml [--new]` | on a new cluster, before the first run: tests sbatch, squeue, python, mail on the login node, and pw.x and the folders in a small job; again: shows its report |
+| `XBulk daemon start \| stop \| status` | the background process that moves every run (`--interval S`, `--foreground`, `--quiet`); `XBulk run` starts it |
 | `XBulk results file.yaml` | write results.json, tables and plots again (e.g. after changing `plotting.STYLE`) |
 
 Every command also accepts the run folder instead of the YAML.
@@ -70,9 +73,9 @@ named after it):
 ├── xbulk.log       what every command and job did
 ├── 1_cutoff/       <name>.pwi, <name>.pwo of each calculation, one folder per phase
 ├── 2_kpoints/ ...
-├── jobs/           job scripts and SLURM logs (also those of the watchdogs)
+├── jobs/           job scripts and SLURM logs
 ├── results/        results.json, CSV tables, plots (PNG and PDF)
-├── error.json      only after a job's "XBulk advance" failed (shown by status, removed by XBulk run)
+├── error.json      only while the daemon cannot move the run on (shown by status)
 ├── check/          scripts and reports of "XBulk check"
 └── lock/           only while an XBulk command or job works on the run
 ```
@@ -102,20 +105,32 @@ cutoff -> k-points -> [vc-relax] -> [relax] -> E(V) + fit -> [verification] -> [
   converged, everything is repeated at the new cell (`recheck`); a cutoff or grid
   raised by the verification before is kept as the least value.
 
+## The daemon
+
+One process per user, on the login node: `~/.xbulk/daemon.json` says where it runs,
+`~/.xbulk/daemon.log` what it did. `XBulk status` shows it on its first line.
+`XBulk run` starts it; if the login node kills it (logout, reboot), start it again
+with `XBulk daemon start` (nothing is lost: everything is on disk), or let crontab
+do it:
+
+```
+*/10 * * * * XBulk daemon start --quiet
+```
+
+(ask the admins of the cluster whether a light background process is allowed on
+the login node).
+
 ## When something goes wrong
 
-Nobody watches the jobs, so XBulk looks after them:
-
-- with each job array SLURM keeps a small **watchdog** job waiting; if the last task
-  dies (time limit, node failure) or cannot submit the next phase, the watchdog moves
-  the run on. Normally it is cancelled before it starts;
-- a job fails in SLURM only when you are needed (exit code 1: XBulk could not go on;
-  3: the run has stopped, e.g. a calculation failed). With your address in the
-  `notify` section SLURM sends you a mail;
-- `XBulk status file.yaml` says why: `STOPPED` (the reason), `PROBLEM` (the error of a
-  job, from `error.json`), `STALLED` (every task ended and nothing moves the run on);
-- `XBulk run file.yaml` fixes the cause where it can and moves the run forward again
-  (failed calculations run again).
+- With your address in the `notify` section the daemon writes to you (with the
+  `mail` command of the login node) when a run ends, stops, or meets an error.
+- `XBulk status file.yaml` says why: `STOPPED` (the reason; for a failed
+  calculation also its SLURM state and the last lines of its SLURM log), `PROBLEM`
+  (the daemon cannot move the run on: the error, retried at every cycle).
+- `XBulk run file.yaml` fixes the cause where it can and moves the run forward
+  again (failed calculations run again).
+- If the daemon is killed in the middle of its work, nothing is submitted twice:
+  every submission has its own job name, and the next cycle finds it in the queue.
 
 XBulk asks SLURM about its jobs with `squeue` only (`sacct` is not needed).
 

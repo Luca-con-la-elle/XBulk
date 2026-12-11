@@ -17,14 +17,16 @@
 #
 # HOW TO USE IT
 #   python examples/write_test_input.py my.yaml   (writes every .pwi of the sequence, no SLURM)
-#   XBulk check my.yaml              (new cluster: tests sbatch, squeue, python, pw.x, folders;
-#                                    run it again to read the reports; see PART 3)
+#   XBulk check my.yaml              (new cluster: tests sbatch, squeue, python, mail, pw.x,
+#                                    folders; run it again to read the report; see PART 3)
 #   XBulk run my.yaml --dry-run      (optional check: inputs and job script of the first phase)
-#   XBulk run my.yaml                (starts the run on SLURM, or resumes a stopped one)
+#   XBulk run my.yaml                (starts the run on SLURM, or resumes a stopped one; starts
+#                                    the XBulk daemon, which moves every run forward, see PART 3)
 #   XBulk status [my.yaml]           (all runs, or this one in detail)
 #   XBulk log my.yaml                (what the run has done)
 #   XBulk stop my.yaml               (cancels its jobs; XBulk run resumes)
 #   XBulk results my.yaml            (writes the results and plots again)
+#   XBulk daemon status | start | stop   (the background process on the login node)
 # Every command also accepts the run folder instead of the YAML (see PART 3):
 #   XBulk status <run_dir>/<prefix>
 #
@@ -538,20 +540,15 @@ recheck:
 # calculation. Each task:
 #   1. runs the "setup" lines,
 #   2. runs  <pw_command> -input <name>.pwi > <name>.pwo   (XBulk adds -input and >),
-#   3. writes <name>.end (pw.x's exit code),
-#   4. runs  XBulk advance <run folder>: the last task to finish reads the
-#      results and submits the next phase. It uses the same python (virtual
-#      environment) as the "XBulk run" that started the run: nothing to set.
-# With each job array XBulk also submits a WATCHDOG: a tiny job (1 CPU, 10 minutes)
-# that SLURM starts only when the whole array has ended (sbatch --dependency=afterany).
-# If no task moved the run forward (the last one died at the time limit, or its
-# XBulk advance failed), the watchdog does it. Normally the last task cancels it
-# before it starts, so it costs nothing.
-#   The task ends with the exit code of step 4: not 0 if XBulk failed (e.g. sbatch
-#   refused) or stopped the run (e.g. a failed calculation). SLURM then marks the
-#   task FAILED: with an address in notify (below) you get an e-mail, and
-#   "XBulk status" shows PROBLEM (the error) or STALLED (every task ended but the
-#   run did not move on). "XBulk run" moves it forward again.
+#   3. writes <name>.end (pw.x's exit code), and ends with that code.
+# Nothing else runs in the jobs (no python, no sbatch on the compute nodes):
+# the XBulk DAEMON, one background process of yours on the login node, looks at
+# every run every 2 minutes (XBulk daemon start --interval S to change it),
+# reads the outputs of the tasks that have ended, decides and submits the next
+# phase. "XBulk run" starts it if it is not running; "XBulk status" says if it
+# is. If the login node kills it (logout, reboot), "XBulk daemon start" (or
+# XBulk run) starts it again, or a crontab line does it for you:
+#   */10 * * * * XBulk daemon start --quiet
 # To see the job scripts before submitting anything:
 #   python examples/write_test_input.py my.yaml   (<prefix>_inputs/jobs/, one per phase)
 #
@@ -580,14 +577,6 @@ recheck:
 #                   An override can change a value or switch a flag off (false); it
 #                   cannot remove an option of sbatch.
 #   setup           list of shell lines before pw.x: exports, module load, ...
-#   watchdog        OPTIONAL. Options of the watchdog job. It inherits from sbatch the
-#                   options of the groups "account, queue and priority" and
-#                   (account, partition, qos, ...) and the e-mail of notify, not the
-#                   resources of pw.x; then time "00:10:00", ntasks 1, cpus-per-task 1;
-#                   then what you write here, e.g. a partition for small serial jobs:
-#                     watchdog: {partition: lrd_all_serial}    (leonardo: to be checked)
-#                   watchdog: false switches it off (a dead last task then leaves the
-#                   run STALLED until "XBulk run").
 #   pw_command      how to launch pw.x, WITHOUT -input and without < >.
 #                   -nk: number of pools (groups of k-points); with one GPU per
 #                   task (one MPI process) it is 1.
@@ -612,14 +601,14 @@ recheck:
 # (examples/write_test_input.py) the section may stay as it is.
 #
 # ON A CLUSTER NEVER USED BEFORE, first run   XBulk check my.yaml   (it waits for
-# nothing). On the login node it asks squeue and gives the job scripts of the run
+# nothing). On the login node it asks squeue, gives the job scripts of the run
 # to "sbatch --test-only" (SLURM checks account, partition, gres, time, ...
-# without submitting). Then it submits two small jobs, one with the options of
-# the tasks (10 minutes) and one with those of the watchdog; on the node each
-# tests what the run needs: pw.x after the setup lines, the python of XBulk,
-# squeue and sbatch from the node (the jobs submit the next phase), the run
-# folder and the scratch writable. "XBulk check my.yaml" again shows the reports;
-# "XBulk check my.yaml --new" starts over. Files in <run folder>/check/.
+# without submitting), starts python as the daemon will (a detached process),
+# looks for a mail command (with notify) and for crontab. Then it submits one
+# small job with the options of the tasks (10 minutes), which tests on the node
+# what the run needs: pw.x after the setup lines, the run folder and the scratch
+# writable. "XBulk check my.yaml" again shows the report; "XBulk check my.yaml
+# --new" starts over. Files in <run folder>/check/.
 # XBulk asks SLURM about its jobs with squeue only (no sacct: the accounting
 # database is not configured on every cluster).
 #
@@ -808,7 +797,7 @@ recheck:
 #         1: start only when all nodes are ready
 #     max-pids: a positive integer or max
 #         most processes/threads per step and node (cgroup v2)
-#   ---- notifications: NOT here, set by the notify section (below)
+#   ---- notifications (SLURM's own, about the jobs; XBulk's mails: notify, below)
 #     mail-type: <value>[,<value>...]
 #         events that send an e-mail, comma separated (ARRAY_TASKS: one mail per task). Values:
 #         NONE, BEGIN, END, FAIL, REQUEUE, ALL, INVALID_DEPEND, STAGE_OUT, TIME_LIMIT,
@@ -867,7 +856,6 @@ cluster:
     cpus-per-task: 8                       # OpenMP threads per process
     gres: "gpu:1"                          # one GPU per calculation
   sbatch_by_kind:                          # e.g. vc-relax: {time: "06:00:00"}
-  watchdog:                                # empty: on, with the inherited options
   setup:
     - export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
     - export OMP_PLACES=cores
@@ -886,19 +874,18 @@ cluster:
 # Empty or missing (also an empty email): NO e-mails. Everything is in the log
 # of the run anyway (XBulk log my.yaml, <run folder>/xbulk.log).
 #
-# What XBulk does: writes  mail-type=FAIL  and  mail-user=<address>  in every job
-# and watchdog. The e-mail is sent by SLURM itself (its controller), so it works
-# on any cluster where SLURM mail is configured, from any node. A task of XBulk
-# FAILS only when the run needs you:
-#   exit code 1   XBulk could not move the run on (e.g. sbatch refused, a bug);
-#                 the error is in <run folder>/error.json, shown by XBulk status
-#   exit code 3   the run has stopped (a calculation failed, a sweep does not
-#                 converge, ...); the reason is shown by XBulk status
-# A pw.x run that XBulk can restart by itself (stopped by max_seconds) sends
-# nothing. SLURM's e-mail says only which task failed and its exit code: the
-# reason is in "XBulk status my.yaml" and in the log.
-# mail-type and mail-user cannot be written in the cluster section: this is the
-# one place for notifications. May change while a run is going on.
+# What XBulk does: the XBulk daemon (on the login node) writes to this address
+# with the mail command of the login node (mail or mailx, else sendmail):
+#   "XBulk <prefix>: done"      the run has ended, with V0, B0, B0' and the cell
+#   "XBulk <prefix>: stopped"   the run has stopped, with the reason (a failed
+#                               calculation, a sweep that does not converge, ...)
+#   "XBulk <prefix>: error"     the daemon could not move the run on (e.g. sbatch
+#                               refused); it tries again at every cycle, and
+#                               writes again only if the error changes
+# A pw.x run that XBulk restarts by itself (stopped by max_seconds) sends nothing.
+# If the login node has no mail command, "XBulk status my.yaml" warns, and
+# XBulk check says so. May change while a run is going on.
+# (SLURM's own mails about the jobs: mail-type / mail-user in cluster.sbatch.)
 notify:
   email:                                 # e.g. name.surname@university.it
 

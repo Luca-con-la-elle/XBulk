@@ -1,45 +1,50 @@
 """XBulk check: test a cluster before the first run (PLAN.md, section 1).
 
-A run needs more than pw.x: its jobs must submit the next phase (sbatch from a
-compute node), the watchdog must ask squeue, the python of XBulk must start
-after the setup lines ("module purge" may break it), and the run folder and
-the scratch must be writable from the nodes. On a cluster never used before
-none of this is known, and a failure would show only in the middle of a run.
+A run needs, on the LOGIN node, sbatch and squeue (the daemon submits and
+watches from there), a python that starts XBulk by itself (the daemon is a
+detached process), and a mail command if notify has an address; on the
+COMPUTE nodes, pw.x after the setup lines ("module purge" may hide it) and a
+run folder and scratch they can write. On a cluster never used before none of
+this is known, and a failure would show only in the middle of a run.
 
 "XBulk check file.yaml" tests it, without waiting (CLAUDE.md, "Cluster"):
 
 1. the first call, on the login node, at once:
    - squeue answers;
    - sbatch --test-only accepts the job script of every kind of calculation
-     the run will use (its options: account, partition, gres, time, ...) and
-     the script of the watchdog; nothing is submitted;
-   then it submits two small jobs (slurm.check_script), each of which writes
-   a report: one with the options of the tasks (it runs where pw.x and the
-   advance of the tasks run; the time is cut to 10 minutes) and one with the
-   options of the watchdog (if enabled), where "XBulk advance --watchdog" runs;
+     the run will use (its options: account, partition, gres, time, ...);
+     nothing is submitted;
+   - python starts XBulk in a new, detached process (as the daemon will);
+   - a mail command exists (only with notify.email);
+   - crontab exists (a NOTE only: it can restart the daemon after a reboot);
+   then it submits one small job (slurm.check_script) with the options of the
+   scf tasks (10 minutes), which writes a report from the node;
 2. every later call shows what is known: the tests of step 1, and the report
-   of each job, or that it is still in the queue, or that it ended without
-   a report (then its SLURM log says why);
+   of the job, or that it is still in the queue, or that it ended without a
+   report (then its SLURM log says why);
 3. "XBulk check --new" removes the old results and starts again.
 
 Everything goes to <run folder>/check/: check.json (what step 1 found, the
-ids of the jobs), the scripts, the reports, the SLURM logs. The run itself is
-not touched: no state.json, nothing of the run is submitted.
+id of the job), the scripts, the report, the SLURM logs. The run itself is not
+touched: no state.json, nothing of the run is submitted.
 
 Used by cli.py ("XBulk check"). Calls slurm.py (check_script, test_only,
-submit_single, job_states, job_script, watchdog_script, cancel_jobs).
+submit_single, job_states, job_script, cancel_jobs) and daemon.py
+(find_mailer, status_line).
 """
 
 import json
 import re
 import shutil
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
+from . import daemon
 from .config import ConfigError
 from .slurm import (SlurmError, cancel_jobs, check_script, job_script, job_states,
-                    submit_single, test_only, watchdog_script)
+                    submit_single, test_only)
 
 CHECK_FOLDER = "check"     # in the run folder
 CHECK_FILE = "check.json"
@@ -83,12 +88,45 @@ def task_options(config):
     return options
 
 
+def daemon_checks(config, runner=subprocess.run):
+    """The login-node tests for the daemon, as report lines:
+    - python starts XBulk in a new session with stdin closed, as daemon.start
+      launches the daemon ("XBulk daemon status": imports everything, and
+      changes nothing);
+    - with notify.email, a mail command (daemon.find_mailer);
+    - crontab, as a NOTE: with it, "*/10 * * * * XBulk daemon start --quiet"
+      restarts the daemon after a logout or a reboot of the login node.
+    runner: subprocess.run (a fake in the tests). Used by start."""
+    lines = []
+    command = [sys.executable, "-m", "XBulk", "daemon", "status"]
+    try:
+        result = runner(command, capture_output=True, text=True, timeout=120,
+                        stdin=subprocess.DEVNULL, start_new_session=True)
+        ok, said = result.returncode == 0, (result.stderr or result.stdout).strip()
+    except (OSError, subprocess.TimeoutExpired) as error:
+        ok, said = False, str(error)
+    lines.append(f"OK    python starts XBulk in a detached process: {sys.executable}" if ok
+                 else f"FAIL  python cannot start XBulk ({sys.executable}): "
+                      f"{said.splitlines()[-1] if said else 'no message'}")
+    if config.notify_email:
+        mailer = daemon.find_mailer()
+        lines.append(f"OK    mail command for notify: {mailer[1]}" if mailer
+                     else "FAIL  no mail command (mail, mailx, sendmail): the daemon cannot "
+                          f"write to {config.notify_email}")
+    cron = shutil.which("crontab")
+    lines.append(f"NOTE  crontab available ({cron}): '*/10 * * * * XBulk daemon start --quiet' "
+                 "restarts the daemon after a reboot" if cron
+                 else "NOTE  no crontab: after a reboot of the login node, restart the daemon "
+                      "by hand (XBulk daemon start)")
+    return lines
+
+
 def _now():
     return datetime.now().isoformat(timespec="seconds")
 
 
 def start(config, run=subprocess.run):
-    """The first "XBulk check": tests on the login node, then the two jobs.
+    """The first "XBulk check": tests on the login node, then the job.
     Returns the text to print (show). Raises ConfigError if the cluster
     section cannot submit anything (missing time or pw_command)."""
     missing = config.cluster.missing_for_submit()
@@ -117,40 +155,27 @@ def start(config, run=subprocess.run):
             continue
         path = folder / f"test_{kind}.sh"
         path.write_text(job_script(config.cluster, job_name=f"{config.prefix}_check",
-                                   workdir=folder, names=["check"],
-                                   config_path=config.run_folder, log_dir=folder, kind=kind))
+                                   workdir=folder, names=["check"], log_dir=folder,
+                                   kind=kind))
         scripts[key] = (path, [kind])
     for path, kinds in scripts.values():
         accepted, said = test_only(path, run)
         login.append(f"{'OK  ' if accepted else 'FAIL'}  sbatch --test-only, job of "
                      f"{', '.join(kinds)}: {said}")
-    watchdog = config.cluster.watchdog_options()
-    if watchdog is not None:
-        path = folder / "test_watchdog.sh"
-        path.write_text(watchdog_script(config.cluster, job_name=f"{config.prefix}_check",
-                                        array_id="0", config_path=config.run_folder,
-                                        log_dir=folder))
-        accepted, said = test_only(path, run)
-        login.append(f"{'OK  ' if accepted else 'FAIL'}  sbatch --test-only, watchdog: {said}")
-    # the script the nodes give to sbatch --test-only: the first one above
-    tested = next(iter(scripts.values()))[0]
+    # 3. what the daemon needs on this node: python on its own, mail, crontab
+    login += daemon_checks(config)
 
-    # 3. the two jobs: where the tasks run (with setup and pw.x), and where
-    #    the watchdog runs (no setup, as in slurm.watchdog_script)
-    roles = {"task": (task_options(config), list(config.cluster.setup),
-                      pw_program(config.cluster.pw_command), config.scratch_folder)}
-    if watchdog is not None:
-        roles["watchdog"] = (watchdog, [], None, None)
-    for role, (options, setup, program, scratch) in roles.items():
-        path = folder / f"check_{role}.sh"
-        path.write_text(check_script(
-            options=options, setup=setup, job_name=f"{config.prefix}_check_{role}",
-            report=folder / f"report_{role}.txt", log_dir=folder, tested_script=tested,
-            run_folder=config.run_folder, scratch=scratch, pw_program=program))
-        try:
-            record["jobs"][role] = {"id": submit_single(path, run), "script": str(path)}
-        except SlurmError as error:
-            record["jobs"][role] = {"id": None, "error": str(error)}
+    # 4. the job of the test: where the tasks run (with setup and pw.x)
+    path = folder / "check_task.sh"
+    path.write_text(check_script(
+        options=task_options(config), setup=list(config.cluster.setup),
+        job_name=f"{config.prefix}_check_task", report=folder / "report_task.txt",
+        log_dir=folder, run_folder=config.run_folder, scratch=config.scratch_folder,
+        pw_program=pw_program(config.cluster.pw_command)))
+    try:
+        record["jobs"]["task"] = {"id": submit_single(path, run), "script": str(path)}
+    except SlurmError as error:
+        record["jobs"]["task"] = {"id": None, "error": str(error)}
     if pw_program(config.cluster.pw_command) is None:
         login.append("NOTE  no pw.x in pw_command: the job does not look for it")
     (folder / CHECK_FILE).write_text(json.dumps(record, indent=1))
@@ -165,6 +190,7 @@ def show(config, run=subprocess.run):
     lines = [f"check of the cluster for {config.prefix}, started {record['started']} "
              f"(files in {folder})", "", "login node:"]
     lines += ["  " + line for line in record["login"]]
+    lines.append("  " + daemon.status_line())     # informative: not a test
     ids = [job["id"] for job in record["jobs"].values() if job.get("id")]
     try:
         live = job_states(ids, run)
@@ -172,8 +198,7 @@ def show(config, run=subprocess.run):
         live = None
         lines.append(f"  (squeue not available now: {error})")
     for role, job in record["jobs"].items():
-        where = "where the tasks run (pw.x)" if role == "task" else "where the watchdog runs"
-        lines += ["", f"compute node, {where}:"]
+        lines += ["", "compute node, where the tasks run (pw.x):"]
         report = folder / f"report_{role}.txt"
         if job.get("id") is None:
             lines.append(f"  FAIL  the check job could not be submitted: {job['error']}")

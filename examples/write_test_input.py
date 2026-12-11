@@ -48,19 +48,17 @@ Options (all optional):
 
 Files: DIR/<step>/<calculation name>.pwi, where the name is made by
 qe_input.calculation_name, e.g. 1_cutoff/Au_ecut_50_a_4.0800_k_16_16_16.pwi,
-and DIR/jobs/<step>.sh: the job-array script of each step (with its watchdog,
-<step>_watchdog.sh, unless cluster.watchdog is false), as "XBulk run" would
-submit it (slurm.job_script, with the sbatch options of the kind of that step,
-cluster.sbatch_by_kind). Differences from a real run: each script works in
-DIR/<step> instead of the run folder, and lists every input of the step (a
-real job only those still to compute). Its last line, "XBulk advance <run
-folder>", does nothing without a run (no state.json there). The scripts are
-written only if the cluster section has what submitting needs (time, pw_command).
+and DIR/jobs/<step>.sh: the job-array script of each step, as "XBulk run" or
+the daemon would submit it (slurm.job_script, with the sbatch options of the
+kind of that step, cluster.sbatch_by_kind). Differences from a real run: each
+script works in DIR/<step> instead of the run folder, and lists every input of
+the step (a real job only those still to compute). The scripts are written
+only if the cluster section has what submitting needs (time, pw_command).
 
 Uses: config.load_config (and Config.volume_factors, Cluster.missing_for_submit),
 phases.phase_list and eos_kind, structure.build_atoms and shape_is_fixed,
 kpoints.check_sweep and spacings, qe_input.pw_input and calculation_name,
-slurm.job_script and watchdog_script. Used by tests/test_examples.py.
+slurm.job_script. Used by tests/test_examples.py.
 """
 
 import argparse
@@ -71,7 +69,7 @@ from XBulk.config import ConfigError, load_config
 from XBulk.kpoints import check_sweep, spacings
 from XBulk.phases import eos_kind, phase_list
 from XBulk.qe_input import calculation_name, pw_input
-from XBulk.slurm import job_script, watchdog_script
+from XBulk.slurm import job_script
 from XBulk.structure import build_atoms, shape_is_fixed
 
 
@@ -170,17 +168,8 @@ def write_inputs(args):
             path = jobs / f"{step}.sh"
             path.write_text(job_script(
                 config.cluster, job_name=f"{config.prefix}_{phase}", workdir=outdir / step,
-                names=names[step], config_path=config.run_folder, log_dir=jobs,
-                kind=kinds[0]))
+                names=names[step], log_dir=jobs, kind=kinds[0]))
             written.append(path)
-            # its watchdog (orchestrator._submit_watchdog); ARRAY_ID stands for the
-            # id that sbatch gives the array in a real run
-            if config.cluster.watchdog is not None:
-                path = jobs / f"{step}_watchdog.sh"
-                path.write_text(watchdog_script(
-                    config.cluster, job_name=f"{config.prefix}_watchdog", array_id="ARRAY_ID",
-                    config_path=config.run_folder, log_dir=jobs))
-                written.append(path)
 
     # 6. Summary, one line per step
     print(f"Written in {outdir}:")

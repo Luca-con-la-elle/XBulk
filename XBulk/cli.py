@@ -8,31 +8,23 @@
                                         ends; this is for a new plot layout)
     XBulk stop run.yaml                 stop a run: cancel its calculations in SLURM
     XBulk check run.yaml [--new]        test the cluster before the first run (check.py):
-                                        tests on the login node, two small jobs; called
-                                        again, shows their reports
+                                        tests on the login node, a small job; called
+                                        again, shows its report
     XBulk daemon start [--interval S] [--foreground] [--quiet]
     XBulk daemon stop | status          the background process that moves every run
                                         forward (daemon.py); "XBulk run" starts it
-    XBulk advance <run folder>          used by the job scripts (slurm.job_script)
-    XBulk advance --watchdog ID <run folder>   used by the watchdog of job array ID
-                                        (slurm.watchdog_script)
 
 Every "run.yaml" may also be the run folder (<run_dir>/<prefix>/), or the copy
 <run folder>/input.yaml that XBulk keeps there (resolve).
 
 Every command returns quickly (CLAUDE.md, "Cluster"): the calculations run in
-SLURM jobs, and the jobs move the run forward themselves (orchestrator.py).
-What every command does is appended to <run folder>/xbulk.log.
+SLURM jobs, and the XBulk daemon (daemon.py), the only long-lived process,
+moves every run forward. What every command does is appended to
+<run folder>/xbulk.log.
 
 A mistake of the user (config.ConfigError: YAML, cluster section; a SLURM
 command that fails; a run locked too long) gives a short message and exit
 code 1; anything else is a bug, and shows the full Python traceback.
-
-"XBulk advance", run by a job, has nobody watching it: when it fails, the
-failure is also written to <run folder>/error.json (orchestrator.record_error,
-shown by "XBulk status"), and the exit code is not 0, so SLURM marks the task
-FAILED (an e-mail with mail-type: FAIL). Exit code 3: this advance stopped
-the run (a failed calculation, a sweep that does not converge, ...).
 Also callable as "python -m XBulk ..." (__main__.py).
 """
 
@@ -45,9 +37,9 @@ from pathlib import Path
 from . import daemon
 from .check import check
 from .config import ConfigError, load_config
-from .orchestrator import (INPUT_FILE, JOB_LOCK_WAIT, LOCK_WAIT, LOG_FILE, STATE_FILE, BusyError,
-                           advance, load_state, record_error, register, registered_runs,
-                           run_summary, status_text, stop, who)
+from .orchestrator import (INPUT_FILE, LOG_FILE, STATE_FILE, BusyError, Lock, advance,
+                           load_state, register, registered_runs, run_summary, save_state,
+                           status_text, stop, who)
 from .results import results_folder, summary_text, write_results
 from .slurm import SlurmError
 
@@ -55,9 +47,6 @@ log = logging.getLogger("XBulk")
 
 # Errors that are not bugs: short message, exit code 1
 USER_ERRORS = (ConfigError, SlurmError, BusyError, FileNotFoundError)
-
-# Exit code of "XBulk advance" when it has just stopped the run (see above)
-STOPPED_BY_ADVANCE = 3
 
 
 def setup_logging(folder, echo):
@@ -89,11 +78,12 @@ def resolve(target):
     - a run folder, or <run folder>/input.yaml: the copy kept by the run
       (orchestrator.copy_input), read with the folder of the user's YAML as
       the start of relative paths and with the prefix of the run, both from
-      state.json. So "XBulk status Au/" works, and the jobs ("XBulk advance
-      <run folder>") do not depend on the user's YAML staying where it was.
+      state.json. So "XBulk status Au/" works, and the daemon (daemon.cycle,
+      which reads every run from its folder) does not depend on the user's
+      YAML staying where it was.
     Raises FileNotFoundError for a folder that is not a run folder, and
     ConfigError if the folder was moved (its YAML would put the run elsewhere).
-    Used by main."""
+    Used by main and daemon.cycle."""
     path = Path(target).expanduser().resolve()
     if path.is_dir():
         folder = path
@@ -141,8 +131,8 @@ def parse_arguments(argv):
     halt.add_argument("yaml", type=Path)
 
     test = commands.add_parser("check", help="test the cluster before the first run: "
-                                             "sbatch, squeue, python, pw.x, folders "
-                                             "(again: show the reports)")
+                                             "sbatch, squeue, python, mail, pw.x, "
+                                             "folders (again: show the report)")
     test.add_argument("yaml", type=Path)
     test.add_argument("--new", action="store_true",
                       help="forget the last check and start a new one")
@@ -158,11 +148,6 @@ def parse_arguments(argv):
     background.add_argument("--quiet", action="store_true",
                             help="print nothing when a daemon is already running (for crontab)")
 
-    # used by the job scripts: without help= it is not listed by "XBulk --help"
-    step = commands.add_parser("advance")
-    step.add_argument("yaml", type=Path)
-    # the job array whose watchdog is calling (orchestrator.advance, watchdog=)
-    step.add_argument("--watchdog", default=None, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
 
@@ -173,18 +158,6 @@ def _status_all():
         return "no runs yet (XBulk run <file.yaml> starts one)"
     header = f"{'prefix':<16} {'phase':<20} {'calculations':<34} folder"
     return "\n".join([header] + [run_summary(Path(folder)) for folder in runs])
-
-
-def _record(target, error):
-    """error.json in the run folder of "XBulk advance <target>" (a folder, or
-    its input.yaml). Best effort: if even that fails, the SLURM log of the task
-    still has the message. Used by main."""
-    folder = Path(target).expanduser().resolve()
-    folder = folder.parent if folder.is_file() else folder
-    try:
-        record_error(folder, f"{type(error).__name__}: {error}")
-    except OSError:
-        pass
 
 
 def _daemon(args, run):
@@ -235,6 +208,9 @@ def main(argv=None, run=subprocess.run):
         config = resolve(args.yaml)
         if args.command == "status":
             print(daemon.status_line())
+            if config.notify_email and daemon.find_mailer() is None:
+                print("WARNING: no mail command (mail, mailx, sendmail) on this host: the "
+                      "daemon cannot send the e-mails of notify")
             print(status_text(config, run))
             return 0
         if args.command == "results":
@@ -243,6 +219,12 @@ def main(argv=None, run=subprocess.run):
                 print(f"no run yet in {config.run_folder}")
                 return 0
             paths = write_results(config, state)
+            if state.get("results_error"):
+                # written now: the error of the run's own attempt is old news
+                with Lock(config.run_folder):
+                    state = load_state(config.run_folder)
+                    state.pop("results_error", None)
+                    save_state(config.run_folder, state)
             print(summary_text(config, state))
             print(f"{len(paths)} files in {results_folder(config)}")
             return 0
@@ -259,21 +241,13 @@ def main(argv=None, run=subprocess.run):
             print("\n".join(lines[-args.n:] if args.n else lines))
             return 0
 
-        setup_logging(config.run_folder, echo=args.command != "advance")
-        from_job = args.command == "advance"
-        before = load_state(config.run_folder)
+        setup_logging(config.run_folder, echo=True)
         try:
             if args.command == "stop":
                 message = stop(config, run)
             else:
-                # a task waits for the lock longer than a stale lock lives:
-                # it may be the last one, nobody else would move the run on
-                watchdog = getattr(args, "watchdog", None)
-                message = advance(config, from_job=from_job and watchdog is None,
-                                  watchdog=watchdog, dry_run=getattr(args, "dry_run", False),
-                                  run=run, lock_wait=JOB_LOCK_WAIT if from_job else LOCK_WAIT)
+                message = advance(config, dry_run=args.dry_run, run=run)
         except Exception:
-            # also into the log: from a job, this is the only readable trace
             log.exception("XBulk %s failed", args.command)
             raise
         finally:
@@ -281,19 +255,10 @@ def main(argv=None, run=subprocess.run):
             if args.command == "run" and not args.dry_run:
                 _register_and_watch(config)
         print(message)
-        after = load_state(config.run_folder)
-        if (from_job and after and after["stop_reason"]
-                and not (before and before["stop_reason"])):
-            return STOPPED_BY_ADVANCE              # the task fails: SLURM can send a mail
         return 0
     except USER_ERRORS as error:
-        if args.command == "advance":
-            _record(args.yaml, error)
         print(f"XBulk: error: {error}", file=sys.stderr)
         return 1
-    except Exception as error:
-        # a bug: recorded for "XBulk status" too when no one is watching (a job),
-        # then the full traceback
-        if args.command == "advance":
-            _record(args.yaml, error)
+    except Exception:
+        # a bug: the full traceback
         raise

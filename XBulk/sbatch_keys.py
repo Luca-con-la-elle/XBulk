@@ -4,8 +4,8 @@ The twin of pw_keys.py, for SLURM. Without these checks a mistake in the
 cluster section (a typo, a wrong memory unit, two options that exclude each
 other) would reach the job script, and sbatch would refuse it, or silently
 do something else (e.g. a --hint dropped because of --ntasks-per-core).
-Worse, from the second phase on sbatch is called by a job (the last task of
-a phase), where nobody reads the error at once: the run would stop until
+Worse, from the second phase on sbatch is called by the daemon, in the
+background, where nobody reads the error at once: the run would wait until
 the user looks at it. So every problem is reported when the YAML is read.
 
 The database lists every option of sbatch (Slurm 26.11 man page) with its

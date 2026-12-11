@@ -25,9 +25,10 @@ How the modules work together (PLAN.md, section 6; README.md for the user):
                 -> structure.py    build_atoms: cell (lattice.py) + atoms, scaled to a volume
                 -> kpoints.py      check_grid: the grid respects the lattice symmetry
            -> slurm.py       job_script, sbatch (job array), squeue, scancel
-           check.py      "XBulk check": test a new cluster (login node + two small jobs)
            -> results.py     results.json, CSV tables; plots by plotting.py
-    each task of a job: pw.x, then "XBulk advance <run folder>" (the same advance)
+    daemon.py     the background process: every cycle, advance on every run
+    check.py      "XBulk check": test a new cluster (login node + a small job)
+    each task of a job: pw.x and the marker <name>.end, nothing else
 
 examples/write_test_input.py writes the whole sequence of inputs without SLURM;
 examples/read_test_output.py shows what the parser reads from any output.
