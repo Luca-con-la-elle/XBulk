@@ -30,13 +30,37 @@ All DFT calculations run on a SLURM cluster.
     run folder and scratch writable (report in bash, `<run>/check/report_<role>.txt`). Called again it
     shows the reports; it never waits and never touches the run;
   - `XBulk advance file.yaml`: run by the jobs themselves (hidden from the help).
-- **The jobs move the run forward** (decision of 2026-12-09, no extra job on another partition): each phase
-  is one **job array** (`sbatch --array=0-N`; task i runs calculation i). Each task, after pw.x, writes
+- **The jobs move the run forward** (decision of 2026-12-09; revised on 2026-12-11 with the watchdog job,
+  below): each phase is one **job array** (`sbatch --array=0-N`; task i runs calculation i). Each task, after pw.x, writes
   `<name>.end` and runs `XBulk advance` with the same python (absolute path, same `LD_LIBRARY_PATH`) as the
   `XBulk run` that started the run. Only the last task to finish (all markers present) acts: it reads the
   outputs, restarts the runs stopped by `max_seconds` (`restart_mode='restart'`, at most `max_restarts`),
   applies the convergence rule (one more point, or the next phase) and submits. A task that dies without a
   marker (walltime, node failure) is found by the watchdog or `XBulk run`, which ask `squeue`.
+- **Watchdog job** (decision of 2026-12-11, revising "no extra job"; `slurm.watchdog_script`,
+  `orchestrator._submit_watchdog`): with each job array XBulk submits a tiny job,
+  `sbatch --dependency=afterany:<array> --kill-on-invalid-dep=yes`, that SLURM starts only when the whole
+  array has ended. It runs `XBulk advance --watchdog <array>`: if a task of that array is still "submitted"
+  (died without its marker) or calculations wait to be submitted (the last task's sbatch failed), it moves
+  the run on as `XBulk run` would; otherwise it exits at once. The task that moves the run on cancels the
+  watchdogs no longer needed (`_cancel_spent_watchdogs`), so normally none runs. Options
+  (`Cluster.watchdog_options`): the `queue` group of `cluster.sbatch` (account, partition, qos, ...), then
+  10 min / 1 task / 1 CPU, then `cluster.watchdog`, then the mail of `notify`; `watchdog: false` disables
+  it. A refused watchdog leaves the array running, with a warning in the log and in status.
+- **Failures and alerts** (2026-12-11): nobody watches a job, so
+  - the marker holds pw.x's exit code, explained among the problems of a failed calculation
+    (`orchestrator.exit_meaning`: 137 = SIGKILL, out of memory?, ...);
+  - sbatch is tried again after 10 and 30 s on transient errors (controller busy, timeout); a refused
+    option fails at once (`slurm._sbatch`);
+  - a task waits for the lock longer than a stale lock lives (`JOB_LOCK_WAIT` = 15 min + 60 s): it may be
+    the last one;
+  - the job ends with the exit code of `XBulk advance`: 1 if it failed (the error also goes to
+    `<run>/error.json`, `orchestrator.record_error`), 3 if it has just stopped the run. SLURM then marks the
+    task FAILED and, with an address in the `notify` section, mails the user (`mail-type=FAIL`,
+    `mail-user`, in every job and watchdog; mail options in `cluster.sbatch` are refused: one place only);
+  - `XBulk status` shows `PROBLEM` (error.json), `STALLED` (every task ended but the run did not move on,
+    and no watchdog is coming; or calculations wait to be submitted with nothing in the queue), or that the
+    watchdog will move the run on; `XBulk run` clears error.json and moves the run forward.
 - **SLURM states from `squeue` only** (decision of 2026-12-11, `slurm.job_states`; `sacct` needs the
   accounting database, not configured everywhere): `squeue -h -r -u <user> -o "%i|%T"`, filtered by job id
   (not `-j`: squeue fails with "Invalid job id" for a job that has left the queue). A task **not listed has
@@ -54,14 +78,15 @@ All DFT calculations run on a SLURM cluster.
   and `%` is a SLURM placeholder.
 - The state lives in `<run>/state.json` (JSON, written atomically), never only in memory, with a hash of the
   YAML: if the physics of the YAML changes, XBulk stops (new prefix needed); `cluster`, `run_dir`,
-  `scratch_dir`, `max_restarts`, `keep_tmp`, `max_extra`, `verification`, `recheck` may change. Every action
+  `scratch_dir`, `max_restarts`, `keep_tmp`, `max_extra`, `verification`, `recheck`, `notify` may change
+  (`config.OPERATIONAL`). Every action
   goes to `<run>/xbulk.log`.
 - **Run folder** (decision of 2026-12-10): each run is `<run_dir>/<prefix>/` and keeps a copy of the YAML,
   `input.yaml` (`orchestrator.copy_input`: on a new run and on every `XBulk run` of the user's YAML, after
   the fingerprint check, so operational changes reach the jobs). The jobs run `XBulk advance <run folder>`;
   every command accepts the YAML, the run folder or its `input.yaml` (`cli.resolve`: relative paths of the
   copy start from the user's folder, `state.json` → `source_dir`; a moved folder is refused).
-- `sbatch` must work from the compute nodes (to be checked on leonardo).
+- `sbatch` must work from the compute nodes: `XBulk check` tests it (above) before the first run on a cluster.
 - **SLURM options** (decision of 2026-12-11; `sbatch_keys.py`, `data/sbatch_options.yaml`): every option of
   `sbatch` (man page of Slurm 26.11) can be given in `cluster.sbatch`, and is checked when the YAML is read,
   like the pw.x keys (section 5): name (typos with a hint, short forms refused), type and value (time,
@@ -385,6 +410,12 @@ essential parameters → cell → `Atoms` → `ase.io.espresso.write_espresso_in
   `V_<volume>_cell_<hash>` for `cell_vectors`. `prefix` is set in the YAML (default: the YAML file name).
   The name is the pw.x prefix and the file name. Positions, spin, pseudopotentials and `qe_overrides` are not
   in the name: changing them needs a new prefix (the YAML fingerprint checks it).
+- **Pseudopotentials in the fingerprint** (decision of 2026-12-11, `config._fingerprint`,
+  `config.pseudo_hashes`): the sha256 of the CONTENT of each UPF file replaces `pseudo_dir` in the
+  fingerprint: moving the folder changes nothing, changing a file is refused with a message naming it
+  (`orchestrator._changed_pseudos`); `state.json` and `results.json` keep file and sha256 of each.
+  `dual` and `spin` are required (no default read from the UPF headers, as for the structure); the message
+  of a missing one suggests the usual value (`config.default_dual`, `config.fully_relativistic`).
 - **No calculation is computed twice** (decision of 2026-12-10, `phases.add_calculation`): each calculation
   has a signature, the sha1 of its pw.x input (`phases.signature`: `pw_input` with a fixed outdir, no
   restart). If one with the same signature has already ended well, its results are copied (`"reused"` = its
@@ -573,12 +604,9 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 
 | 9 (reuse, generations, run folder) | `phases.py` (`signature`, generations), `orchestrator.py` (`input.yaml`, state v3), `cli.py` (`resolve`), `config.py` (`relax`, `vc_relax`, `OLD_KEYS`, `load_config(base, default_prefix)`); `input_template.yaml` (root, four parts), `README.md`, examples rewritten | committed (c7a140f, 2026-12-10). Identical inputs computed once; verification raise repeats vc-relax / relax; copy of the YAML in the run folder, commands accept the folder; keys renamed. Tested on the fake cluster (`test_phases.py`, `test_cli.py`) |
 
-| SLURM options | `rules.py`, `sbatch_keys.py`, `data/sbatch_options.yaml`; `config.py` (`_cluster`, `Cluster.options`, `time_seconds(kind)`, `KINDS`), `qe_input.py` (`max_seconds` per kind), `slurm.py`, `orchestrator.py`; template PART 3, `Au_hex.yaml`, `write_test_input.py` (job scripts) | 2026-12-11, committed step by step (steps 1-5; step 6, docs and examples, to commit). Every sbatch option checked against the man page (Slurm 26.11), relations, agreement with pw_command; `sbatch_by_kind`; `max_seconds` from the time of each kind. Tested on the fake cluster (`test_sbatch_keys.py`, `test_rules.py`, `test_phases.py`) |
+| SLURM options | `rules.py`, `sbatch_keys.py`, `data/sbatch_options.yaml`; `config.py` (now `cluster.py`: `read_cluster`, `Cluster.options`, `time_seconds(kind)`, `KINDS`), `qe_input.py` (`max_seconds` per kind), `slurm.py`, `orchestrator.py`; template PART 3, `Au_hex.yaml`, `write_test_input.py` (job scripts) | 2026-12-11, committed (e83378d ... a47a40b). Every sbatch option checked against the man page (Slurm 26.11), relations, agreement with pw_command; `sbatch_by_kind`; `max_seconds` from the time of each kind. Tested on the fake cluster (`test_sbatch_keys.py`, `test_rules.py`, `test_phases.py`) |
 
-| Weak points (plan of 2026-12-11, second part), steps 1-4 | `config.py` (`dual`/`spin` required, UPF sha256 in the fingerprint, `notify`), `slurm.py` (exit code of advance, sbatch retry, watchdog script, `squeue`, check script), `orchestrator.py` (exit code of pw.x, `error.json`, STALLED, watchdogs), new `check.py`, `cli.py` (`check`); template (notify, `XBulk check`, CPU example) | steps 1-3 + notify committed (af8f35d, 1e563f4, af8577e, 425d887). Step 4 (2026-12-11, to commit): SLURM states from `squeue` only (a task no longer listed has ended; a failing squeue is an error), `XBulk check`, CPU example in the template (a test loads it); lock without two holders (`lock.break`,
-token in `lock/owner`); run and scratch folders without spaces / `%` / quotes / `\`. Step 5 (2026-12-11, to
-commit): noise of the fits in the verification (`phases.compare_fits`, stop when within the noise). Step 6
-(2026-12-11, to commit): raised values kept across a recheck (`state["floor"]`, `phases._with_floor`). Step 7 (2026-12-11, to commit): `check_launch` rules and aliases from the QE 7.4.1 source (task groups, `-nd` limit), `tests/test_references.py` (it found three stale references), `cluster.py` + `validate.py` split from `config.py` (971 -> 698 lines). Step 8 (2026-12-11, to commit): `input_template_short.yaml` (same entries and order as the full one, one line each; tests: same keys, loads when filled). Step 9 still to do: docs |
+| Weak points (plan of 2026-12-11, second part) | `config.py`, new `cluster.py` + `validate.py`, `slurm.py`, `orchestrator.py`, `cli.py`, new `check.py`, `phases.py`, `sbatch_keys.py`, `results.py`; `input_template.yaml`, new `input_template_short.yaml`; tests: `conftest.py`, new `test_check.py`, new `test_references.py` | Steps 1-3 committed (af8f35d pseudopotentials: `dual` / `spin` required, UPF sha256 in the fingerprint; 1e563f4 alerts: exit codes, `error.json`, STALLED, sbatch retry; af8577e watchdog job; 425d887 `notify` section). Steps 4-8 committed (d26aa53, 2026-12-11): step 4, SLURM states from `squeue` only, `XBulk check`, CPU example in the template, lock without two holders, job folders without spaces / `%`; step 5, noise of the fits in the verification (`phases.compare_fits`); step 6, raised values kept across a recheck (`phases._with_floor`); step 7, `check_launch` from the QE 7.4.1 source, `test_references.py`, `cluster.py` + `validate.py` split from `config.py` (971 -> 698 lines); step 8, `input_template_short.yaml`. Step 9 (this documentation) to commit. Tested on the fake cluster only |
 
 - Tests: 782, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
   (skipped where that folder does not exist) and check the pressures quoted in section 2.
@@ -590,21 +618,26 @@ commit): noise of the fits in the verification (`phases.compare_fits`, stop when
 - Template: `input_template.yaml` in the root (four parts: physics, computation, cluster, qe_overrides
   with every default; empty entries, cluster section filled for leonardo; a test fills it in and loads it).
   `examples/Au_fcc.yaml`, `Au_hex.yaml` follow the same order, with short comments.
+  `input_template_short.yaml`: the same entries, one line each (a test compares the keys of the two).
 - The `scf` input matches the hand-written one in `Au_Interface/step_1`, apart from cell format
   (`ibrav = 0`), `prefix`, `outdir`, `pseudo_dir` and `verbosity` (QE default). Since 2026-12-09 the
   defaults are those of the user's inputs (section 7): gauss smearing, D3, local-TF mixing, spin noncollinear.
 
 ### To check with pw.x (on the cluster)
-- `sbatch --version` on leonardo: the database is for Slurm 26.11. Then `sbatch --test-only
-  <prefix>_inputs/jobs/1_cutoff.sh` (written by `examples/write_test_input.py` on the cluster): SLURM checks
-  the options without submitting.
+- On every new cluster: `sbatch --version` (the database is for Slurm 26.11), then `XBulk check run.yaml`
+  until every line is OK (it runs `sbatch --test-only` on the job scripts, and tests sbatch / squeue /
+  python / pw.x / folders on the nodes).
+- The watchdog and the alerts, for real: a deliberate `scancel` of a task in the middle (the watchdog must
+  collect it and the run go on); with `notify.email`, a run stopped on purpose (e.g. `max_extra: 0` and a
+  sweep that cannot converge) must send one mail; `XBulk status` must show STALLED with `watchdog: false`
+  after a `scancel` of the last task.
 - `check_launch`, not found in the QE source (2026-12-11): which communicator limits `-nd` (pool or band
   group: the caller of `laxlib_start_drv` was not found; XBulk compares `-nd` with all the processes only),
   and how GPUs are given to the MPI processes (no device selection in `UtilXlib/mp.f90`, `mp_global.f90`,
   `environment.f90`). On a GPU node, pw.x's output says "GPU acceleration is ACTIVE" and the visible GPUs
   per rank: check it in the first run.
-- **First run of XBulk on leonardo** (stages 7–8): `./install.sh` with a python module (>= 3.10) and
-  `XBulk --help` in a new shell; a tiny Au run (cutoff 30–60 Ry, k 6–12, short time): `XBulk run --dry-run`,
+- **First run of XBulk on a cluster** (stages 7–8; the test cluster first, then leonardo): `./install.sh`
+  with a python module (>= 3.10) and `XBulk --help` in a new shell, `XBulk check`; a tiny Au run (cutoff 30–60 Ry, k 6–12, short time): `XBulk run --dry-run`,
   then `XBulk run`, `XBulk status` until "done". Check: the last task of the cutoff submits the k-point phase
   (sbatch from a compute node; the python of the venv works after `module purge`); a run with
   `max_seconds: 60` restarts from pw.x's files (`disk_io = 'low'`); the scratch is cleaned after good runs.
@@ -657,8 +690,30 @@ against PBE literature values).
 - The fit uses the E(V) points of one sweep; the scatter of vc-relax-shape energies (stopped at
   `press_conv_thr`) shows in the residuals plot.
 - Calculation names do not contain positions, spin or overrides: a new input needs a new prefix.
+- Lock: a process ALIVE but stuck for more than 15 min while holding the lock is taken for dead; the next
+  one takes the lock, and the stuck one, when it goes on, may write state.json at the same time (on release
+  it no longer removes the other's lock).
+- Verification noise (`compare_fits`): the noise of the two sweeps is taken as independent. If it is
+  correlated (same volumes, the same error of the Birch–Murnaghan form) s is overestimated and the stop
+  "within the noise" comes too early: then widen the tolerances.
+- `squeue` only: "a task not listed has ended" assumes one SLURM cluster (no federation; `clusters` is a
+  reserved option) and that sbatch returns after the controller has stored the job.
+- `XBulk check` runs the node test with the options of the scf jobs only; the other kinds
+  (`sbatch_by_kind`) are checked by `sbatch --test-only` on the login node, not on their nodes.
+- `tests/test_references.py` checks `module.name` only: a reference without the module ("Used by _submit")
+  is not checked.
+- A YAML in a folder with spaces needs `run_dir` (the run folder is refused).
 
 ### Decisions taken in the discussion (also written in the sections above)
+- 2026-12-11, weak points (second part): `dual` and `spin` required, the content of the UPF files in the
+  fingerprint; a watchdog job per job array (revises "no extra job" of 2026-12-09), exit codes of the jobs,
+  mails only through `notify`, `error.json`, STALLED in status; a test cluster other than leonardo first, so
+  `XBulk check`; SLURM states from `squeue`, never `sacct` (the user: squeue works better); a lock with
+  `lock.break` and a token; job folders without spaces / `%` / quotes / `\`; the verification stops when a
+  difference is within 2 s of the fit noise (restricted from "2 s ≥ tol": a difference well above the
+  noise is raised); raised values kept across a recheck, grids compared by their place in the sweep (not
+  number by number); `check_launch` from the QE 7.4.1 source; no per-version pw.x database;
+  `cluster.py` + `validate.py` out of `config.py`; `test_references.py`; a short template.
 - 2026-12-11, SLURM options: a database of every sbatch option (Slurm 26.11, all of them, reserved ones
   with their reason) on the model of `pw_input.yaml`, with a shared relation engine (`rules.py`); options per
   kind of calculation (`sbatch_by_kind`); checks of sbatch against pw_command (processes, pools, threads,
@@ -676,7 +731,7 @@ against PBE literature values).
   side; verification (phase C) included, with tolerances in a `verification` section; plots PNG + PDF,
   written by the run when it ends or stops; `XBulk results` only to redraw them.
 - 2026-12-09, running on SLURM: leonardo GPU first; the jobs advance the run (no job on the serial
-  partition); state in JSON; restart of pw.x after max_seconds; command `XBulk` (no venv activation),
+  partition; revised on 2026-12-11: a watchdog job per job array); state in JSON; restart of pw.x after max_seconds; command `XBulk` (no venv activation),
   `XBulk status` lists every run, every action logged in `<run>/xbulk.log`.
 - Order: cutoff → k-points → E(V) → verification. A full E(V) for every cutoff is not needed
   (Au data in section 2).
@@ -696,12 +751,13 @@ against PBE literature values).
 - An empty YAML entry counts as not given (template `input_template.yaml`).
 - Atoms can be given in crystal coordinates or in Å.
 - Pseudopotentials and their cutoffs are the user's choice: no library (e.g. SSSP) is read.
-  The user gives the cutoff sweep; `dual` is still taken from the UPF header if not given.
+  The user gives the cutoff sweep; `dual` is required too (2026-12-11; until then it was read from the
+  UPF header when not given).
 - The orchestrator is our own (`orchestrator.py` + `slurm.py`), with no external workflow tool.
 - Parser: regex only; the caller says which calculation it asked for (`read_output(path, calculation)`).
 - 2026-12-09: pw.x defaults taken from the user's inputs (gauss, D3 v4 + three-body, local-TF, david,
-  disk_io low, max_seconds 6300; bfgs and thresholds only in relax / vc-relax); `spin` defaults to
-  noncollinear. pw.x settings checked against a hand-maintained database included in XBulk
+  disk_io low, max_seconds 6300; bfgs and thresholds only in relax / vc-relax); `spin` defaulted to
+  noncollinear (required since 2026-12-11). pw.x settings checked against a hand-maintained database in XBulk
   (`XBulk/data/pw_input.yaml`): name, type, values, ranges, relations between keys, with the sources
   (INPUT_PW and the pw.x 7.5 code). Not generated at run time.
 

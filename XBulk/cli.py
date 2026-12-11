@@ -10,6 +10,9 @@
     XBulk check run.yaml [--new]        test the cluster before the first run (check.py):
                                         tests on the login node, two small jobs; called
                                         again, shows their reports
+    XBulk daemon start [--interval S] [--foreground] [--quiet]
+    XBulk daemon stop | status          the background process that moves every run
+                                        forward (daemon.py); "XBulk run" starts it
     XBulk advance <run folder>          used by the job scripts (slurm.job_script)
     XBulk advance --watchdog ID <run folder>   used by the watchdog of job array ID
                                         (slurm.watchdog_script)
@@ -39,6 +42,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from . import daemon
 from .check import check
 from .config import ConfigError, load_config
 from .orchestrator import (INPUT_FILE, JOB_LOCK_WAIT, LOCK_WAIT, LOG_FILE, STATE_FILE, BusyError,
@@ -59,8 +63,13 @@ STOPPED_BY_ADVANCE = 3
 def setup_logging(folder, echo):
     """Send the messages of the logger "XBulk" to <folder>/xbulk.log (always)
     and, with echo, to the screen. Each line: date, who (user@host or SLURM
-    task), level, message. Called once per command, after the YAML is read."""
-    log.handlers.clear()
+    task), level, message. Called once per command, after the YAML is read,
+    and by daemon.cycle before each run: the old handlers are CLOSED, not only
+    removed, or a daemon that goes from run to run for days would keep every
+    log file open."""
+    for handler in list(log.handlers):
+        log.removeHandler(handler)
+        handler.close()
     log.setLevel(logging.INFO)
     log.propagate = False                 # do not print twice through the root logger
     folder.mkdir(parents=True, exist_ok=True)
@@ -138,6 +147,17 @@ def parse_arguments(argv):
     test.add_argument("--new", action="store_true",
                       help="forget the last check and start a new one")
 
+    background = commands.add_parser("daemon", help="the background process that moves every "
+                                                    "run forward: start, stop, status")
+    background.add_argument("action", choices=("start", "stop", "status"))
+    background.add_argument("--interval", type=int, default=daemon.DEFAULT_INTERVAL,
+                            help=f"seconds between two cycles (default {daemon.DEFAULT_INTERVAL}, "
+                                 f"at least {daemon.MIN_INTERVAL})")
+    background.add_argument("--foreground", action="store_true",
+                            help="run in this terminal instead of detached (e.g. in tmux)")
+    background.add_argument("--quiet", action="store_true",
+                            help="print nothing when a daemon is already running (for crontab)")
+
     # used by the job scripts: without help= it is not listed by "XBulk --help"
     step = commands.add_parser("advance")
     step.add_argument("yaml", type=Path)
@@ -167,17 +187,54 @@ def _record(target, error):
         pass
 
 
+def _daemon(args, run):
+    """XBulk daemon start | stop | status (daemon.py). Returns the exit code.
+    start is idempotent: a live daemon means nothing to do (exit code 0), so
+    crontab can call it every few minutes. Used by main."""
+    if args.action == "status":
+        print(daemon.status_line())
+        return 0
+    if args.action == "stop":
+        print(daemon.stop())
+        return 0
+    if args.interval < daemon.MIN_INTERVAL:
+        raise ConfigError(f"--interval: at least {daemon.MIN_INTERVAL} s")
+    if args.foreground:
+        print(daemon.serve(args.interval, run=run))
+        return 0
+    started, message = daemon.start(args.interval)
+    if started or not args.quiet:
+        print(message)
+    return 0
+
+
+def _register_and_watch(config):
+    """After "XBulk run": register the run (XBulk status lists it, the daemon
+    moves it on) and start the daemon if it is not alive. Done whenever the run
+    has a state, also when the command failed (e.g. sbatch refused once): the
+    daemon tries again at its next cycle. Used by main."""
+    if load_state(config.run_folder) is None:
+        return
+    register(config)
+    started, message = daemon.start()
+    print(message if started else daemon.status_line())
+
+
 def main(argv=None, run=subprocess.run):
     """Entry point of the command. argv: the arguments (default: the command
     line); run: subprocess.run, or a fake SLURM in tests/test_cli.py.
     Returns the exit code."""
     args = parse_arguments(argv)
     try:
+        if args.command == "daemon":
+            return _daemon(args, run)
         if args.command == "status" and args.yaml is None:
+            print(daemon.status_line())
             print(_status_all())
             return 0
         config = resolve(args.yaml)
         if args.command == "status":
+            print(daemon.status_line())
             print(status_text(config, run))
             return 0
         if args.command == "results":
@@ -215,12 +272,14 @@ def main(argv=None, run=subprocess.run):
                 message = advance(config, from_job=from_job and watchdog is None,
                                   watchdog=watchdog, dry_run=getattr(args, "dry_run", False),
                                   run=run, lock_wait=JOB_LOCK_WAIT if from_job else LOCK_WAIT)
-                if args.command == "run" and not args.dry_run:
-                    register(config)
         except Exception:
             # also into the log: from a job, this is the only readable trace
             log.exception("XBulk %s failed", args.command)
             raise
+        finally:
+            # registered and watched by the daemon, also if this attempt failed
+            if args.command == "run" and not args.dry_run:
+                _register_and_watch(config)
         print(message)
         after = load_state(config.run_folder)
         if (from_job and after and after["stop_reason"]

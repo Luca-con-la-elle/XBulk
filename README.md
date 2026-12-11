@@ -27,6 +27,8 @@ XBulk --help
 cp input_template.yaml Si.yaml      # fill in PART 1 (physics) and PART 2 (computation)
                                     # (or input_template_short.yaml: one line per entry)
 python examples/write_test_input.py Si.yaml   # optional: every pw.x input and job script, no SLURM
+XBulk check Si.yaml                 # on a new cluster: tests on the login node + two small jobs;
+XBulk check Si.yaml                 #   again, later: their reports (every line must be OK)
 XBulk run Si.yaml --dry-run         # optional: inputs and job script of the first phase
 XBulk run Si.yaml                   # start (or resume) the run
 XBulk status                        # all runs, one line each
@@ -68,9 +70,16 @@ named after it):
 ├── xbulk.log       what every command and job did
 ├── 1_cutoff/       <name>.pwi, <name>.pwo of each calculation, one folder per phase
 ├── 2_kpoints/ ...
-├── jobs/           job scripts and SLURM logs
-└── results/        results.json, CSV tables, plots (PNG and PDF)
+├── jobs/           job scripts and SLURM logs (also those of the watchdogs)
+├── results/        results.json, CSV tables, plots (PNG and PDF)
+├── error.json      only after a job's "XBulk advance" failed (shown by status, removed by XBulk run)
+├── check/          scripts and reports of "XBulk check"
+└── lock/           only while an XBulk command or job works on the run
 ```
+
+The run folder and the scratch folder must not contain spaces, `%`, quotes or `\`
+(SLURM reads them in the `#SBATCH` lines without quoting): XBulk refuses them when it
+reads the YAML. If your YAML is in such a folder, set `run_dir`.
 
 pw.x's own files go to `$SCRATCH/XBulk/<prefix>/` on the cluster and are deleted
 after each good run (`keep_tmp`). Changing the physics of the YAML of a started run
@@ -86,14 +95,35 @@ cutoff -> k-points -> [vc-relax] -> [relax] -> E(V) + fit -> [verification] -> [
 - If V₀ falls outside the sampled volumes, volumes are added on that side.
 - If the verification raises the cutoff or the grid, the relaxations and the E(V)
   are repeated with the raised values.
+- The verification compares V₀ and B₀ with their fit errors: a difference within twice
+  the noise of the fits stops the run with a message (reduce the noise or widen the
+  tolerances) instead of raising the cutoff for nothing.
 - If the cell moves by more than 5 % from the one where the cutoff and k-points were
   converged, everything is repeated at the new cell (`recheck`); a cutoff or grid
   raised by the verification before is kept as the least value.
 
+## When something goes wrong
+
+Nobody watches the jobs, so XBulk looks after them:
+
+- with each job array SLURM keeps a small **watchdog** job waiting; if the last task
+  dies (time limit, node failure) or cannot submit the next phase, the watchdog moves
+  the run on. Normally it is cancelled before it starts;
+- a job fails in SLURM only when you are needed (exit code 1: XBulk could not go on;
+  3: the run has stopped, e.g. a calculation failed). With your address in the
+  `notify` section SLURM sends you a mail;
+- `XBulk status file.yaml` says why: `STOPPED` (the reason), `PROBLEM` (the error of a
+  job, from `error.json`), `STALLED` (every task ended and nothing moves the run on);
+- `XBulk run file.yaml` fixes the cause where it can and moves the run forward again
+  (failed calculations run again).
+
+XBulk asks SLURM about its jobs with `squeue` only (`sacct` is not needed).
+
 ## Development
 
 ```bash
-pytest                                          # from this folder
+pytest                                          # from this folder (also checks that every
+                                                #   "module.name" in comments and docstrings exists)
 python examples/read_test_output.py run.pwo     # what the parser reads from an output
 ```
 

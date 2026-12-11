@@ -41,10 +41,18 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
   repeats vc-relax / relax and E(V) (generations); `<run>/input.yaml` + `cli.resolve` (commands accept the run
   folder); keys `relax` / `vc_relax`; `input_template.yaml` moved to the root and rewritten in four parts;
   `README.md`; examples rewritten.
-- 2026-12-11, SLURM options (steps 1-5 committed, step 6 = docs/examples to commit): `rules.py` (relation
+- 2026-12-11, SLURM options (committed, e83378d ... a47a40b): `rules.py` (relation
   engine shared by pw_keys and sbatch_keys), `sbatch_keys.py` + `data/sbatch_options.yaml` (every sbatch
   option of Slurm 26.11, reserved ones, relations, `check_launch` against pw_command), `cluster.sbatch_by_kind`,
-  `max_seconds` = time of the kind - 900 s, job scripts in `write_test_input.py`. 694 tests pass.
+  `max_seconds` = time of the kind - 900 s, job scripts in `write_test_input.py`.
+- 2026-12-11, weak points (plan in 9 steps, PLAN.md section 9): steps 1-3 + `notify` committed (af8f35d,
+  1e563f4, af8577e, 425d887): `dual` / `spin` required, UPF sha256 in the fingerprint, exit codes and
+  `error.json`, STALLED, sbatch retry, watchdog job, mails via `notify`. Steps 4-8 committed (d26aa53):
+  `squeue` instead of `sacct`, `XBulk check` (`check.py`), lock with `lock.break` + token, job folders without
+  spaces / `%`, fit noise in the verification (`phases.compare_fits`), raised values kept across a recheck
+  (`phases._with_floor`), `check_launch` from the QE 7.4.1 source, `tests/test_references.py`, `cluster.py` +
+  `validate.py` out of `config.py`, `input_template_short.yaml`; step 9 (docs) to commit. 782 tests pass. Next: the test cluster
+  (`XBulk check`, a small Au run, a deliberate `scancel`), then leonardo.
 - VSCode once undid PLAN.md to an old version (an "undo" on an open tab). If PLAN.md looks
   old (e.g. lattice names like cF or the package called qe_eos), stop and tell the user.
 
@@ -84,10 +92,15 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 ## Cluster
 - leonardo (CINECA), GPU partition `boost_usr_prod`, QE 7.4.1; values in `input_template.yaml`.
 - SLURM. Never run pw.x or any heavy computation on the login node.
-- The commands (`XBulk run / status / log / stop`) must finish quickly; no long polling loops.
+- The commands (`XBulk run / status / log / stop / check`) must finish quickly; no long polling loops.
 - Each phase is one job array; each task runs `XBulk advance` after pw.x, and the last one moves the run
-  forward (no extra job). State in `<run>/state.json`, log in `<run>/xbulk.log`, lock `<run>/lock`,
-  copy of the YAML in `<run>/input.yaml` (the jobs run `XBulk advance <run folder>`).
+  forward. With each array a watchdog job (`--dependency=afterany`, 10 min, 1 CPU) moves the run on if no
+  task did; normally it is cancelled before it starts (`cluster.watchdog: false` disables it).
+  State in `<run>/state.json`, log in `<run>/xbulk.log`, lock `<run>/lock` (+ `lock.break`), failures of a
+  job's advance in `<run>/error.json`, copy of the YAML in `<run>/input.yaml` (the jobs run
+  `XBulk advance <run folder>`). A job fails (exit 1 error, 3 run stopped) only when the user is needed:
+  SLURM mails them if `notify.email` is set.
+- New cluster: `XBulk check` first (login-node tests + two small jobs). SLURM states from `squeue` only.
 
 ## Commands
 - Install (once per machine): `./install.sh [python]`: venv, `pip install -e ".[dev]"`, command `XBulk` in
@@ -105,4 +118,3 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
   `XBulk stop file.yaml` (also `python -m XBulk ...`; every command also takes the run folder).
   --dry-run is an optional check (new run only).
 - New cluster: `XBulk check file.yaml` (then again to read the reports; `--new` to redo it).
-  SLURM states come from `squeue` only (never `sacct`): a task no longer listed has ended.

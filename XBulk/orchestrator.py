@@ -91,11 +91,13 @@ def now():
 
 
 def who():
-    """Who is acting, for the log: the SLURM task, or user@host on the login node."""
+    """Who is acting, for the log: the SLURM task, the daemon (daemon.py sets
+    XBULK_DAEMON in its own environment), or user@host on the login node."""
     task = os.environ.get("SLURM_ARRAY_TASK_ID")
     if task is not None:
         return f"job {os.environ.get('SLURM_ARRAY_JOB_ID', '?')}_{task}"
-    return f"{getpass.getuser()}@{socket.gethostname()}"
+    user = f"{getpass.getuser()}@{socket.gethostname()}"
+    return f"daemon {user}" if os.environ.get("XBULK_DAEMON") else user
 
 
 def phase_dir(config, phase):
@@ -291,7 +293,7 @@ def copy_input(config):
 # ------------------------------------------------------------- the main step
 
 def advance(config, *, from_job=False, watchdog=None, dry_run=False, run=subprocess.run,
-            lock_wait=LOCK_WAIT):
+            lock_wait=LOCK_WAIT, resume=True):
     """Move the run forward as far as possible now, and return a one-line summary.
 
     config:   from config.load_config (through cli.resolve): the user's YAML, or
@@ -312,8 +314,13 @@ def advance(config, *, from_job=False, watchdog=None, dry_run=False, run=subproc
     dry_run:  only for a new run: write the inputs and the job script of the
               first phase, submit nothing, save no state.
     run:      subprocess.run, or a fake SLURM in the tests.
+    resume:   True ("XBulk run"): a stopped run is resumed. False (the daemon,
+              daemon.cycle): a stopped run stays stopped, also if the user
+              stopped it while the daemon was deciding to look at it (the state
+              is read again here, under the lock).
     Raises ConfigError (YAML changed, cluster section incomplete, bad k-point
-    grid), slurm.SlurmError, BusyError. Used by cli.py (run, advance).
+    grid), slurm.SlurmError, BusyError. Used by cli.py (run, advance) and
+    daemon.cycle.
     """
     folder = config.run_folder
     folder.mkdir(parents=True, exist_ok=True)
@@ -350,7 +357,7 @@ def advance(config, *, from_job=False, watchdog=None, dry_run=False, run=subproc
             (folder / ERROR_FILE).unlink(missing_ok=True)
 
         if state["stop_reason"]:
-            if by_job:
+            if by_job or not resume:
                 return f"stopped: {state['stop_reason']}"
             _resume(state)
 

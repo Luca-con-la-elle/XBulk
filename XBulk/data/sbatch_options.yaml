@@ -194,8 +194,8 @@ reserved:
   help: {short: h, why: "sbatch would print the help and submit nothing"}
   usage: {why: "sbatch would print the help and submit nothing"}
   version: {short: V, why: "sbatch would print its version and submit nothing"}
-  clusters: {short: M, why: "XBulk asks sacct and scancel about the local cluster only"}
-  cluster-constraint: {why: "XBulk asks sacct and scancel about the local cluster only"}
+  clusters: {short: M, why: "XBulk asks squeue and scancel about the local cluster only"}
+  cluster-constraint: {why: "XBulk asks squeue and scancel about the local cluster only"}
   uid: {why: "the files of the run must belong to you (root only anyway)"}
   gid: {why: "the files of the run must belong to you (root only anyway)"}
   user: {why: "the files of the run must belong to you"}

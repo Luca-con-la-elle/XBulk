@@ -11,8 +11,11 @@ E(V) per atom, plus an offset that depends on the calculation (used to make
 the cutoff and k-point sweeps converge at chosen values).
 """
 
+import os
 import re
+import socket
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +23,7 @@ import pytest
 import yaml
 from ase.units import GPa, Bohr, Ry
 
+from XBulk import daemon
 from XBulk.config import load_config
 from XBulk.eos import birch_murnaghan, birch_murnaghan_pressure
 from XBulk.orchestrator import advance, load_state
@@ -39,6 +43,30 @@ RUN_YAML = {
                 "setup": ["module load qe"], "pw_command": "mpirun pw.x -nk 1"},
     "run_dir": "runs", "scratch_dir": "scratch",
 }
+
+
+class FakePopen:
+    """Stands in for subprocess.Popen in daemon.start: no real daemon is ever
+    started by the tests. It writes daemon.json as a daemon that has just
+    started would (with the pid of this test process, which exists), so that
+    daemon.start sees it at once. FakePopen.calls: the commands "started"."""
+    calls = []
+
+    def __init__(self, command, **kwargs):
+        FakePopen.calls.append(command)
+        self.pid = os.getpid()
+        daemon._write_info({"pid": self.pid, "host": socket.gethostname(), "interval": 120,
+                            "started": "test", "beat": time.time(), "beat_text": "test"})
+
+
+@pytest.fixture(autouse=True)
+def no_real_daemon(tmp_path, monkeypatch):
+    """For EVERY test: the registry and the daemon's files in a temporary
+    XBULK_HOME (never ~/.xbulk), and daemon.spawn replaced by FakePopen."""
+    monkeypatch.setenv("XBULK_HOME", str(tmp_path / "xbulk_home"))
+    monkeypatch.setattr(daemon, "spawn", FakePopen)
+    FakePopen.calls = []
+    return FakePopen
 
 
 @pytest.fixture

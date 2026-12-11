@@ -1,0 +1,336 @@
+"""The XBulk daemon: one background process per user that moves every run forward.
+
+How a run moves (PLAN.md, section 1; decision of 2026-12-11): the jobs only
+run pw.x and write <name>.end. This daemon, on the login node, wakes up every
+`interval` seconds and does one CYCLE: for every registered run that is not
+done and not stopped it calls orchestrator.advance, the same step that
+"XBulk run" does by hand: collect the calculations that have ended (their
+marker, or squeue no longer lists them), restart, decide, submit. Then it
+sleeps again. sbatch and squeue run only here, on the login node.
+
+One daemon for all the runs of the user (not one per run): one process to
+keep alive, one squeue per cycle for every run (CachedRun), and a run started
+or resumed with "XBulk run" is picked up at the next cycle without starting
+anything.
+
+Files, in the folder of the registry ($XBULK_HOME, default ~/.xbulk; the home
+is shared by the login nodes, so the daemon is seen from all of them):
+    daemon.json    who runs the daemon: pid, host, started, last beat, interval
+    daemon.log     what the daemon did (rotated: 1 MB x 3)
+    daemon.out     its standard output and error (crashes before the log starts)
+    daemon.stop    a request to stop, written by "XBulk daemon stop"
+    lock/          taken while a daemon starts (orchestrator.Lock): never two
+
+Alive: the last beat is younger than 3 intervals + 60 s, and, when it runs on
+this host, its process exists. "XBulk daemon start" is idempotent (a live
+daemon: nothing to do, exit code 0), so a crontab line can restart it after
+a logout or a reboot of the login node:
+    */10 * * * * XBulk daemon start --quiet
+
+Used by cli.py ("XBulk daemon start | stop | status"; "XBulk run" starts it if
+it is not alive; "XBulk status" shows status_line).
+"""
+
+import json
+import logging
+import logging.handlers
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+from .orchestrator import (BusyError, Lock, advance, load_state, record_error, registered_runs,
+                           registry_path)
+
+DAEMON_FILE = "daemon.json"
+LOG_FILE = "daemon.log"
+OUT_FILE = "daemon.out"
+STOP_FILE = "daemon.stop"
+
+DEFAULT_INTERVAL = 120       # s between two cycles
+MIN_INTERVAL = 30            # s: schedulers ask users not to call squeue too often
+# How long a cycle waits for the lock of one run (a user command working on
+# it): then the run is skipped and looked at again at the next cycle
+DAEMON_LOCK_WAIT = 10        # s
+# Seconds to wait, after starting a detached daemon, for its first beat
+START_WAIT = 10
+
+# The program that starts a detached daemon: subprocess.Popen, replaced in the
+# tests (tests/conftest.py) so that no real daemon is ever started there
+spawn = subprocess.Popen
+
+# The daemon's own logger: not "XBulk", whose handlers point to the log of the
+# run being advanced (cli.setup_logging), and not propagated to it
+dlog = logging.getLogger("xbulk_daemon")
+
+
+# ------------------------------------------------------------------ files
+
+def home():
+    """The folder of the registry and of the daemon's files ($XBULK_HOME)."""
+    return registry_path().parent
+
+
+def read_info():
+    """The content of daemon.json, or None (no daemon ever started, or unreadable)."""
+    try:
+        return json.loads((home() / DAEMON_FILE).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_info(info):
+    """Write daemon.json atomically (temporary file + os.replace)."""
+    path = home() / DAEMON_FILE
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(info, indent=1))
+    os.replace(temporary, path)
+
+
+def _process_exists(pid):
+    """True if a process with this pid exists on this host. os.kill with
+    signal 0 sends nothing: it only checks (PermissionError: it exists, but
+    belongs to someone else)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def is_alive(info, clock=time.time):
+    """True if the daemon described by info (read_info) is running: its last
+    beat is younger than 3 intervals + 60 s, and, if it runs on this host, its
+    process exists. Used by start, status_line, cli.py."""
+    if not info:
+        return False
+    if clock() - info["beat"] > 3 * info["interval"] + 60:
+        return False
+    if info["host"] == socket.gethostname() and not _process_exists(info["pid"]):
+        return False
+    return True
+
+
+# ------------------------------------------------------------------ one cycle
+
+class CachedRun:
+    """subprocess.run that answers the same squeue command once per cycle.
+
+    Every run asks "squeue -h -r -u <user> ..." (slurm.job_states), the same
+    command: the first answer is kept and given to the others, so one cycle
+    calls squeue once whatever the number of runs. Other commands (sbatch,
+    scancel) always run. A failure is not kept: the next run asks again."""
+
+    def __init__(self, run):
+        self.run, self.answers = run, {}
+
+    def __call__(self, command, **kwargs):
+        if command[0] != "squeue":
+            return self.run(command, **kwargs)
+        key = tuple(command)
+        if key not in self.answers:
+            result = self.run(command, **kwargs)
+            if result.returncode != 0:
+                return result
+            self.answers[key] = result
+        return self.answers[key]
+
+
+def _beat(info):
+    """Update the beat in daemon.json (time of this cycle)."""
+    info["beat"] = time.time()
+    info["beat_text"] = datetime.now().isoformat(timespec="seconds")
+    _write_info(info)
+
+
+def cycle(run=subprocess.run):
+    """One look at every registered run: advance those that are neither done
+    nor stopped. Returns {run folder: what advance said, or the error}.
+
+    A run whose lock is held (a user command is working on it) is skipped: the
+    next cycle looks again. An error of one run is written to its error.json
+    (orchestrator.record_error, shown by "XBulk status") and to the daemon's
+    log, and the other runs go on. advance gets resume=False: the daemon never
+    resumes a run the user, or XBulk, has stopped. Used by serve and the tests.
+    """
+    # imported here: cli.py imports this module
+    from .cli import resolve, setup_logging
+    cached = CachedRun(run)
+    results = {}
+    for name in registered_runs():
+        folder = Path(name)
+        try:
+            state = load_state(folder)
+        except (OSError, ValueError) as error:
+            dlog.warning("%s: state.json unreadable (%s): skipped", folder, error)
+            continue
+        if state is None or state["phase"] == "done" or state["stop_reason"]:
+            continue
+        logged = False                  # the "XBulk" logger points to this run's xbulk.log
+        try:
+            config = resolve(folder)
+            setup_logging(config.run_folder, echo=False)
+            logged = True
+            message = advance(config, run=cached, lock_wait=DAEMON_LOCK_WAIT, resume=False)
+        except BusyError:
+            message = "busy (another XBulk holds its lock): next cycle"
+        except Exception as error:                     # noqa: BLE001 (one run must not stop the others)
+            dlog.exception("%s: advance failed", folder)
+            if logged:                  # else the handler still points to the previous run
+                logging.getLogger("XBulk").exception("the daemon could not move the run on")
+            record_error(folder, f"{type(error).__name__}: {error}")
+            message = f"error: {type(error).__name__}: {error}"
+        results[str(folder)] = message
+        dlog.info("%s: %s", folder.name, message)
+    return results
+
+
+# --------------------------------------------------------------- the loop
+
+def _setup_log():
+    """daemon.log, rotated at 1 MB with 3 old copies (the daemon runs for weeks)."""
+    for handler in list(dlog.handlers):
+        dlog.removeHandler(handler)
+        handler.close()
+    home().mkdir(parents=True, exist_ok=True)          # the first daemon of a new account
+    handler = logging.handlers.RotatingFileHandler(home() / LOG_FILE, maxBytes=1_000_000,
+                                                   backupCount=3)
+    handler.setFormatter(logging.Formatter("%(asctime)s  %(levelname)-7s %(message)s",
+                                           "%Y-%m-%d %H:%M:%S"))
+    dlog.addHandler(handler)
+    dlog.setLevel(logging.INFO)
+    dlog.propagate = False
+
+
+def claim(interval):
+    """Become THE daemon: under the lock of the daemon's folder, refuse if a
+    live daemon exists (return its info), else write daemon.json with this
+    process and remove an old stop request (return None). Used by serve."""
+    folder = home()
+    folder.mkdir(parents=True, exist_ok=True)
+    with Lock(folder, wait=START_WAIT):
+        info = read_info()
+        if is_alive(info) and not (info["host"] == socket.gethostname()
+                                   and info["pid"] == os.getpid()):
+            return info
+        (folder / STOP_FILE).unlink(missing_ok=True)
+        now = time.time()
+        _write_info({"pid": os.getpid(), "host": socket.gethostname(), "interval": interval,
+                     "started": datetime.now().isoformat(timespec="seconds"), "beat": now,
+                     "beat_text": datetime.now().isoformat(timespec="seconds")})
+    return None
+
+
+def serve(interval=DEFAULT_INTERVAL, run=subprocess.run, sleep=time.sleep, max_cycles=None):
+    """Be the daemon: claim, then cycle and sleep until stopped. Returns a
+    one-line message. Stops on SIGTERM / SIGINT or a daemon.stop file, always
+    BETWEEN two cycles (never in the middle of an advance): the signal only
+    sets a flag. max_cycles: for the tests. Used by cli.py
+    ("XBulk daemon start --foreground")."""
+    _setup_log()
+    other = claim(interval)
+    if other is not None:
+        return f"a daemon is already running on {other['host']} (pid {other['pid']})"
+    os.environ["XBULK_DAEMON"] = "1"           # orchestrator.who: "daemon user@host" in the logs
+    info = read_info()
+    stopping = []
+    previous = {}
+
+    def ask_to_stop(number, frame):
+        stopping.append(number)
+
+    for number in (signal.SIGTERM, signal.SIGINT):
+        previous[number] = signal.signal(number, ask_to_stop)
+    dlog.info("daemon started on %s (pid %d), a cycle every %d s", info["host"], info["pid"],
+              interval)
+    cycles = 0
+    try:
+        while not stopping and not (home() / STOP_FILE).exists():
+            _beat(info)
+            cycle(run)
+            cycles += 1
+            if max_cycles is not None and cycles >= max_cycles:
+                break
+            # sleep in slices of 1 s: a stop request is seen at once
+            for _ in range(int(interval)):
+                if stopping or (home() / STOP_FILE).exists():
+                    break
+                sleep(1)
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+        # daemon.json says "nobody" only if it still names this process
+        current = read_info()
+        if current and current["pid"] == info["pid"] and current["host"] == info["host"]:
+            (home() / DAEMON_FILE).unlink(missing_ok=True)
+        (home() / STOP_FILE).unlink(missing_ok=True)
+        dlog.info("daemon stopped after %d cycle(s)", cycles)
+    return f"daemon stopped after {cycles} cycle(s)"
+
+
+# --------------------------------------------------------------- commands
+
+def start(interval=DEFAULT_INTERVAL, clock=time.time, sleep=time.sleep):
+    """Start a detached daemon if none is alive; return (started, message).
+
+    The new process is "python -m XBulk daemon start --foreground", with the
+    same python (absolute path) and environment, in a new session
+    (start_new_session: it survives the end of this command and of the
+    terminal), stdin from /dev/null, output appended to daemon.out. Then wait
+    up to START_WAIT s for its first beat. Idempotent: with a live daemon,
+    nothing is started. Used by cli.py ("XBulk daemon start", "XBulk run")."""
+    if interval < MIN_INTERVAL:
+        raise ValueError(f"interval: at least {MIN_INTERVAL} s (schedulers ask users not to "
+                         "call squeue too often)")
+    info = read_info()
+    if is_alive(info, clock):
+        return False, f"daemon already running on {info['host']} (pid {info['pid']})"
+    folder = home()
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / OUT_FILE, "a") as out:
+        process = spawn([sys.executable, "-m", "XBulk", "daemon", "start", "--foreground",
+                         "--interval", str(int(interval))],
+                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+                        cwd=folder, start_new_session=True)
+    for _ in range(START_WAIT):
+        info = read_info()
+        if info and info["pid"] == process.pid:
+            return True, f"daemon started on {info['host']} (pid {process.pid}), " \
+                         f"a cycle every {int(interval)} s"
+        sleep(1)
+    return True, (f"daemon launched (pid {process.pid}) but it has not reported yet: "
+                  f"XBulk daemon status, and {folder / OUT_FILE} if it does not start")
+
+
+def stop():
+    """Ask the daemon to stop: the file daemon.stop (seen from any login node,
+    within 1 s), and SIGTERM if it runs on this host. It ends its cycle first.
+    Used by cli.py ("XBulk daemon stop")."""
+    info = read_info()
+    if not is_alive(info):
+        return "no daemon is running"
+    (home() / STOP_FILE).write_text(f"stop requested {datetime.now().isoformat()}\n")
+    if info["host"] == socket.gethostname():
+        try:
+            os.kill(info["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    return f"daemon on {info['host']} (pid {info['pid']}) asked to stop"
+
+
+def status_line(clock=time.time):
+    """One line about the daemon, for every "XBulk status" and "XBulk daemon
+    status". Used by cli.py."""
+    info = read_info()
+    if not is_alive(info, clock):
+        return ("daemon: NOT RUNNING, no run moves forward (XBulk daemon start, "
+                "or XBulk run <file.yaml>)")
+    age = clock() - info["beat"]
+    return (f"daemon: running on {info['host']} (pid {info['pid']}), last cycle {age:.0f} s ago, "
+            f"every {info['interval']} s")

@@ -17,6 +17,8 @@
 #
 # HOW TO USE IT
 #   python examples/write_test_input.py my.yaml   (writes every .pwi of the sequence, no SLURM)
+#   XBulk check my.yaml              (new cluster: tests sbatch, squeue, python, pw.x, folders;
+#                                    run it again to read the reports; see PART 3)
 #   XBulk run my.yaml --dry-run      (optional check: inputs and job script of the first phase)
 #   XBulk run my.yaml                (starts the run on SLURM, or resumes a stopped one)
 #   XBulk status [my.yaml]           (all runs, or this one in detail)
