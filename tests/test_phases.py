@@ -3,6 +3,8 @@ E(V) with fit and extension, verification, final calculation at V0), on the
 fake cluster of tests/conftest.py, whose pw.x follows a known Birch-Murnaghan
 E(V) (conftest.Model)."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from conftest import Model, converging
@@ -317,3 +319,19 @@ def test_signature_ignores_max_seconds(config_of, make_yaml):
                                              pw_command=config.cluster.pw_command))
     args = ({}, "scf", 50, (6, 6, 6))
     assert signature(config, *args) == signature(longer, *args)
+
+
+def test_jobs_get_the_options_of_their_kind(make_yaml, cluster, config_of):
+    """cluster.sbatch_by_kind reaches the job scripts: the vc-relax job has its
+    own time limit (and pw.x its max_seconds), the other jobs the common one."""
+    config, state = run(make_yaml, cluster, config_of, lambda d: (
+        d.update(structure=HEX, vc_relax=True, verification={"enabled": False}),
+        d["cluster"].update(sbatch_by_kind={"vc-relax": {"time": "06:00:00"}})))
+    assert state["phase"] == "done"
+    scripts = {job["phase"]: Path(job["script"]).read_text() for job in state["jobs"]}
+    assert "#SBATCH --time=06:00:00" in scripts["vc-relax"]
+    assert all("#SBATCH --time=02:00:00" in text
+               for phase, text in scripts.items() if phase != "vc-relax")
+    vc = next(c for c in state["calculations"].values() if c["kind"] == "vc-relax")
+    pwi = (config.run_folder / phase_folder(config, "vc-relax") / f"{vc['name']}.pwi").read_text()
+    assert "max_seconds      = 20700" in pwi           # 6 h - 900 s

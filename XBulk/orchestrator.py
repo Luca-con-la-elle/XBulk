@@ -388,7 +388,11 @@ def _submit(config, state, calcs, run, dry_run=False):
     missing = config.cluster.missing_for_submit()
     if missing and not dry_run:
         raise ConfigError(f"cannot submit: give {', '.join(missing)} in the YAML")
-    phase = calcs[0]["phase"]
+    phase, kind = calcs[0]["phase"], calcs[0]["kind"]
+    # one job = one kind: its sbatch options (cluster.sbatch_by_kind) are those
+    # of that kind. Every phase has one kind (phases.py), so this is a bug check.
+    if any(c["kind"] != kind for c in calcs):
+        raise ValueError(f"{phase}: calculations of different kinds in one job")
     workdir, outdir, jobs = phase_dir(config, phase), scratch_dir(config, phase), \
         config.run_folder / "jobs"
     for folder in (workdir, outdir, jobs):
@@ -411,7 +415,8 @@ def _submit(config, state, calcs, run, dry_run=False):
     # the jobs call "XBulk advance <run folder>": cli.resolve reads input.yaml there
     script.write_text(job_script(
         config.cluster, job_name=f"{config.prefix}_{phase}", workdir=workdir,
-        names=[c["name"] for c in calcs], config_path=config.run_folder, log_dir=jobs))
+        names=[c["name"] for c in calcs], config_path=config.run_folder, log_dir=jobs,
+        kind=kind))
     if dry_run:
         return f"dry run: {len(calcs)} inputs in {workdir}, job script {script}"
     job_id = submit_job(script, len(calcs), run)

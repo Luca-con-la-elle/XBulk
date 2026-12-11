@@ -23,7 +23,7 @@ Plus format_option(name, value): the "#SBATCH ..." line of an option.
 
 Used by config._cluster (check_option on each option of cluster.sbatch and
 cluster.sbatch_by_kind; check_options and check_launch on the options of each
-kind) and slurm.job_script (format_option, planned); parse_time also by
+kind) and slurm.job_script (format_option); parse_time also by
 config.walltime_seconds.
 """
 
@@ -315,7 +315,7 @@ def format_option(name, value):
     """The "#SBATCH" line of one checked option, or None if it is not written
     (a flag given false). true -> "--name"; a text with spaces or quotes is
     written between double quotes, which sbatch removes when it reads the line.
-    Used by slurm.job_script (planned)."""
+    Used by slurm.job_script."""
     if value is False or value is None:
         return None
     if value is True:

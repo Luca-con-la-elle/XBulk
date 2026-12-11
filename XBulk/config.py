@@ -223,7 +223,7 @@ class Cluster:
         """The sbatch options of a job of this kind: sbatch, with the entries
         of by_kind[kind] in place of the same ones (kind None: sbatch alone).
         {**a, **b} is a new dict with a's entries, then b's (b wins).
-        Used by _cluster (checks), time_seconds, slurm.job_script (planned)."""
+        Used by _cluster (checks), time_seconds, slurm.job_script."""
         return {**self.sbatch, **self.by_kind.get(kind, {})}
 
     def time_seconds(self, kind=None):

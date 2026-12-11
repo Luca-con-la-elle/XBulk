@@ -11,7 +11,8 @@ pass a fake one, so SLURM is never needed to run pytest.
 
 Who uses this module: orchestrator.py: job_script, submit_job,
 job_states, cancel_jobs, is_finished. The cluster settings come from
-config.Cluster (checked by config._cluster).
+config.Cluster (checked by config._cluster against data/sbatch_options.yaml);
+each "#SBATCH" line is written by sbatch_keys.format_option.
 """
 
 import os
@@ -19,6 +20,8 @@ import re
 import shlex
 import subprocess
 import sys
+
+from .sbatch_keys import format_option
 
 # Job states (sacct) after which a job will not run any more. Any other state
 # (PENDING, RUNNING, REQUEUED, SUSPENDED, ...) means "still active".
@@ -56,11 +59,15 @@ def _call(command, run):
 
 # --------------------------------------------------------------- job script
 
-def job_script(cluster, *, job_name, workdir, names, config_path, log_dir,
+def job_script(cluster, *, job_name, workdir, names, config_path, log_dir, kind=None,
                python=sys.executable, library_path=None):
     """Text of the job-array script of one phase.
 
     cluster:     config.Cluster (sbatch options, setup lines, pw_command)
+    kind:        the kind of calculation of every task (qe_input.CALCULATIONS):
+                 the job gets cluster.options(kind), i.e. cluster.sbatch with
+                 the entries of cluster.sbatch_by_kind for that kind. None:
+                 cluster.sbatch alone.
     job_name:    e.g. "Au_1_cutoff" (seen in squeue)
     workdir:     folder of the phase, with the <name>.pwi files
     names:       calculation names, in task order: task i runs names[i]
@@ -91,11 +98,16 @@ def job_script(cluster, *, job_name, workdir, names, config_path, log_dir,
              f"#SBATCH --job-name={job_name}",
              f"#SBATCH --output={log_dir}/%x-%A_%a.out",
              f"#SBATCH --error={log_dir}/%x-%A_%a.err"]
-    lines += [f"#SBATCH --{key}={value}" for key, value in cluster.sbatch.items()]
+    # the user's options, in the order of the YAML (override entries last);
+    # a flag given false gives no line (format_option returns None)
+    options = [format_option(key, value) for key, value in cluster.options(kind).items()]
+    lines += [line for line in options if line is not None]
     lines += [
         "",
         "# Written by XBulk (slurm.job_script). One task per calculation:",
         "# task i (0, 1, ...) runs names[i]. Submitted with sbatch --array.",
+        f"# Kind of calculation: {kind or 'any'} (cluster.sbatch"
+        + (" + sbatch_by_kind)." if kind in cluster.by_kind else ")."),
         "names=(" + " ".join(q(n) for n in names) + ")",
         'name="${names[$SLURM_ARRAY_TASK_ID]}"',
         f"cd {q(str(workdir))} || exit 1",

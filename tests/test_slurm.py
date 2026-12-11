@@ -79,6 +79,36 @@ def test_script_uses_this_python():
     assert f"LD_LIBRARY_PATH='' {sys.executable} -m XBulk advance c.yaml" in text
 
 
+def test_script_writes_options_as_sbatch_wants():
+    """Flags (true) alone, flags given false not at all, texts with spaces
+    between quotes (sbatch_keys.format_option)."""
+    cluster = Cluster(sbatch={"time": "02:00:00", "exclusive": True, "contiguous": False,
+                              "comment": "Au fcc"}, pw_command="pw.x")
+    lines = job_script(cluster, job_name="j", workdir="/w", names=["a"], config_path="c",
+                       log_dir="/l").splitlines()
+    assert "#SBATCH --exclusive" in lines and '#SBATCH --comment="Au fcc"' in lines
+    assert not any("contiguous" in line for line in lines)
+
+
+def test_script_options_of_the_kind():
+    """kind: cluster.sbatch with the entries of sbatch_by_kind for that kind;
+    the other kinds (and kind None) get cluster.sbatch alone."""
+    cluster = Cluster(sbatch={"account": "ABC", "time": "02:00:00"}, pw_command="pw.x",
+                      by_kind={"vc-relax": {"time": "06:00:00", "nodes": 2}})
+
+    def options(kind):
+        text = job_script(cluster, job_name="j", workdir="/w", names=["a"], config_path="c",
+                          log_dir="/l", kind=kind)
+        return [line for line in text.splitlines() if line.startswith("#SBATCH --")][3:]
+    assert options("vc-relax") == ["#SBATCH --account=ABC", "#SBATCH --time=06:00:00",
+                                   "#SBATCH --nodes=2"]
+    assert options("scf") == options(None) == ["#SBATCH --account=ABC",
+                                               "#SBATCH --time=02:00:00"]
+    vc = job_script(cluster, job_name="j", workdir="/w", names=["a"], config_path="c",
+                    log_dir="/l", kind="vc-relax")
+    assert "# Kind of calculation: vc-relax (cluster.sbatch + sbatch_by_kind)." in vc
+
+
 def test_script_needs_calculations():
     with pytest.raises(ValueError):
         script(names=[])

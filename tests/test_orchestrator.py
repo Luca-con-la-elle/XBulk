@@ -222,3 +222,13 @@ def test_status_text(make_yaml, cluster, config_of):
     cluster.run_all(config, converging)
     text = status_text(config, run=cluster)
     assert "chosen ecutwfc: 70 Ry" in text and "chosen k-points: 6x6x6" in text
+
+
+def test_one_kind_per_job(make_yaml, config_of):
+    """A job gets the sbatch options of one kind (cluster.sbatch_by_kind): a
+    phase mixing kinds would be a bug of phases.py, stopped before writing."""
+    from XBulk.orchestrator import _submit
+    config = config_of(make_yaml())
+    calcs = [{"phase": "eos", "kind": "scf"}, {"phase": "eos", "kind": "vc-relax-shape"}]
+    with pytest.raises(ValueError, match="different kinds"):
+        _submit(config, {"jobs": []}, calcs, run=None)
