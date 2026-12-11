@@ -1,11 +1,13 @@
 """Tests of XBulk/cli.py: the command XBulk, on the fake cluster of conftest.py."""
 
+import json
 import logging
 
 import pytest
 from conftest import converging
 
-from XBulk.cli import main
+from XBulk.cli import STOPPED_BY_ADVANCE, main
+from XBulk.orchestrator import load_state
 
 
 @pytest.fixture(autouse=True)
@@ -124,3 +126,67 @@ def test_moved_run_folder(make_yaml, cluster, config_of, capsys, tmp_path):
     assert "was moved" in capsys.readouterr().err
     assert main(["status", str(tmp_path)], run=cluster) == 1
     assert "not a run folder" in capsys.readouterr().err
+
+
+# ------------------------------------------- failures of the jobs are not silent
+
+def test_failed_advance_of_a_job_is_recorded(make_yaml, cluster, config_of, capsys):
+    """The last task cannot submit the next phase (sbatch refused): its
+    advance ends with code 1 (the task FAILED in SLURM: mail-type FAIL), the
+    failure goes to error.json, "XBulk status" shows PROBLEM and STALLED, the
+    list of runs ERROR; "XBulk run" removes it and moves the run on."""
+    path = make_yaml()
+    config = config_of(path)
+    assert main(["run", str(path)], run=cluster) == 0
+    tasks = cluster.active()
+    for task in tasks[:-1]:
+        cluster.finish(config, task)
+    cluster.finish(config, tasks[-1], advance_now=False)
+    cluster.refuse_sbatch = 1
+    assert main(["advance", str(config.run_folder)], run=cluster) == 1
+    error = json.loads((config.run_folder / "error.json").read_text())
+    assert "Access denied" in error["message"]
+    capsys.readouterr()
+    assert main(["status", str(path)], run=cluster) == 0
+    out = capsys.readouterr().out
+    assert "PROBLEM: XBulk advance failed in a job" in out and "STALLED" not in out
+    assert main(["status"], run=cluster) == 0
+    # the state was saved before sbatch: the run is in kpoints, nothing submitted
+    assert "ERROR (kpoints)" in capsys.readouterr().out
+    # the user resumes: the error is gone, the next phase is submitted
+    before = cluster.submissions
+    assert main(["run", str(path)], run=cluster) == 0
+    assert not (config.run_folder / "error.json").exists() and cluster.submissions == before + 1
+
+
+def test_stalled_run(make_yaml, cluster, config_of, capsys):
+    """Every task has ended for SLURM, nobody moved the run on (e.g. the
+    advance of the last one never ran): status says STALLED."""
+    path = make_yaml()
+    config = config_of(path)
+    main(["run", str(path)], run=cluster)
+    for task in cluster.active():
+        cluster.finish(config, task, advance_now=False)
+    capsys.readouterr()
+    main(["status", str(path)], run=cluster)
+    assert "STALLED: every task of cutoff has ended" in capsys.readouterr().out
+
+
+def test_advance_that_stops_the_run_fails_the_task(make_yaml, cluster, config_of):
+    """A calculation fails (pw.x killed, exit code 137): the advance of the
+    last task stops the run and ends with code 3, so the task is FAILED in
+    SLURM; the exit code of pw.x is explained among the problems."""
+    path = make_yaml()
+    config = config_of(path)
+    main(["run", str(path)], run=cluster)
+    tasks = cluster.active()
+    for task in tasks[:-1]:
+        cluster.finish(config, task)
+    cluster.finish(config, tasks[-1], kind="error", exit_code=137, advance_now=False)
+    assert main(["advance", str(config.run_folder)], run=cluster) == STOPPED_BY_ADVANCE
+    state = load_state(config.run_folder)
+    failed = [c for c in state["calculations"].values() if c["status"] == "failed"]
+    assert failed[0]["exit_code"] == 137
+    assert "pw.x exit code 137: killed (SIGKILL: out of memory?)" in failed[0]["problems"]
+    # a second advance on the stopped run does not fail again
+    assert main(["advance", str(config.run_folder)], run=cluster) == 0

@@ -524,6 +524,11 @@ recheck:
 #   4. runs  XBulk advance <run folder>: the last task to finish reads the
 #      results and submits the next phase. It uses the same python (virtual
 #      environment) as the "XBulk run" that started the run: nothing to set.
+#   The task ends with the exit code of step 4: not 0 if XBulk failed (e.g. sbatch
+#   refused) or stopped the run (e.g. a failed calculation). SLURM then marks the
+#   task FAILED: with mail-type: FAIL (below, recommended) you get an e-mail, and
+#   "XBulk status" shows PROBLEM (the error) or STALLED (every task ended but the
+#   run did not move on). "XBulk run" moves it forward again.
 # To see the job scripts before submitting anything:
 #   python examples/write_test_input.py my.yaml   (<prefix>_inputs/jobs/, one per phase)
 #
@@ -798,6 +803,7 @@ cluster:
     ntasks-per-node: 1                     # MPI processes
     cpus-per-task: 8                       # OpenMP threads per process
     gres: "gpu:1"                          # one GPU per calculation
+    mail-type: FAIL                        # an e-mail if a task fails (XBulk or the run stopped)
   sbatch_by_kind:                          # e.g. vc-relax: {time: "06:00:00"}
   setup:
     - export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK

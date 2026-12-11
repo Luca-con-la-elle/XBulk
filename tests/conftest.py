@@ -163,10 +163,15 @@ class FakeCluster:
         self.next_id = 1000
         self.model = Model()
         self.inputs = []               # every input "run", as read by read_input
+        self.refuse_sbatch = 0         # the next N sbatch fail (e.g. from a compute node)
 
     def __call__(self, command, **kwargs):
         self.commands.append(command)
         out = ""
+        if command[0] == "sbatch" and self.refuse_sbatch:
+            self.refuse_sbatch -= 1
+            return subprocess.CompletedProcess(command, 1, "", "sbatch: error: Batch job "
+                                               "submission failed: Access denied")
         if command[0] == "sbatch":
             n = int(re.search(r"--array=0-(\d+)", " ".join(command))[1]) + 1
             job = str(self.next_id)
@@ -190,10 +195,12 @@ class FakeCluster:
         state = load_state(config.run_folder)
         return next(c for c in state["calculations"].values() if c["job"] == job_task)
 
-    def finish(self, config, job_task, physics=None, kind="ok", marker=True, advance_now=True):
+    def finish(self, config, job_task, physics=None, kind="ok", marker=True, advance_now=True,
+               exit_code=0):
         """Task job_task ends. physics(calc) -> (meV/atom, kbar) offsets on top
         of the model; kind as in fake_output, or "nothing" (no output at all).
-        Then the marker <name>.end, and advance from the job (unless told not to)."""
+        Then the marker <name>.end with pw.x's exit_code, and advance from the
+        job (unless told not to)."""
         calc = self.task(config, job_task)
         folder = config.run_folder / phase_folder(config, calc["phase"])
         if kind != "nothing":
@@ -204,7 +211,7 @@ class FakeCluster:
             (folder / f"{calc['name']}.pwo").write_text(
                 fake_output(self.model, inp, reference, offset, kind))
         if marker:
-            (folder / f"{calc['name']}.end").write_text("0\n")
+            (folder / f"{calc['name']}.end").write_text(f"{exit_code}\n")
         job, i = job_task.split("_")
         self.jobs[job][int(i)] = "COMPLETED" if kind != "nothing" else "FAILED"
         if advance_now:

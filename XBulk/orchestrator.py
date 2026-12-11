@@ -23,10 +23,12 @@ Files of a run, in config.run_folder (<run_dir>/<prefix>/):
                         <name>.pwi, .pwo, .end (and .pwo.1, ... of restarts)
     jobs/               job scripts and SLURM logs
     lock/               exists while someone works on the run
+    error.json          the last failure of "XBulk advance" run by a job
+                        (record_error): shown by status, removed by "XBulk run"
 pw.x's own files (outdir) go to config.scratch_folder/<phase folder>.
 
 Used by cli.py (advance, stop, status_text, run_summary, register,
-registered_runs). Calls phases.py, slurm.py, qe_input.py, parser.py.
+registered_runs, record_error, JOB_LOCK_WAIT). Calls phases.py, slurm.py, qe_input.py, parser.py.
 """
 
 import getpass
@@ -56,6 +58,7 @@ log = logging.getLogger("XBulk")
 STATE_FILE = "state.json"
 LOG_FILE = "xbulk.log"
 INPUT_FILE = "input.yaml"     # copy of the user's YAML in the run folder
+ERROR_FILE = "error.json"     # the last failure of an "XBulk advance" run by a job
 STATE_VERSION = 3
 
 # Lock: how long to wait for another XBulk working on the same run, and after
@@ -63,6 +66,11 @@ STATE_VERSION = 3
 # advance takes seconds; writing the inputs of a big sweep, less than a minute)
 LOCK_WAIT = 300          # s
 LOCK_STALE = 900         # s
+# A task must never give up while the lock is legitimately held (it may be
+# the last task: nobody else would move the run forward): it waits longer than
+# a stale lock lives, so a lock left by a dead process is removed first.
+# Used by cli.py for "XBulk advance".
+JOB_LOCK_WAIT = LOCK_STALE + 60     # s
 
 
 class BusyError(RuntimeError):
@@ -252,6 +260,9 @@ def advance(config, *, from_job=False, dry_run=False, run=subprocess.run, lock_w
                 "keep_tmp, max_extra, verification and recheck may change.)")
         elif not from_job:
             copy_input(config)
+        if not from_job:
+            # "XBulk run": the user has seen the problem, this run tries again
+            (folder / ERROR_FILE).unlink(missing_ok=True)
 
         if state["stop_reason"]:
             if from_job:
@@ -344,6 +355,9 @@ def _collect(config, state, calcs):
     for calc in calcs:
         folder = phase_dir(config, calc["phase"])
         output = folder / f"{calc['name']}.pwo"
+        # the marker holds pw.x's exit code (slurm.job_script): kept in the
+        # state, and explained among the problems of a failed run
+        calc["exit_code"] = _exit_code(_marker(config, calc))
         _marker(config, calc).unlink(missing_ok=True)
         if not output.exists():
             calc.update(status="failed", problems=["no output: the task ended before pw.x "
@@ -375,10 +389,34 @@ def _collect(config, state, calcs):
                      describe(calc), calc["restarts"], config.max_restarts)
         else:
             problems = list(out.problems)
+            if calc["exit_code"]:
+                problems.append(exit_meaning(calc["exit_code"]))
             if out.time_limit:
                 problems.append(f"max_restarts ({config.max_restarts}) reached")
             calc.update(status="failed", problems=problems)
             log.error("%s %s: failed: %s", calc["phase"], describe(calc), "; ".join(problems))
+
+
+def _exit_code(marker):
+    """The integer in <name>.end, or None (no marker: the task died; or not a number)."""
+    try:
+        return int(marker.read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def exit_meaning(code):
+    """pw.x's exit code in words, for the problems of a failed calculation.
+    Above 128 the process was killed by signal (code - 128): 9 (137) is
+    SIGKILL, sent e.g. when the memory limit of the job is exceeded; 11 a
+    segmentation fault; 15 SIGTERM (the job cancelled or out of time).
+    Used by _collect."""
+    signals = {6: "aborted (SIGABRT)", 9: "killed (SIGKILL: out of memory?)",
+               11: "segmentation fault (SIGSEGV)", 15: "terminated (SIGTERM: cancelled "
+               "or out of time?)"}
+    if code > 128:
+        return f"pw.x exit code {code}: {signals.get(code - 128, f'killed by signal {code - 128}')}"
+    return f"pw.x exit code {code}"
 
 
 def _clean_scratch(config, calc):
@@ -464,6 +502,29 @@ def stop(config, run=subprocess.run):
         return f"cancelled {len(submitted)} calculation(s)"
 
 
+# ------------------------------------------------------------------ errors
+
+def record_error(folder, message):
+    """Write <run>/error.json: when, who (the SLURM task), what. Called by
+    cli.py when "XBulk advance" run by a job fails: nobody is watching that
+    terminal, so the failure must be visible in "XBulk status". A file of its
+    own, written atomically without the lock: the failure may be that the lock
+    could not be taken. "XBulk run" removes it (advance)."""
+    path = Path(folder) / ERROR_FILE
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps({"when": now(), "who": who(), "message": message}, indent=1))
+    os.replace(temporary, path)
+
+
+def read_error(folder):
+    """The content of error.json, or None. Used by status_text and run_summary."""
+    path = Path(folder) / ERROR_FILE
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
 # ------------------------------------------------------------------ status
 
 def run_summary(folder):
@@ -477,7 +538,9 @@ def run_summary(folder):
         count[calc["status"]] = count.get(calc["status"], 0) + 1
     tasks = " ".join(f"{k} {count[k]}" for k in ("submitted", "pending", "done", "failed")
                      if k in count)
-    if state["stop_reason"]:
+    if read_error(folder):
+        where = f"ERROR ({state['phase']})"
+    elif state["stop_reason"]:
         where = f"STOPPED ({state['phase']})"
     else:
         where = state["phase"]
@@ -501,6 +564,10 @@ def status_text(config, run=subprocess.run, log_lines=10):
         lines.append(f"chosen k-points: {'x'.join(str(n) for n in chosen['kpoints'])}")
     if state["stop_reason"]:
         lines.append(f"STOPPED: {state['stop_reason']}")
+    error = read_error(folder)
+    if error:
+        lines.append(f"PROBLEM: XBulk advance failed in a job ({error['who']}, {error['when']}): "
+                     f"{error['message']} (XBulk run {config.source.name} to retry)")
     for r in state.get("rechecks", []):
         lines.append(f"recheck {r['where']} (pass {r['pass']}): volume {r['volume_change_percent']:.2f} %, "
                      f"k-spacing {r['spacing_change_percent']:.2f} % -> pass {r['new_pass']} at the "
@@ -530,6 +597,13 @@ def status_text(config, run=subprocess.run, log_lines=10):
         live = job_states(sorted({c["job"].split("_")[0] for c in submitted}), run)
     except Exception as error:                     # sacct missing or slow: still show the rest
         live, lines = {}, lines + [f"(SLURM state not available: {error})"]
+    # Stalled: every submitted task has ended for SLURM, but the run has not
+    # moved on (the advance of the last task failed, or tasks died without
+    # their marker). Only "XBulk run" (or the watchdog job) moves it now.
+    if (submitted and not state["stop_reason"] and live
+            and all(is_finished(live.get(c["job"], "PENDING")) for c in submitted)):
+        lines.insert(2, f"STALLED: every task of {state['phase']} has ended but the run has "
+                        f"not moved on: XBulk run {config.source.name} to move it forward")
     for phase in phases.phase_list(config):
         calcs = phase_calculations(state, phase)
         if not calcs:

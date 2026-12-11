@@ -53,7 +53,8 @@ def test_files_of_a_run(make_yaml, cluster, config_of):
     script = (config.run_folder / "jobs" / "001_cutoff.sh").read_text()
     assert "#SBATCH --account=ABC" in script and "-m XBulk advance" in script
     # the jobs advance the run folder, where the copy of the YAML is
-    assert script.rstrip().endswith(f"-m XBulk advance {config.run_folder}")
+    # the last command is advance, and the task ends with its exit code
+    assert f"-m XBulk advance {config.run_folder}\n" in script and script.rstrip().endswith("exit $?")
     assert (config.run_folder / "input.yaml").read_text() == config.source.read_text()
     # every name the job will run has its input: names contain dots (a_4.0800),
     # which once made the inputs be written as "..._a_4.pwi"

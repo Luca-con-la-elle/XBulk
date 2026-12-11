@@ -19,6 +19,12 @@ What every command does is appended to <run folder>/xbulk.log.
 A mistake of the user (config.ConfigError: YAML, cluster section; a SLURM
 command that fails; a run locked too long) gives a short message and exit
 code 1; anything else is a bug, and shows the full Python traceback.
+
+"XBulk advance", run by a job, has nobody watching it: when it fails, the
+failure is also written to <run folder>/error.json (orchestrator.record_error,
+shown by "XBulk status"), and the exit code is not 0, so SLURM marks the task
+FAILED (an e-mail with mail-type: FAIL). Exit code 3: this advance stopped
+the run (a failed calculation, a sweep that does not converge, ...).
 Also callable as "python -m XBulk ..." (__main__.py).
 """
 
@@ -29,8 +35,9 @@ import sys
 from pathlib import Path
 
 from .config import ConfigError, load_config
-from .orchestrator import (INPUT_FILE, LOG_FILE, STATE_FILE, BusyError, advance, load_state,
-                           register, registered_runs, run_summary, status_text, stop, who)
+from .orchestrator import (INPUT_FILE, JOB_LOCK_WAIT, LOCK_WAIT, LOG_FILE, STATE_FILE, BusyError,
+                           advance, load_state, record_error, register, registered_runs,
+                           run_summary, status_text, stop, who)
 from .results import results_folder, summary_text, write_results
 from .slurm import SlurmError
 
@@ -38,6 +45,9 @@ log = logging.getLogger("XBulk")
 
 # Errors that are not bugs: short message, exit code 1
 USER_ERRORS = (ConfigError, SlurmError, BusyError, FileNotFoundError)
+
+# Exit code of "XBulk advance" when it has just stopped the run (see above)
+STOPPED_BY_ADVANCE = 3
 
 
 def setup_logging(folder, echo):
@@ -130,6 +140,18 @@ def _status_all():
     return "\n".join([header] + [run_summary(Path(folder)) for folder in runs])
 
 
+def _record(target, error):
+    """error.json in the run folder of "XBulk advance <target>" (a folder, or
+    its input.yaml). Best effort: if even that fails, the SLURM log of the task
+    still has the message. Used by main."""
+    folder = Path(target).expanduser().resolve()
+    folder = folder.parent if folder.is_file() else folder
+    try:
+        record_error(folder, f"{type(error).__name__}: {error}")
+    except OSError:
+        pass
+
+
 def main(argv=None, run=subprocess.run):
     """Entry point of the command. argv: the arguments (default: the command
     line); run: subprocess.run, or a fake SLURM in tests/test_cli.py.
@@ -162,12 +184,17 @@ def main(argv=None, run=subprocess.run):
             return 0
 
         setup_logging(config.run_folder, echo=args.command != "advance")
+        from_job = args.command == "advance"
+        before = load_state(config.run_folder)
         try:
             if args.command == "stop":
                 message = stop(config, run)
             else:
-                message = advance(config, from_job=args.command == "advance",
-                                  dry_run=getattr(args, "dry_run", False), run=run)
+                # a task waits for the lock longer than a stale lock lives:
+                # it may be the last one, nobody else would move the run on
+                message = advance(config, from_job=from_job,
+                                  dry_run=getattr(args, "dry_run", False), run=run,
+                                  lock_wait=JOB_LOCK_WAIT if from_job else LOCK_WAIT)
                 if args.command == "run" and not args.dry_run:
                     register(config)
         except Exception:
@@ -175,7 +202,19 @@ def main(argv=None, run=subprocess.run):
             log.exception("XBulk %s failed", args.command)
             raise
         print(message)
+        after = load_state(config.run_folder)
+        if (from_job and after and after["stop_reason"]
+                and not (before and before["stop_reason"])):
+            return STOPPED_BY_ADVANCE              # the task fails: SLURM can send a mail
         return 0
     except USER_ERRORS as error:
+        if args.command == "advance":
+            _record(args.yaml, error)
         print(f"XBulk: error: {error}", file=sys.stderr)
         return 1
+    except Exception as error:
+        # a bug: recorded for "XBulk status" too when no one is watching (a job),
+        # then the full traceback
+        if args.command == "advance":
+            _record(args.yaml, error)
+        raise

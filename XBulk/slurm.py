@@ -20,6 +20,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 
 from .sbatch_keys import format_option
 
@@ -32,11 +33,27 @@ FINISHED_STATES = {"COMPLETED", "FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL",
 # (CLAUDE.md, "Cluster"), even if the scheduler is slow.
 TIMEOUT = 60
 
+# sbatch is tried again after these pauses (s) when the error is TRANSIENT (the
+# controller busy or unreachable for a moment): from a job, a lost sbatch
+# would leave the run stalled (PLAN.md, section 1). At most ~40 s more.
+RETRY_PAUSES = (10, 30)
+
+# Words of SLURM errors that go away by themselves (stderr of sbatch); any
+# other error (a refused option, an unknown account) is final at once.
+TRANSIENT = ("socket timed out", "resource temporarily unavailable",
+             "unable to contact slurm controller", "connection refused",
+             "slurm_persist_conn", "transport endpoint", "try again")
+
 
 class SlurmError(RuntimeError):
     """A SLURM command failed (sbatch refused the job, sacct not found, ...).
     Not a mistake in the YAML (that is config.ConfigError): the message
-    contains what SLURM printed."""
+    contains what SLURM printed. transient: True if trying again later may
+    work (timeout, controller busy); used by submit_job."""
+
+    def __init__(self, message, transient=False):
+        super().__init__(message)
+        self.transient = transient
 
 
 def _call(command, run):
@@ -51,9 +68,12 @@ def _call(command, run):
     except FileNotFoundError:
         raise SlurmError(f"{command[0]} not found: is this a SLURM machine?") from None
     except subprocess.TimeoutExpired:
-        raise SlurmError(f"{command[0]} did not answer within {TIMEOUT} s") from None
+        raise SlurmError(f"{command[0]} did not answer within {TIMEOUT} s",
+                         transient=True) from None
     if result.returncode != 0:
-        raise SlurmError(f"{' '.join(command)} failed: {result.stderr.strip()}")
+        error = result.stderr.strip()
+        raise SlurmError(f"{' '.join(command)} failed: {error}",
+                         transient=any(word in error.lower() for word in TRANSIENT))
     return result.stdout
 
 
@@ -123,6 +143,11 @@ def job_script(cluster, *, job_name, workdir, names, config_path, log_dir, kind=
         "# Same python (and libraries) as the XBulk that submitted this job.",
         f"LD_LIBRARY_PATH={q(library_path)} {q(str(python))} -m XBulk advance "
         f"{q(str(config_path))}",
+        "# The task ends with the exit code of advance: 0 normally, not 0 if XBulk",
+        "# failed or stopped the run. SLURM then marks the task FAILED, and with",
+        "# cluster.sbatch mail-type: FAIL you get an e-mail. A failed pw.x does not",
+        "# count: advance reads its output and decides (restart, stop, ...).",
+        "exit $?",
         "",
     ]
     return "\n".join(lines)
@@ -130,14 +155,25 @@ def job_script(cluster, *, job_name, workdir, names, config_path, log_dir, kind=
 
 # --------------------------------------------------------- SLURM commands
 
-def submit_job(script, n_tasks, run=subprocess.run):
+def submit_job(script, n_tasks, run=subprocess.run, sleep=time.sleep):
     """Submit a job array of n_tasks tasks (0 ... n_tasks - 1) and return its id.
 
     --parsable makes sbatch print only "<id>" (or "<id>;<cluster>").
+    A transient error (SlurmError.transient) is tried again after each pause
+    of RETRY_PAUSES; any other error, or the last one, is raised. sleep:
+    time.sleep, or a fake in the tests.
     """
     if n_tasks < 1:
         raise ValueError("n_tasks must be at least 1")
-    output = _call(["sbatch", "--parsable", f"--array=0-{n_tasks - 1}", str(script)], run)
+    command = ["sbatch", "--parsable", f"--array=0-{n_tasks - 1}", str(script)]
+    for pause in RETRY_PAUSES + (None,):
+        try:
+            output = _call(command, run)
+            break
+        except SlurmError as error:
+            if not error.transient or pause is None:
+                raise
+            sleep(pause)
     job_id = output.strip().split(";")[0]
     if not job_id.isdigit():
         raise SlurmError(f"sbatch gave no job id: {output!r}")

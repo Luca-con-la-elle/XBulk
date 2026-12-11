@@ -137,8 +137,49 @@ def test_submit():
     (FakeRun(error=subprocess.TimeoutExpired("sbatch", 60)), "did not answer"),
 ])
 def test_submit_errors(run, message):
+    pauses = []
     with pytest.raises(SlurmError, match=message):
-        submit_job("x.sh", 2, run=run)
+        submit_job("x.sh", 2, run=run, sleep=pauses.append)
+    # a timeout is transient: tried 3 times (after 10 and 30 s); the others once
+    assert len(run.commands) == (3 if "did not answer" in message else 1)
+
+
+class Sequence(FakeRun):
+    """A fake run that gives one answer per call, from a list of
+    (returncode, stdout, stderr)."""
+
+    def __init__(self, answers):
+        super().__init__()
+        self.answers = list(answers)
+
+    def __call__(self, command, **kwargs):
+        self.commands.append(command)
+        code, out, err = self.answers.pop(0)
+        return subprocess.CompletedProcess(command, code, out, err)
+
+
+def test_submit_tries_again_after_transient_errors():
+    """The controller busy for a moment: sbatch is tried again after 10 and
+    30 s (slurm.RETRY_PAUSES), and the job id of the attempt that works is used."""
+    run = Sequence([(1, "", "sbatch: error: Socket timed out on send/recv operation"),
+                    (1, "", "Unable to contact slurm controller (connect failure)"),
+                    (0, "4242\n", "")])
+    pauses = []
+    assert submit_job("x.sh", 1, run=run, sleep=pauses.append) == "4242"
+    assert pauses == [10, 30] and len(run.commands) == 3
+
+
+def test_submit_does_not_retry_real_errors():
+    run = Sequence([(1, "", "Invalid account or account/partition combination")])
+    with pytest.raises(SlurmError, match="Invalid account") as error:
+        submit_job("x.sh", 1, run=run, sleep=lambda s: None)
+    assert not error.value.transient and len(run.commands) == 1
+
+
+def test_script_ends_with_the_code_of_advance():
+    """The task fails in SLURM (mail-type FAIL) only if advance fails."""
+    lines = script().rstrip().splitlines()
+    assert lines[-1] == "exit $?" and "XBulk advance" in lines[-6]
 
 
 # ------------------------------------------------------------------ job_states
