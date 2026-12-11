@@ -21,8 +21,10 @@ Checks (each returns a message describing the first problem, or None):
   threads, GPUs). It needs arithmetic, so it is code, not database.
 Plus format_option(name, value): the "#SBATCH ..." line of an option.
 
-Used by config._cluster (planned: step 3 of the SLURM plan) and slurm.job_script
-(planned); parse_time also by config.walltime_seconds.
+Used by config._cluster (check_option on each option of cluster.sbatch and
+cluster.sbatch_by_kind; check_options and check_launch on the options of each
+kind) and slurm.job_script (format_option, planned); parse_time also by
+config.walltime_seconds.
 """
 
 import difflib
@@ -274,7 +276,7 @@ def check_option(name, value):
     """Return None if sbatch accepts "--name=value" (as far as the man page
     says), else a short message. name: the long name without "--", as written
     in the YAML; value: as read from YAML. Used by check_options and
-    config._cluster (planned)."""
+    config._sbatch_options."""
     problem = _name_problem(name)
     if problem:
         return problem
@@ -298,7 +300,7 @@ def check_options(options):
     about the first problem. options: {name: value}, e.g. cluster.sbatch merged
     with the override of one kind of calculation. First every option alone,
     then the relations of the database (rules.check_relations), compared on the
-    normalized values and shown as written. Used by config._cluster (planned)."""
+    normalized values and shown as written. Used by config._cluster."""
     for name, value in options.items():
         problem = check_option(name, value)
         if problem:
@@ -415,7 +417,7 @@ def check_launch(options, setup, pw_command):
        cpus-per-task (each MPI process has cpus-per-task CPUs);
     5. tasks per node >= GPUs per node (pw.x uses one GPU per MPI process:
        more GPUs than processes would stay idle).
-    Used by config._cluster (planned).
+    Used by config._cluster.
     """
     normalized = normalize(options)
     numbers = _launch_numbers(pw_command) if pw_command else None

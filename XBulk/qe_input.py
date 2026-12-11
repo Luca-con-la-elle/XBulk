@@ -141,19 +141,22 @@ def check_config(config):
     Called by config.load_config. The cutoff is the first of the sweep: no
     relation depends on its value (ecutrho / ecutwfc = dual is the same for all).
 
-    Also checks max_seconds against the time limit of the SLURM job
-    (cluster.sbatch.time, if given): pw.x must stop by itself, and write its
+    Also checks max_seconds against the time limit of the SLURM jobs of each
+    kind (cluster.sbatch.time, or the one of cluster.sbatch_by_kind, if
+    given: Cluster.time_seconds): pw.x must stop by itself, and write its
     restart files, before SLURM kills the job; otherwise the orchestrator
     cannot restart it (PLAN.md, section 1). TIME_MARGIN seconds are kept free.
     """
-    limit = config.cluster.time_seconds
     for calculation in CALCULATIONS:
+        # the time limit of this kind (cluster.sbatch_by_kind may change it)
+        limit = config.cluster.time_seconds(calculation)
         settings = _settings(config, config.ecutwfc.start, calculation, config.prefix)
         max_seconds = settings["control"].get("max_seconds")
         if limit is not None and max_seconds is not None and max_seconds > limit - TIME_MARGIN:
             raise ConfigError(
-                f"max_seconds = {max_seconds:g} s must be at most cluster.sbatch.time "
-                f"({limit} s) minus {TIME_MARGIN} s, so that pw.x stops cleanly and can be "
+                f"max_seconds = {max_seconds:g} s must be at most the time of the "
+                f"{calculation} jobs ({limit} s, cluster.sbatch or sbatch_by_kind) minus "
+                f"{TIME_MARGIN} s, so that pw.x stops cleanly and can be "
                 f"restarted: lower max_seconds (qe_overrides.control) or raise the time")
 
 

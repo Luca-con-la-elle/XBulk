@@ -7,7 +7,9 @@ How the modules work together (PLAN.md, section 6; README.md for the user):
       -> config.py      load_config: reads and checks the YAML -> Config
                         (pw.x settings checked by pw_keys.py against data/pw_input.yaml,
                         through qe_input.check_config; relations between keys
-                        evaluated by rules.py)
+                        evaluated by rules.py; sbatch options of the cluster
+                        section checked by sbatch_keys.py against
+                        data/sbatch_options.yaml, also against pw_command)
       -> orchestrator   advance: lock, state.json, copy of the input, then one step:
                         collect the ended calculations, decide, submit
            -> parser.py      read_output: energy (eV), pressure (kbar), volume,

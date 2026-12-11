@@ -29,7 +29,7 @@ import yaml
 from ase.data import chemical_symbols
 
 from .pw_keys import check_entry
-from .sbatch_keys import parse_time
+from .sbatch_keys import check_launch, check_option, check_options, parse_time
 
 # ------------------------------------------------------------------- constants
 
@@ -82,10 +82,12 @@ DEFAULT_SPIN = "noncollinear"       # used by load_config when "spin" is not giv
 # or Cartesian coordinates in Angstrom (converted by structure.build_atoms).
 POSITION_KEYS = {"positions_crystal": "crystal", "positions_angstrom": "angstrom"}
 
-# SLURM options that XBulk writes itself in every job script (slurm.job_script)
-# or on the sbatch command line (slurm.submit_job): not allowed in cluster.sbatch.
-SBATCH_RESERVED = {"job-name", "output", "error", "array", "parsable", "chdir", "wrap",
-                   "dependency"}
+# XBulk's kinds of calculation (the keys of qe_input.PW_CALCULATION; a test
+# checks that the two agree). Defined here, not imported from qe_input, which
+# imports this module: cluster.sbatch_by_kind is keyed by them (_cluster).
+# The sbatch options XBulk writes itself, or does not allow, are the
+# "reserved" ones of data/sbatch_options.yaml (sbatch_keys.RESERVED).
+KINDS = ("scf", "relax", "vc-relax", "vc-relax-shape")
 
 # The old, flat keys of the cluster section (before slurm.py), with where they go now
 OLD_CLUSTER_KEYS = {"partition": "sbatch.partition", "nodes": "sbatch.nodes",
@@ -206,28 +208,44 @@ class Cluster:
     sbatch: dict = None            # option (long name, no "--") -> value, e.g. {"time": "02:00:00"}
     setup: tuple = ()              # shell lines run before pw.x (modules, exports)
     pw_command: str | None = None  # e.g. "mpirun -np $SLURM_NTASKS pw.x -nk 1" (no -input, no >)
+    by_kind: dict = None           # kind (KINDS) -> options that replace those of sbatch
+                                   # for that kind, e.g. {"vc-relax": {"time": "06:00:00"}}
 
     def __post_init__(self):
         # a dict cannot be a default value of a dataclass field (it would be
         # shared by every Cluster): None becomes a new empty dict here.
         # object.__setattr__ is needed because the dataclass is frozen.
-        if self.sbatch is None:
-            object.__setattr__(self, "sbatch", {})
+        for field in ("sbatch", "by_kind"):
+            if getattr(self, field) is None:
+                object.__setattr__(self, field, {})
 
-    @property
-    def time_seconds(self):
-        """The time limit of a job (sbatch "time") in seconds, or None if not
-        given. Used by qe_input.check_config (max_seconds must be shorter)."""
-        if "time" not in self.sbatch:
+    def options(self, kind=None):
+        """The sbatch options of a job of this kind: sbatch, with the entries
+        of by_kind[kind] in place of the same ones (kind None: sbatch alone).
+        {**a, **b} is a new dict with a's entries, then b's (b wins).
+        Used by _cluster (checks), time_seconds, slurm.job_script (planned)."""
+        return {**self.sbatch, **self.by_kind.get(kind, {})}
+
+    def time_seconds(self, kind=None):
+        """The time limit (sbatch "time") of a job of this kind, in seconds, or
+        None if not given. Used by qe_input.check_config (max_seconds must be
+        shorter)."""
+        options = self.options(kind)
+        if "time" not in options:
             return None
-        return walltime_seconds(self.sbatch["time"])
+        return walltime_seconds(options["time"])
 
     def missing_for_submit(self):
         """What must still be given before submitting a job: [] if nothing.
+        Every kind needs a time limit (in sbatch, or in its sbatch_by_kind).
         Used by orchestrator._submit before calling slurm.submit_job."""
         missing = []
-        if "time" not in self.sbatch:
+        without = [kind for kind in KINDS if "time" not in self.options(kind)]
+        if len(without) == len(KINDS):
             missing.append("cluster.sbatch.time")
+        elif without:
+            missing.append(f"cluster.sbatch.time (or a time in sbatch_by_kind for "
+                           f"{', '.join(without)})")
         if not self.pw_command:
             missing.append("cluster.pw_command")
         return missing
@@ -517,12 +535,30 @@ def _lines(value, name):
     return tuple(value)
 
 
+def _sbatch_options(value, name):
+    """One set of sbatch options (cluster.sbatch, or one kind of
+    cluster.sbatch_by_kind) -> dict, each option checked alone against
+    data/sbatch_options.yaml (sbatch_keys.check_option: name, type, value).
+    Empty entries count as not given. Used by _cluster."""
+    options = _mapping(value if value is not None else {}, name,
+                       optional=tuple(value or ()))
+    for key, entry in options.items():
+        problem = check_option(key, entry)
+        if problem:
+            raise ConfigError(f"{name}.{key}: {problem}")
+    return dict(options)
+
+
 def _cluster(data):
     """Check the "cluster" section and return a Cluster.
 
-    Only the shape is checked here (types, names, time format); whether
-    everything needed to submit is there is Cluster.missing_for_submit, so
-    that a YAML without cluster details can still be used to write inputs.
+    1. each option alone (_sbatch_options), in sbatch and in sbatch_by_kind;
+    2. for every kind of calculation, the options of its jobs together
+       (Cluster.options): the relations of the database
+       (sbatch_keys.check_options), then the agreement with pw_command and
+       setup (sbatch_keys.check_launch: MPI processes, pools, threads, GPUs).
+    Whether everything needed to submit is there is Cluster.missing_for_submit,
+    so that a YAML without cluster details can still be used to write inputs.
     The result goes to slurm.job_script, called by orchestrator._submit.
     """
     if not isinstance(data, dict):
@@ -535,23 +571,15 @@ def _cluster(data):
                           "see input_template.yaml")
     # No python settings: the job scripts call the same python that runs XBulk
     # (slurm.job_script), so the virtual environment is never activated by hand
-    data = _mapping(data, "cluster", optional=("sbatch", "setup", "pw_command"))
+    data = _mapping(data, "cluster",
+                    optional=("sbatch", "sbatch_by_kind", "setup", "pw_command"))
 
-    sbatch = _mapping(data.get("sbatch", {}), "cluster.sbatch",
-                      optional=tuple(data.get("sbatch") or ()))
-    for key, value in sbatch.items():
-        name = f"cluster.sbatch.{key}"
-        # long option names only: "account", "ntasks-per-node" (letters, digits, -)
-        if not isinstance(key, str) or not re.fullmatch(r"[a-z][a-z0-9-]*[a-z0-9]", key):
-            raise ConfigError(f"{name}: use the long SLURM name without '--', with '-' "
-                              "between words (e.g. account, not A; ntasks-per-node, not "
-                              "ntasks_per_node)")
-        if key in SBATCH_RESERVED:
-            raise ConfigError(f"{name}: XBulk sets this itself")
-        if isinstance(value, bool) or not isinstance(value, (str, int)):
-            raise ConfigError(f"{name}: expected a text or an integer, got {value!r}")
-    if "time" in sbatch:
-        walltime_seconds(sbatch["time"])               # raises if the format is wrong
+    # 1. Each option alone
+    sbatch = _sbatch_options(data.get("sbatch"), "cluster.sbatch")
+    kinds = _mapping(data.get("sbatch_by_kind", {}), "cluster.sbatch_by_kind",
+                     optional=KINDS)
+    by_kind = {kind: _sbatch_options(options, f"cluster.sbatch_by_kind.{kind}")
+               for kind, options in kinds.items()}
 
     command = data.get("pw_command")
     if command is not None:
@@ -562,9 +590,22 @@ def _cluster(data):
         if re.search(r"(^|\s)-(i|in|inp|input)(\s|$)|[<>]", command):
             raise ConfigError("cluster.pw_command: leave out -input and the redirections "
                               "(< >): XBulk adds them for each calculation")
+    cluster = Cluster(sbatch=sbatch, setup=_lines(data.get("setup"), "cluster.setup"),
+                      pw_command=command, by_kind=by_kind)
 
-    return Cluster(sbatch=dict(sbatch), setup=_lines(data.get("setup"), "cluster.setup"),
-                   pw_command=command)
+    # 2. The options of each kind together. Kinds without an override have the
+    #    same options as sbatch alone: checked once, as "cluster.sbatch".
+    for kind in [None] + [k for k in KINDS if k in by_kind]:
+        where = "cluster.sbatch" if kind is None else \
+            f"cluster.sbatch + sbatch_by_kind.{kind}"
+        options = cluster.options(kind)
+        problem = check_options(options)
+        if problem:
+            raise ConfigError(f"{where}: {problem}")
+        problem = check_launch(options, cluster.setup, command)
+        if problem:
+            raise ConfigError(f"{where}, setup and pw_command: {problem}")
+    return cluster
 
 
 def _verification(data):
