@@ -8,6 +8,8 @@
                                         ends; this is for a new plot layout)
     XBulk stop run.yaml                 stop a run: cancel its calculations in SLURM
     XBulk advance <run folder>          used by the job scripts (slurm.job_script)
+    XBulk advance --watchdog ID <run folder>   used by the watchdog of job array ID
+                                        (slurm.watchdog_script)
 
 Every "run.yaml" may also be the run folder (<run_dir>/<prefix>/), or the copy
 <run folder>/input.yaml that XBulk keeps there (resolve).
@@ -128,6 +130,8 @@ def parse_arguments(argv):
     # used by the job scripts: without help= it is not listed by "XBulk --help"
     step = commands.add_parser("advance")
     step.add_argument("yaml", type=Path)
+    # the job array whose watchdog is calling (orchestrator.advance, watchdog=)
+    step.add_argument("--watchdog", default=None, help=argparse.SUPPRESS)
     return parser.parse_args(argv)
 
 
@@ -192,9 +196,10 @@ def main(argv=None, run=subprocess.run):
             else:
                 # a task waits for the lock longer than a stale lock lives:
                 # it may be the last one, nobody else would move the run on
-                message = advance(config, from_job=from_job,
-                                  dry_run=getattr(args, "dry_run", False), run=run,
-                                  lock_wait=JOB_LOCK_WAIT if from_job else LOCK_WAIT)
+                watchdog = getattr(args, "watchdog", None)
+                message = advance(config, from_job=from_job and watchdog is None,
+                                  watchdog=watchdog, dry_run=getattr(args, "dry_run", False),
+                                  run=run, lock_wait=JOB_LOCK_WAIT if from_job else LOCK_WAIT)
                 if args.command == "run" and not args.dry_run:
                     register(config)
         except Exception:

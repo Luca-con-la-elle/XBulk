@@ -9,8 +9,15 @@ job is needed, and nothing heavy runs on the login node.
 Every function that calls a SLURM command takes run=subprocess.run: the tests
 pass a fake one, so SLURM is never needed to run pytest.
 
-Who uses this module: orchestrator.py: job_script, submit_job,
-job_states, cancel_jobs, is_finished. The cluster settings come from
+Each job array also gets a WATCHDOG job (watchdog_script, submit_watchdog):
+a tiny job that SLURM starts only when the whole array has ended
+(--dependency=afterany), whatever happened to its tasks. It runs "XBulk
+advance --watchdog <array id>": if no task moved the run forward (the last one
+died at the walltime, its advance failed, ...), the watchdog does. In the
+normal case the last task cancels it, so it never runs.
+
+Who uses this module: orchestrator.py: job_script, watchdog_script,
+submit_job, submit_watchdog, job_states, cancel_jobs, is_finished. The cluster settings come from
 config.Cluster (checked by config._cluster against data/sbatch_options.yaml);
 each "#SBATCH" line is written by sbatch_keys.format_option.
 """
@@ -153,19 +160,47 @@ def job_script(cluster, *, job_name, workdir, names, config_path, log_dir, kind=
     return "\n".join(lines)
 
 
+def watchdog_script(cluster, *, job_name, array_id, config_path, log_dir,
+                    python=sys.executable, library_path=None):
+    """Text of the watchdog script of one job array (see the module docstring).
+
+    cluster:     config.Cluster; its watchdog_options() are written as #SBATCH
+                 lines (queue and mail options of cluster.sbatch, 10 minutes,
+                 1 task, 1 CPU, cluster.watchdog)
+    array_id:    the job array it watches (passed to advance --watchdog)
+    config_path, log_dir, python, library_path: as in job_script.
+    No setup lines and no pw.x: only "XBulk advance", with the same python.
+    It ends with the exit code of advance: not 0 if it failed or stopped the
+    run (a mail with mail-type FAIL). Used by orchestrator._submit_watchdog.
+    """
+    if library_path is None:
+        library_path = os.environ.get("LD_LIBRARY_PATH", "")
+    q = shlex.quote
+    options = [format_option(k, v) for k, v in cluster.watchdog_options().items()]
+    return "\n".join([
+        "#!/bin/bash",
+        f"#SBATCH --job-name={job_name}",
+        f"#SBATCH --output={log_dir}/%x-%j.out",
+        f"#SBATCH --error={log_dir}/%x-%j.err",
+        *[line for line in options if line is not None],
+        "",
+        f"# Written by XBulk (slurm.watchdog_script). Starts when job array {array_id}",
+        "# has ended (sbatch --dependency=afterany): if no task moved the run forward,",
+        "# this does. Normally the last task cancels it before it starts.",
+        f"LD_LIBRARY_PATH={q(library_path)} {q(str(python))} -m XBulk advance "
+        f"--watchdog {array_id} {q(str(config_path))}",
+        "exit $?",
+        "",
+    ])
+
+
 # --------------------------------------------------------- SLURM commands
 
-def submit_job(script, n_tasks, run=subprocess.run, sleep=time.sleep):
-    """Submit a job array of n_tasks tasks (0 ... n_tasks - 1) and return its id.
-
-    --parsable makes sbatch print only "<id>" (or "<id>;<cluster>").
-    A transient error (SlurmError.transient) is tried again after each pause
-    of RETRY_PAUSES; any other error, or the last one, is raised. sleep:
-    time.sleep, or a fake in the tests.
-    """
-    if n_tasks < 1:
-        raise ValueError("n_tasks must be at least 1")
-    command = ["sbatch", "--parsable", f"--array=0-{n_tasks - 1}", str(script)]
+def _sbatch(command, run, sleep):
+    """Run an sbatch command and return the job id. A transient error
+    (SlurmError.transient) is tried again after each pause of RETRY_PAUSES;
+    any other error, or the last one, is raised. --parsable makes sbatch print
+    only "<id>" (or "<id>;<cluster>"). Used by submit_job, submit_watchdog."""
     for pause in RETRY_PAUSES + (None,):
         try:
             output = _call(command, run)
@@ -178,6 +213,23 @@ def submit_job(script, n_tasks, run=subprocess.run, sleep=time.sleep):
     if not job_id.isdigit():
         raise SlurmError(f"sbatch gave no job id: {output!r}")
     return job_id
+
+
+def submit_job(script, n_tasks, run=subprocess.run, sleep=time.sleep):
+    """Submit a job array of n_tasks tasks (0 ... n_tasks - 1) and return its id.
+    sleep: time.sleep, or a fake in the tests (pauses between attempts)."""
+    if n_tasks < 1:
+        raise ValueError("n_tasks must be at least 1")
+    return _sbatch(["sbatch", "--parsable", f"--array=0-{n_tasks - 1}", str(script)], run, sleep)
+
+
+def submit_watchdog(script, array_id, run=subprocess.run, sleep=time.sleep):
+    """Submit the watchdog of job array array_id and return its id.
+    --dependency=afterany: it starts when every task of the array has ended,
+    in any state; --kill-on-invalid-dep=yes: if the array is gone (e.g.
+    cancelled by XBulk stop) the watchdog is removed instead of waiting forever."""
+    return _sbatch(["sbatch", "--parsable", f"--dependency=afterany:{array_id}",
+                    "--kill-on-invalid-dep=yes", str(script)], run, sleep)
 
 
 def _expand(task_list):

@@ -68,7 +68,8 @@ def test_job_scripts(tmp_path):
     from examples.write_test_input import parse_arguments, write_inputs
     written = write_inputs(parse_arguments([str(EXAMPLES / "Au_hex.yaml"),
                                             "--outdir", str(tmp_path)]))
-    scripts = sorted(p.name for p in written if p.suffix == ".sh")
+    scripts = sorted(p.name for p in written if p.suffix == ".sh" and "watchdog" not in p.name)
+    assert (tmp_path / "jobs" / "3_vc-relax_watchdog.sh").exists()
     assert scripts == ["1_cutoff.sh", "2_kpoints.sh", "3_vc-relax.sh", "4_eos.sh",
                        "5_verify.sh", "6_final.sh"]
     jobs = tmp_path / "jobs"

@@ -148,7 +148,10 @@ def fake_output(model, inp, reference, offset=(0.0, 0.0), kind="ok"):
 class FakeCluster:
     """Stands in for subprocess.run (SLURM) and for the compute nodes.
 
-    sbatch: a new job id (1000, 1001, ...), all tasks PENDING.
+    sbatch: a new job id (1000, 1001, ...), all tasks PENDING. A watchdog
+            (--dependency=afterany:<array>, no --array) is one PENDING job,
+            remembered in self.watchdogs; run_watchdogs starts it when its
+            array has ended.
     sacct:  the state of every task of the asked jobs.
     scancel: tasks CANCELLED.
     finish(): what one task does on a node: write the output (fake pw.x on the
@@ -164,6 +167,8 @@ class FakeCluster:
         self.model = Model()
         self.inputs = []               # every input "run", as read by read_input
         self.refuse_sbatch = 0         # the next N sbatch fail (e.g. from a compute node)
+        self.watchdogs = {}            # watchdog job id -> the array it waits for
+        self.arrays = 0                # job arrays accepted by sbatch
 
     def __call__(self, command, **kwargs):
         self.commands.append(command)
@@ -173,13 +178,22 @@ class FakeCluster:
             return subprocess.CompletedProcess(command, 1, "", "sbatch: error: Batch job "
                                                "submission failed: Access denied")
         if command[0] == "sbatch":
-            n = int(re.search(r"--array=0-(\d+)", " ".join(command))[1]) + 1
+            array = re.search(r"--array=0-(\d+)", " ".join(command))
             job = str(self.next_id)
             self.next_id += 1
-            self.jobs[job] = ["PENDING"] * n
+            if array:
+                self.jobs[job] = ["PENDING"] * (int(array[1]) + 1)
+                self.arrays += 1
+            else:                                    # a watchdog: one task
+                after = re.search(r"--dependency=afterany:(\d+)", " ".join(command))[1]
+                self.jobs[job] = ["PENDING"]
+                self.watchdogs[job] = after
             out = f"{job}\n"
         elif command[0] == "sacct":
             for job in command[command.index("-j") + 1].split(","):
+                if job in self.watchdogs:            # a single job: "<id>|STATE"
+                    out += f"{job}|{self.jobs[job][0]}\n"
+                    continue
                 out += "".join(f"{job}_{i}|{s}\n" for i, s in enumerate(self.jobs.get(job, [])))
         elif command[0] == "scancel":
             for job in command[1:]:
@@ -188,7 +202,8 @@ class FakeCluster:
 
     @property
     def submissions(self):
-        return sum(1 for c in self.commands if c[0] == "sbatch")
+        """Job arrays accepted by sbatch (watchdogs and refused ones not counted)."""
+        return self.arrays
 
     def task(self, config, job_task):
         """The calculation (state entry) run by task "<job>_<i>"."""
@@ -218,13 +233,27 @@ class FakeCluster:
             return advance(config, from_job=True, run=self, lock_wait=0)
 
     def active(self):
-        """Every task still PENDING, as "<job>_<i>"."""
-        return [f"{job}_{i}" for job, states in self.jobs.items()
+        """Every task of a job array still PENDING, as "<job>_<i>" (watchdogs
+        are not tasks: see run_watchdogs)."""
+        return [f"{job}_{i}" for job, states in self.jobs.items() if job not in self.watchdogs
                 for i, s in enumerate(states) if s == "PENDING"]
 
+    def run_watchdogs(self, config):
+        """Start every PENDING watchdog whose array has ended (no PENDING task),
+        as SLURM does with --dependency=afterany: "XBulk advance --watchdog".
+        Returns the messages of advance."""
+        messages = []
+        # list(...): advance may submit new watchdogs while this loop runs
+        for job, after in list(self.watchdogs.items()):
+            if self.jobs[job] == ["PENDING"] and "PENDING" not in self.jobs[after]:
+                self.jobs[job] = ["COMPLETED"]
+                messages.append(advance(config, watchdog=after, run=self, lock_wait=0))
+        return messages
+
     def run_all(self, config, physics=None):
-        """Let the cluster work until no task is left: the whole run."""
-        while self.active():
+        """Let the cluster work until nothing is left: the whole run (tasks,
+        then the watchdogs whose arrays have ended)."""
+        while self.active() or self.run_watchdogs(config):
             for job_task in self.active():
                 self.finish(config, job_task, physics)
 

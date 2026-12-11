@@ -7,7 +7,7 @@ import pytest
 
 from XBulk.config import Cluster
 from XBulk.slurm import (SlurmError, cancel_jobs, is_finished, job_script, job_states,
-                         submit_job)
+                         submit_job, submit_watchdog, watchdog_script)
 
 CLUSTER = Cluster(sbatch={"account": "ABC", "time": "02:00:00", "gres": "gpu:1"},
                   setup=("module purge", "module load qe"),
@@ -210,3 +210,26 @@ def test_cancel():
     run = FakeRun()
     cancel_jobs(["100", "101"], run=run)
     assert run.commands == [["scancel", "100", "101"]]
+
+
+# ------------------------------------------------------------------ watchdog
+
+def test_watchdog_script_and_submission():
+    """The watchdog: its own options (no pw.x, no setup), "XBulk advance
+    --watchdog <array>", the exit code of advance; submitted with afterany."""
+    cluster = Cluster(sbatch={"account": "ABC", "time": "02:00:00", "gres": "gpu:1",
+                              "mail-type": "FAIL"}, setup=("module purge",),
+                      pw_command="pw.x", watchdog={})
+    text = watchdog_script(cluster, job_name="Au_watchdog", array_id="77", config_path="/run",
+                           log_dir="/run/jobs", python="/venv/python", library_path="")
+    lines = text.splitlines()
+    assert "#SBATCH --account=ABC" in lines and "#SBATCH --mail-type=FAIL" in lines
+    assert "#SBATCH --time=00:10:00" in lines and not any("gres" in line for line in lines)
+    assert "module purge" not in text and "pw.x" not in text
+    assert "/venv/python -m XBulk advance --watchdog 77 /run" in text and lines[-1] == "exit $?"
+    result = subprocess.run(["bash", "-n"], input=text, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    run = FakeRun(stdout="78\n")
+    assert submit_watchdog("w.sh", "77", run=run) == "78"
+    assert run.commands == [["sbatch", "--parsable", "--dependency=afterany:77",
+                             "--kill-on-invalid-dep=yes", "w.sh"]]

@@ -149,7 +149,8 @@ def test_failed_advance_of_a_job_is_recorded(make_yaml, cluster, config_of, caps
     capsys.readouterr()
     assert main(["status", str(path)], run=cluster) == 0
     out = capsys.readouterr().out
-    assert "PROBLEM: XBulk advance failed in a job" in out and "STALLED" not in out
+    assert "PROBLEM: XBulk advance failed in a job" in out
+    assert "STALLED: 3 calculation(s) of kpoints wait to be submitted" in out
     assert main(["status"], run=cluster) == 0
     # the state was saved before sbatch: the run is in kpoints, nothing submitted
     assert "ERROR (kpoints)" in capsys.readouterr().out
@@ -161,13 +162,18 @@ def test_failed_advance_of_a_job_is_recorded(make_yaml, cluster, config_of, caps
 
 def test_stalled_run(make_yaml, cluster, config_of, capsys):
     """Every task has ended for SLURM, nobody moved the run on (e.g. the
-    advance of the last one never ran): status says STALLED."""
+    advance of the last one never ran): with its watchdog still waiting,
+    status says the watchdog will do it; without (cluster.watchdog: false,
+    or the watchdog failed too), STALLED."""
     path = make_yaml()
     config = config_of(path)
     main(["run", str(path)], run=cluster)
     for task in cluster.active():
         cluster.finish(config, task, advance_now=False)
     capsys.readouterr()
+    main(["status", str(path)], run=cluster)
+    assert "the watchdog job 1001 will move the run on" in capsys.readouterr().out
+    cluster.jobs["1001"] = ["FAILED"]
     main(["status", str(path)], run=cluster)
     assert "STALLED: every task of cutoff has ended" in capsys.readouterr().out
 

@@ -524,6 +524,11 @@ recheck:
 #   4. runs  XBulk advance <run folder>: the last task to finish reads the
 #      results and submits the next phase. It uses the same python (virtual
 #      environment) as the "XBulk run" that started the run: nothing to set.
+# With each job array XBulk also submits a WATCHDOG: a tiny job (1 CPU, 10 minutes)
+# that SLURM starts only when the whole array has ended (sbatch --dependency=afterany).
+# If no task moved the run forward (the last one died at the time limit, or its
+# XBulk advance failed), the watchdog does it. Normally the last task cancels it
+# before it starts, so it costs nothing.
 #   The task ends with the exit code of step 4: not 0 if XBulk failed (e.g. sbatch
 #   refused) or stopped the run (e.g. a failed calculation). SLURM then marks the
 #   task FAILED: with mail-type: FAIL (below, recommended) you get an e-mail, and
@@ -557,6 +562,14 @@ recheck:
 #                   An override can change a value or switch a flag off (false); it
 #                   cannot remove an option of sbatch.
 #   setup           list of shell lines before pw.x: exports, module load, ...
+#   watchdog        OPTIONAL. Options of the watchdog job. It inherits from sbatch the
+#                   options of the groups "account, queue and priority" and
+#                   "notifications" (account, partition, qos, mail-type, ...), not the
+#                   resources of pw.x; then time "00:10:00", ntasks 1, cpus-per-task 1;
+#                   then what you write here, e.g. a partition for small serial jobs:
+#                     watchdog: {partition: lrd_all_serial}    (leonardo: to be checked)
+#                   watchdog: false switches it off (a dead last task then leaves the
+#                   run STALLED until "XBulk run").
 #   pw_command      how to launch pw.x, WITHOUT -input and without < >.
 #                   -nk: number of pools (groups of k-points); with one GPU per
 #                   task (one MPI process) it is 1.
@@ -805,6 +818,7 @@ cluster:
     gres: "gpu:1"                          # one GPU per calculation
     mail-type: FAIL                        # an e-mail if a task fails (XBulk or the run stopped)
   sbatch_by_kind:                          # e.g. vc-relax: {time: "06:00:00"}
+  watchdog:                                # empty: on, with the inherited options
   setup:
     - export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
     - export OMP_PLACES=cores

@@ -9,6 +9,7 @@ import pytest
 from conftest import converging
 
 from XBulk.config import ConfigError
+from XBulk.slurm import SlurmError
 from XBulk.orchestrator import (BusyError, Lock, advance, load_state,
                                 phase_calculations, status_text, stop)
 
@@ -156,9 +157,10 @@ def test_not_converged_after_max_extra(make_yaml, cluster, config_of):
 def test_stop_and_resume(make_yaml, cluster, config_of):
     config = start(make_yaml, cluster, config_of)
     assert stop(config, run=cluster) == "cancelled 4 calculation(s)"
-    assert ["scancel", "1000"] in cluster.commands
+    # the array 1000 and its watchdog 1001
+    assert ["scancel", "1000", "1001"] in cluster.commands
     assert "stopped by the user" in load_state(config.run_folder)["stop_reason"]
-    assert "submitted job 1001" in advance(config, run=cluster)
+    assert "submitted job 1002" in advance(config, run=cluster)
 
 
 # ------------------------------------------------------------- YAML changes
@@ -248,3 +250,76 @@ def test_changed_pseudopotential_is_named(make_yaml, cluster, config_of):
     upf.write_text(upf.read_text() + "\n<!-- another version -->\n")
     with pytest.raises(ConfigError, match="pseudos.Au: Au.upf is not the file used so far"):
         advance(config_of(path), run=cluster)
+
+
+# ------------------------------------------------------------------ watchdog
+
+def test_watchdog_is_cancelled_when_a_task_moves_on(make_yaml, cluster, config_of):
+    """Normal case: each array has its watchdog (afterany), and the last task,
+    moving the run on, cancels it: it never runs."""
+    config = start(make_yaml, cluster, config_of)
+    assert cluster.watchdogs == {"1001": "1000"}
+    script = (config.run_folder / "jobs" / "001_cutoff_watchdog.sh").read_text()
+    assert "--watchdog 1000" in script and "#SBATCH --time=00:10:00" in script
+    assert "#SBATCH --account=ABC" in script and "--gres" not in script
+    for task in cluster.active():
+        cluster.finish(config, task)
+    assert cluster.jobs["1001"] == ["CANCELLED"] and cluster.run_watchdogs(config) == []
+    state = load_state(config.run_folder)
+    assert state["jobs"][0]["watchdog"] == "1001" and state["jobs"][0]["watchdog_done"]
+
+
+def test_watchdog_collects_a_task_that_died(make_yaml, cluster, config_of):
+    """The last task dies at the walltime (no output, no marker, no advance):
+    when the array has ended, the watchdog collects it (failed: the run
+    stops with the reason) instead of leaving the run stalled."""
+    config = start(make_yaml, cluster, config_of)
+    *others, last = cluster.active()
+    for task in others:
+        cluster.finish(config, task)
+    cluster.finish(config, last, kind="nothing", marker=False, advance_now=False)
+    cluster.jobs[last.split("_")[0]][int(last.split("_")[1])] = "TIMEOUT"
+    messages = cluster.run_watchdogs(config)
+    assert messages and messages[0].startswith("stopped: cutoff: failed")
+    assert "no output" in load_state(config.run_folder)["stop_reason"]
+
+
+def test_watchdog_moves_on_when_the_last_advance_failed(make_yaml, cluster, config_of):
+    """The advance of the last task could not submit the next phase (sbatch
+    refused from the node): the watchdog submits it, and the run goes to the end."""
+    config = start(make_yaml, cluster, config_of)
+    *others, last = cluster.active()
+    for task in others:
+        cluster.finish(config, task)
+    cluster.refuse_sbatch = 1
+    with pytest.raises(SlurmError):
+        cluster.finish(config, last)
+    assert cluster.submissions == 1
+    assert "submitted job" in cluster.run_watchdogs(config)[0]
+    assert cluster.submissions == 2
+    cluster.run_all(config, converging)
+    assert load_state(config.run_folder)["phase"] == "done"
+
+
+def test_watchdog_can_be_switched_off(make_yaml, cluster, config_of):
+    """cluster.watchdog: false -> no watchdog jobs."""
+    config = start(make_yaml, cluster, config_of, lambda d: d["cluster"].update(watchdog=False))
+    assert cluster.watchdogs == {} and load_state(config.run_folder)["jobs"][0]["watchdog"] is None
+
+
+def test_watchdog_that_cannot_be_submitted(make_yaml, cluster, config_of):
+    """sbatch refuses the watchdog (not the array): the run goes on, with a warning."""
+    config = start(make_yaml, cluster, config_of)
+    for task in cluster.active():
+        cluster.finish(config, task, advance_now=False)
+    cluster.refuse_sbatch = 0
+    original = cluster.__call__
+
+    def refuse_watchdogs(command, **kwargs):
+        if command[0] == "sbatch" and any("--dependency" in a for a in command):
+            import subprocess
+            return subprocess.CompletedProcess(command, 1, "", "Invalid qos specification")
+        return original(command, **kwargs)
+    advance(config, run=refuse_watchdogs)
+    entry = load_state(config.run_folder)["jobs"][-1]
+    assert entry["watchdog"] is None and "Invalid qos" in entry["watchdog_error"]

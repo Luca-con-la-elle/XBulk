@@ -49,7 +49,8 @@ from .parser import read_output
 from .phases import describe, phase_calculations
 from .qe_input import pw_input
 from .results import write_results
-from .slurm import cancel_jobs, is_finished, job_script, job_states, submit_job
+from .slurm import (SlurmError, cancel_jobs, is_finished, job_script, job_states, submit_job,
+                    submit_watchdog, watchdog_script)
 from .structure import build_atoms
 
 # Messages go to the logger "XBulk"; cli.setup_logging sends them to xbulk.log
@@ -217,7 +218,8 @@ def copy_input(config):
 
 # ------------------------------------------------------------- the main step
 
-def advance(config, *, from_job=False, dry_run=False, run=subprocess.run, lock_wait=LOCK_WAIT):
+def advance(config, *, from_job=False, watchdog=None, dry_run=False, run=subprocess.run,
+            lock_wait=LOCK_WAIT):
     """Move the run forward as far as possible now, and return a one-line summary.
 
     config:   from config.load_config (through cli.resolve): the user's YAML, or
@@ -226,6 +228,15 @@ def advance(config, *, from_job=False, dry_run=False, run=subprocess.run, lock_w
     from_job: True when called by a task at the end of its job ("XBulk advance"):
               then it does nothing until every task of the phase has its
               marker, and never resumes a stopped run.
+    watchdog: the id of a job array, when called by its watchdog job ("XBulk
+              advance --watchdog <id>", slurm.watchdog_script), which SLURM
+              starts when that array has ended. If none of the array's tasks is
+              still "submitted" and no calculation waits to be submitted, a task
+              has already moved the run on: nothing to do. Otherwise (tasks
+              without a marker; or the last task collected them but its sbatch
+              failed, leaving the next ones "pending") it acts as "XBulk run" would (asks
+              SLURM, collects the tasks that died without their marker), but
+              like a task it never resumes a stopped run nor copies the input.
     dry_run:  only for a new run: write the inputs and the job script of the
               first phase, submit nothing, save no state.
     run:      subprocess.run, or a fake SLURM in the tests.
@@ -234,10 +245,12 @@ def advance(config, *, from_job=False, dry_run=False, run=subprocess.run, lock_w
     """
     folder = config.run_folder
     folder.mkdir(parents=True, exist_ok=True)
+    # called by a job (a task or a watchdog), not by the user
+    by_job = from_job or watchdog is not None
     with Lock(folder, wait=lock_wait):
         state = load_state(folder)
         if state is None:
-            if from_job:
+            if by_job:
                 return "no run in this folder"
             # every grid of the sweep, before anything runs (kpoints.check_sweep)
             check_sweep(build_atoms(config.structure).cell.array, config.kpoints)
@@ -258,19 +271,32 @@ def advance(config, *, from_job=False, dry_run=False, run=subprocess.run, lock_w
                 "results with different settings must not be mixed. Undo the change, or set a "
                 "new prefix for a new run. (cluster, run_dir, scratch_dir, max_restarts, "
                 "keep_tmp, max_extra, verification and recheck may change.)")
-        elif not from_job:
+        elif not by_job:
             copy_input(config)
-        if not from_job:
+        if not by_job:
             # "XBulk run": the user has seen the problem, this run tries again
             (folder / ERROR_FILE).unlink(missing_ok=True)
 
         if state["stop_reason"]:
-            if from_job:
+            if by_job:
                 return f"stopped: {state['stop_reason']}"
             _resume(state)
 
+        if watchdog is not None:
+            waiting = [c for c in state["calculations"].values()
+                       if c["status"] == "submitted" and c["job"].split("_")[0] == watchdog]
+            unsent = [c for c in phase_calculations(state, state["phase"])
+                      if c["status"] == "pending"]
+            if not waiting and not unsent:
+                return f"watchdog of job {watchdog}: the run has already moved on"
+            log.warning("watchdog of job %s: the run did not move on (%d task(s) without "
+                        "their marker, %d calculation(s) not submitted); moving it forward",
+                        watchdog, len(waiting), len(unsent))
+
         before = (state["phase"], state["stop_reason"])
+        # a watchdog asks SLURM about tasks without a marker, as "XBulk run" does
         message = _step(config, state, from_job, run)
+        _cancel_spent_watchdogs(state, run, own=watchdog)
         save_state(folder, state)
         # the run has just ended or stopped: results.json, tables and plots
         # (results.py); "XBulk results" writes them again on request
@@ -474,11 +500,55 @@ def _submit(config, state, calcs, run, dry_run=False):
     job_id = submit_job(script, len(calcs), run)
     for task, calc in enumerate(calcs):
         calc.update(status="submitted", job=f"{job_id}_{task}")
-    state["jobs"].append({"id": job_id, "phase": phase, "tasks": len(calcs),
-                          "script": str(script), "submitted": now()})
+    entry = {"id": job_id, "phase": phase, "tasks": len(calcs), "script": str(script),
+             "submitted": now(), "watchdog": None}
+    state["jobs"].append(entry)
     values = ", ".join(describe(c) for c in calcs)
     log.info("%s: submitted job %s (%d task(s): %s)", phase, job_id, len(calcs), values)
+    _submit_watchdog(config, entry, jobs, run)
     return f"{phase}: submitted job {job_id} with {len(calcs)} calculation(s)"
+
+
+def _submit_watchdog(config, entry, jobs, run):
+    """Submit the watchdog of the job array of `entry` (an item of
+    state["jobs"]) and store its id there. If sbatch refuses it, the array is
+    already in the queue: the run goes on, with a warning in the log and in
+    entry["watchdog_error"] (shown by status). Used by _submit."""
+    if config.cluster.watchdog is None:
+        return
+    script = jobs / f"{Path(entry['script']).stem}_watchdog.sh"
+    script.write_text(watchdog_script(
+        config.cluster, job_name=f"{config.prefix}_watchdog", array_id=entry["id"],
+        config_path=config.run_folder, log_dir=jobs))
+    try:
+        entry["watchdog"] = submit_watchdog(script, entry["id"], run)
+        log.info("%s: watchdog job %s (starts when job %s has ended)", entry["phase"],
+                 entry["watchdog"], entry["id"])
+    except SlurmError as error:
+        entry["watchdog_error"] = str(error)
+        log.warning("%s: the watchdog of job %s could not be submitted: %s", entry["phase"],
+                    entry["id"], error)
+
+
+def _cancel_spent_watchdogs(state, run, own=None):
+    """Cancel the watchdogs no longer needed: those of job arrays with no task
+    still "submitted" (a task, or "XBulk run", has collected them all and moved
+    the run on). Best effort: a failed scancel only leaves a watchdog that will
+    start, find nothing to do and end. own: the watchdog calling this (never
+    cancelled: it is the running process). Used by advance."""
+    busy = {c["job"].split("_")[0] for c in state["calculations"].values()
+            if c["status"] == "submitted"}
+    for entry in state["jobs"]:
+        watchdog = entry.get("watchdog")
+        if not watchdog or entry.get("watchdog_done") or entry["id"] in busy:
+            continue
+        entry["watchdog_done"] = True
+        if watchdog == own:
+            continue
+        try:
+            cancel_jobs([watchdog], run)
+        except SlurmError as error:
+            log.warning("could not cancel the watchdog job %s: %s", watchdog, error)
 
 
 # --------------------------------------------------------------------- stop
@@ -492,7 +562,13 @@ def stop(config, run=subprocess.run):
         if state is None:
             return "no run to stop"
         submitted = [c for c in state["calculations"].values() if c["status"] == "submitted"]
-        cancel_jobs(sorted({c["job"].split("_")[0] for c in submitted}), run)
+        # the watchdogs too: they would start when the cancelled arrays end
+        watchdogs = [e["watchdog"] for e in state["jobs"]
+                     if e.get("watchdog") and not e.get("watchdog_done")]
+        cancel_jobs(sorted({c["job"].split("_")[0] for c in submitted}) + watchdogs, run)
+        for entry in state["jobs"]:
+            if entry.get("watchdog"):
+                entry["watchdog_done"] = True
         for calc in submitted:
             calc.update(status="pending", job=None, restarts=0)
             _marker(config, calc).unlink(missing_ok=True)
@@ -593,8 +669,11 @@ def status_text(config, run=subprocess.run, log_lines=10):
         lines.append(phases.done_message(config, state))
 
     submitted = [c for c in state["calculations"].values() if c["status"] == "submitted"]
+    arrays = sorted({c["job"].split("_")[0] for c in submitted})
+    watchdogs = {e["id"]: e for e in state["jobs"] if e["id"] in arrays}
     try:
-        live = job_states(sorted({c["job"].split("_")[0] for c in submitted}), run)
+        live = job_states(arrays + [e["watchdog"] for e in watchdogs.values()
+                                    if e.get("watchdog")], run)
     except Exception as error:                     # sacct missing or slow: still show the rest
         live, lines = {}, lines + [f"(SLURM state not available: {error})"]
     # Stalled: every submitted task has ended for SLURM, but the run has not
@@ -602,8 +681,26 @@ def status_text(config, run=subprocess.run, log_lines=10):
     # their marker). Only "XBulk run" (or the watchdog job) moves it now.
     if (submitted and not state["stop_reason"] and live
             and all(is_finished(live.get(c["job"], "PENDING")) for c in submitted)):
-        lines.insert(2, f"STALLED: every task of {state['phase']} has ended but the run has "
-                        f"not moved on: XBulk run {config.source.name} to move it forward")
+        # a watchdog still waiting or running will move it on by itself
+        coming = [e["watchdog"] for e in watchdogs.values() if e.get("watchdog")
+                  and not is_finished(live.get(e["watchdog"], "PENDING"))]
+        if coming:
+            lines.insert(2, f"every task of {state['phase']} has ended: the watchdog job "
+                            f"{coming[0]} will move the run on")
+        else:
+            lines.insert(2, f"STALLED: every task of {state['phase']} has ended but the run "
+                            f"has not moved on: XBulk run {config.source.name} to move it "
+                            "forward")
+    # Also stalled: calculations waiting to be submitted and nothing in the queue
+    # (the sbatch of the last task failed, and so did its watchdog's)
+    unsent = [c for c in phase_calculations(state, state["phase"]) if c["status"] == "pending"] \
+        if state["phase"] != "done" else []
+    if unsent and not submitted and not state["stop_reason"]:
+        lines.insert(2, f"STALLED: {len(unsent)} calculation(s) of {state['phase']} wait to be "
+                        f"submitted: XBulk run {config.source.name} to submit them")
+    for entry in state["jobs"]:
+        if entry.get("watchdog_error") and entry["id"] in arrays:
+            lines.append(f"(no watchdog for job {entry['id']}: {entry['watchdog_error']})")
     for phase in phases.phase_list(config):
         calcs = phase_calculations(state, phase)
         if not calcs:

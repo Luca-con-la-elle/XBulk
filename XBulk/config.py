@@ -29,6 +29,7 @@ import yaml
 from ase.data import chemical_symbols
 
 from .pw_keys import check_entry
+from .sbatch_keys import OPTIONS as SBATCH_OPTIONS
 from .sbatch_keys import check_launch, check_option, check_options, parse_time
 
 # ------------------------------------------------------------------- constants
@@ -86,6 +87,14 @@ POSITION_KEYS = {"positions_crystal": "crystal", "positions_angstrom": "angstrom
 # The sbatch options XBulk writes itself, or does not allow, are the
 # "reserved" ones of data/sbatch_options.yaml (sbatch_keys.RESERVED).
 KINDS = ("scf", "relax", "vc-relax", "vc-relax-shape")
+
+# The watchdog job (orchestrator._submit_watchdog): a tiny job submitted after
+# each job array, which runs when the array has ended and moves the run on if
+# no task did (PLAN.md, section 1). It inherits these groups of options of
+# cluster.sbatch (data/sbatch_options.yaml, "group"): where to run and whom to
+# mail, not the resources of pw.x. Then WATCHDOG_DEFAULTS, then cluster.watchdog.
+WATCHDOG_GROUPS = ("queue", "notify")
+WATCHDOG_DEFAULTS = {"time": "00:10:00", "ntasks": 1, "cpus-per-task": 1}
 
 # The old, flat keys of the cluster section (before slurm.py), with where they go now
 OLD_CLUSTER_KEYS = {"partition": "sbatch.partition", "nodes": "sbatch.nodes",
@@ -207,15 +216,17 @@ class Cluster:
     setup: tuple = ()              # shell lines run before pw.x (modules, exports)
     pw_command: str | None = None  # e.g. "mpirun -np $SLURM_NTASKS pw.x -nk 1" (no -input, no >)
     by_kind: dict = None           # kind (KINDS) -> options that replace those of sbatch
+    watchdog: dict | None = None   # options of the watchdog job on top of the inherited
+                                   # ones (watchdog_options); None: no watchdog job
                                    # for that kind, e.g. {"vc-relax": {"time": "06:00:00"}}
 
     def __post_init__(self):
         # a dict cannot be a default value of a dataclass field (it would be
         # shared by every Cluster): None becomes a new empty dict here.
         # object.__setattr__ is needed because the dataclass is frozen.
-        for field in ("sbatch", "by_kind"):
-            if getattr(self, field) is None:
-                object.__setattr__(self, field, {})
+        for name in ("sbatch", "by_kind"):
+            if getattr(self, name) is None:
+                object.__setattr__(self, name, {})
 
     def options(self, kind=None):
         """The sbatch options of a job of this kind: sbatch, with the entries
@@ -223,6 +234,18 @@ class Cluster:
         {**a, **b} is a new dict with a's entries, then b's (b wins).
         Used by _cluster (checks), time_seconds, slurm.job_script."""
         return {**self.sbatch, **self.by_kind.get(kind, {})}
+
+    def watchdog_options(self):
+        """The sbatch options of the watchdog job: the WATCHDOG_GROUPS options of
+        sbatch (account, partition, qos, mail-type, ...), then
+        WATCHDOG_DEFAULTS (10 minutes, one task, one CPU: the watchdog only runs
+        "XBulk advance"), then cluster.watchdog. None if disabled
+        (watchdog: false). Used by _cluster (checks), slurm.watchdog_script."""
+        if self.watchdog is None:
+            return None
+        inherited = {key: value for key, value in self.sbatch.items()
+                     if SBATCH_OPTIONS[key]["group"] in WATCHDOG_GROUPS}
+        return {**inherited, **WATCHDOG_DEFAULTS, **self.watchdog}
 
     def time_seconds(self, kind=None):
         """The time limit (sbatch "time") of a job of this kind, in seconds, or
@@ -595,11 +618,13 @@ def _sbatch_options(value, name):
 def _cluster(data):
     """Check the "cluster" section and return a Cluster.
 
-    1. each option alone (_sbatch_options), in sbatch and in sbatch_by_kind;
+    1. each option alone (_sbatch_options), in sbatch, sbatch_by_kind and
+       watchdog;
     2. for every kind of calculation, the options of its jobs together
        (Cluster.options): the relations of the database
        (sbatch_keys.check_options), then the agreement with pw_command and
-       setup (sbatch_keys.check_launch: MPI processes, pools, threads, GPUs).
+       setup (sbatch_keys.check_launch: MPI processes, pools, threads, GPUs);
+    3. the options of the watchdog job together (Cluster.watchdog_options).
     Whether everything needed to submit is there is Cluster.missing_for_submit,
     so that a YAML without cluster details can still be used to write inputs.
     The result goes to slurm.job_script, called by orchestrator._submit.
@@ -615,7 +640,7 @@ def _cluster(data):
     # No python settings: the job scripts call the same python that runs XBulk
     # (slurm.job_script), so the virtual environment is never activated by hand
     data = _mapping(data, "cluster",
-                    optional=("sbatch", "sbatch_by_kind", "setup", "pw_command"))
+                    optional=("sbatch", "sbatch_by_kind", "setup", "pw_command", "watchdog"))
 
     # 1. Each option alone
     sbatch = _sbatch_options(data.get("sbatch"), "cluster.sbatch")
@@ -633,8 +658,22 @@ def _cluster(data):
         if re.search(r"(^|\s)-(i|in|inp|input)(\s|$)|[<>]", command):
             raise ConfigError("cluster.pw_command: leave out -input and the redirections "
                               "(< >): XBulk adds them for each calculation")
+    # watchdog: not given -> on, with the inherited options; false -> off;
+    # a set of options -> on, with these on top
+    watchdog = data.get("watchdog", {})
+    if watchdog is False:
+        watchdog = None
+    elif watchdog is True:
+        watchdog = {}
+    else:
+        watchdog = _sbatch_options(watchdog, "cluster.watchdog")
     cluster = Cluster(sbatch=sbatch, setup=_lines(data.get("setup"), "cluster.setup"),
-                      pw_command=command, by_kind=by_kind)
+                      pw_command=command, by_kind=by_kind, watchdog=watchdog)
+    if cluster.watchdog is not None:
+        problem = check_options(cluster.watchdog_options())
+        if problem:
+            raise ConfigError(f"cluster.watchdog (with the options it inherits from "
+                              f"cluster.sbatch): {problem}")
 
     # 2. The options of each kind together. Kinds without an override have the
     #    same options as sbatch alone: checked once, as "cluster.sbatch".

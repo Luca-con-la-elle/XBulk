@@ -384,3 +384,31 @@ def test_verification_defaults_and_values(load):
 def test_verification_mistakes(load, section, message):
     with pytest.raises(ConfigError, match=message):
         load(lambda d: d.update(verification=section))
+
+
+# ------------------------------------------------------------------ watchdog
+
+def test_watchdog_options(load):
+    """The watchdog inherits where to run and whom to mail (queue and notify
+    options of cluster.sbatch), not the resources of pw.x; then 10 minutes,
+    1 task, 1 CPU; then cluster.watchdog. false switches it off."""
+    def change(d):
+        cluster_with(sbatch_mail_type="FAIL", sbatch_mem="100G")(d)
+    c = load(change).cluster
+    assert c.watchdog_options() == {"account": "ABC", "partition": "boost_usr_prod",
+                                    "mail-type": "FAIL", "time": "00:10:00", "ntasks": 1,
+                                    "cpus-per-task": 1}
+    c = load(cluster_with(watchdog={"partition": "serial", "time": "00:05:00"})).cluster
+    assert c.watchdog_options()["partition"] == "serial"
+    assert c.watchdog_options()["time"] == "00:05:00"
+    assert load(cluster_with(watchdog=False)).cluster.watchdog_options() is None
+
+
+@pytest.mark.parametrize("watchdog, message", [
+    ({"partiton": "serial"}, "cluster.watchdog.partiton: unknown sbatch option"),
+    ({"time-min": "00:20:00"}, "cluster.watchdog .*time-min must not be longer than time"),
+    ("yes", "cluster.watchdog: expected"),
+])
+def test_watchdog_mistakes(load, watchdog, message):
+    with pytest.raises(ConfigError, match=message):
+        load(cluster_with(watchdog=watchdog))
