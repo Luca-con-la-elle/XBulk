@@ -2,6 +2,7 @@
 
 import copy
 import hashlib
+import re
 from pathlib import Path
 
 import pytest
@@ -240,6 +241,60 @@ def test_template(tmp_path):
     # the cluster section of the template is already filled in (leonardo GPU)
     assert c.cluster.missing_for_submit() == [] and c.cluster.time_seconds() == 7200
 
+    # the commented CPU example of PART 3, uncommented in place of the GPU
+    # section, passes every check (options, relations, agreement with pw_command)
+    block = TEMPLATE.read_text().split("#   cluster:\n")[1].split("# (end of the CPU example)")[0]
+    cpu = yaml.safe_load("cluster:\n" + "\n".join(line[4:] for line in block.splitlines()))
+    data["cluster"] = cpu["cluster"]
+    copy_.write_text(yaml.safe_dump(data))
+    c = load_config(copy_)
+    assert c.cluster.sbatch["ntasks-per-node"] == 32 and "gres" not in c.cluster.sbatch
+    assert c.cluster.missing_for_submit() == []
+
+
+SHORT = Path(__file__).parents[1] / "input_template_short.yaml"
+
+
+def key_paths(data, prefix=""):
+    """Every key of a YAML mapping, nested, in order: ["prefix", "structure",
+    "structure.bravais", ...]. Lists (setup) are values, not looked into."""
+    paths = []
+    for key, value in (data or {}).items():
+        paths.append(prefix + key)
+        if isinstance(value, dict):
+            paths += key_paths(value, prefix + key + ".")
+    return paths
+
+
+def test_short_template_has_the_same_entries():
+    """input_template_short.yaml has exactly the entries of input_template.yaml,
+    in the same order: an entry added to the full template must be added to
+    the short one too (this test says which)."""
+    full, short = (key_paths(yaml.safe_load(path.read_text())) for path in (TEMPLATE, SHORT))
+    assert short == full, (f"only in the full template: {sorted(set(full) - set(short))}; "
+                           f"only in the short one: {sorted(set(short) - set(full))}")
+    # the same filled-in cluster section (leonardo GPU)
+    assert yaml.safe_load(SHORT.read_text())["cluster"] == \
+        yaml.safe_load(TEMPLATE.read_text())["cluster"]
+
+
+def test_short_template(tmp_path):
+    """As it is, a clear error; filled in like the full one, it loads."""
+    copy_ = tmp_path / "mine.yaml"
+    copy_.write_text(SHORT.read_text())
+    with pytest.raises(ConfigError, match="missing pseudo_dir, pseudos"):
+        load_config(copy_)
+    (tmp_path / "Au.upf").write_text('<PP_HEADER pseudo_type="NC" relativistic="full"/>')
+    data = yaml.safe_load(SHORT.read_text())
+    data["structure"].update(bravais="fcc", a=4.08, positions_crystal=[["Au", 0, 0, 0]])
+    data.update(pseudo_dir=".", pseudos={"Au": "Au.upf"}, dual=4, spin="noncollinear")
+    data["convergence"]["ecutwfc"].update(start=40, step=10, nstep=3)
+    data["convergence"]["kpoints"].update(start=[8, 8, 8], step=1, nstep=3)
+    copy_.write_text(yaml.safe_dump(data))
+    c = load_config(copy_)
+    assert c.prefix == "mine" and c.eos_points == 9 and c.verification.volume_tol == 0.1
+    assert c.cluster.missing_for_submit() == [] and c.cluster.mail == {}
+
 
 # ---------------------------------------------------------------- cluster section
 
@@ -456,3 +511,22 @@ def test_notify_mistakes(load, change, message):
 def test_notify_may_change_during_a_run(load):
     """notify is operational: it does not change the fingerprint."""
     assert load(lambda d: d.update(notify={"email": "me@uni.it"})).fingerprint == load().fingerprint
+
+
+# ------------------------------------------------------------ folders of the jobs
+
+@pytest.mark.parametrize("run_dir, what", [
+    ("my runs", "a space"), ("runs%1", "'%'"), ("it's", '"\'"'), ("a\\b", "'\\\\'")])
+def test_run_folder_unsafe_for_slurm(load, run_dir, what):
+    """The run folder goes into "#SBATCH --output=..." lines (not quoted, % is
+    a placeholder): a folder SLURM would misread is refused when the YAML is
+    read, naming the character."""
+    with pytest.raises(ConfigError, match=f"run_dir: .* contains {re.escape(what)}"):
+        load(lambda d: d.update(run_dir=run_dir))
+
+
+def test_scratch_folder_unsafe_and_safe(load):
+    with pytest.raises(ConfigError, match="scratch_dir: .* contains a space"):
+        load(lambda d: d.update(scratch_dir="scratch dir"))
+    config = load(lambda d: d.update(run_dir="runs-1.2_x", scratch_dir="$HOME/scratch_ok"))
+    assert config.run_folder.parent.name == "runs-1.2_x"

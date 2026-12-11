@@ -152,7 +152,7 @@ class FakeCluster:
             (--dependency=afterany:<array>, no --array) is one PENDING job,
             remembered in self.watchdogs; run_watchdogs starts it when its
             array has ended.
-    sacct:  the state of every task of the asked jobs.
+    squeue: the tasks still PENDING (in the queue); ended ones are not listed.
     scancel: tasks CANCELLED.
     finish(): what one task does on a node: write the output (fake pw.x on the
     task's input) and the marker, then run "XBulk advance"
@@ -189,12 +189,19 @@ class FakeCluster:
                 self.jobs[job] = ["PENDING"]
                 self.watchdogs[job] = after
             out = f"{job}\n"
-        elif command[0] == "sacct":
-            for job in command[command.index("-j") + 1].split(","):
+        elif command[0] == "squeue":
+            # like the real squeue -h -r -u <user> -o "%i|%T": every job of the
+            # user STILL IN THE QUEUE, one line per array task; ended ones are
+            # gone (slurm.job_states reads a missing task as ended)
+            assert "-r" in command and "-u" in command, command
+            for job, states in self.jobs.items():
                 if job in self.watchdogs:            # a single job: "<id>|STATE"
-                    out += f"{job}|{self.jobs[job][0]}\n"
+                    out += f"{job}|{states[0]}\n" if states[0] == "PENDING" else ""
                     continue
-                out += "".join(f"{job}_{i}|{s}\n" for i, s in enumerate(self.jobs.get(job, [])))
+                out += "".join(f"{job}_{i}|{s}\n" for i, s in enumerate(states)
+                               if s == "PENDING")
+        elif command[0] == "sacct":
+            raise AssertionError("XBulk asks squeue, never sacct")
         elif command[0] == "scancel":
             for job in command[1:]:
                 self.jobs[job] = ["CANCELLED"] * len(self.jobs[job])

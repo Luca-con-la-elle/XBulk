@@ -21,10 +21,10 @@ Checks (each returns a message describing the first problem, or None):
   threads, GPUs). It needs arithmetic, so it is code, not database.
 Plus format_option(name, value): the "#SBATCH ..." line of an option.
 
-Used by config._cluster (check_option on each option of cluster.sbatch and
+Used by cluster.read_cluster (check_option on each option of cluster.sbatch and
 cluster.sbatch_by_kind; check_options and check_launch on the options of each
 kind) and slurm.job_script (format_option); parse_time also by
-config.walltime_seconds.
+cluster.walltime_seconds.
 """
 
 import difflib
@@ -61,7 +61,7 @@ def parse_time(text):
     (base-60 notation of YAML 1.1), and SLURM would read 7200 as minutes.
     Zero (for SLURM: no limit) is refused: XBulk needs a limit, from which
     pw.x's max_seconds is set. Raises ValueError with the reason.
-    Used by _convert (type "time") and config.walltime_seconds.
+    Used by _convert (type "time") and cluster.walltime_seconds.
     """
     if not isinstance(text, str):
         raise ValueError(f"write it between quotes, e.g. \"02:00:00\" (got {text!r})")
@@ -276,7 +276,7 @@ def check_option(name, value):
     """Return None if sbatch accepts "--name=value" (as far as the man page
     says), else a short message. name: the long name without "--", as written
     in the YAML; value: as read from YAML. Used by check_options and
-    config._sbatch_options."""
+    cluster._sbatch_options."""
     problem = _name_problem(name)
     if problem:
         return problem
@@ -300,7 +300,7 @@ def check_options(options):
     about the first problem. options: {name: value}, e.g. cluster.sbatch merged
     with the override of one kind of calculation. First every option alone,
     then the relations of the database (rules.check_relations), compared on the
-    normalized values and shown as written. Used by config._cluster."""
+    normalized values and shown as written. Used by cluster.read_cluster."""
     for name, value in options.items():
         problem = check_option(name, value)
         if problem:
@@ -328,12 +328,17 @@ def format_option(name, value):
 
 # ---------------------------------------------------- agreement with pw.x
 
-# pw.x command line options of the parallelization levels (QE
-# Modules/command_line_options.f90): every alias -> one name
+# pw.x command line options of the parallelization levels, every alias -> one
+# name, exactly as the CASE lines of QE 7.4.1 Modules/command_line_options.f90
+# (read 2026-12-11). An option not listed there (e.g. "-pools") is only
+# reported by pw.x as an "unexpected argument" and ignored: it is not read here.
+# "-nt" and its aliases set both the task groups and nyfft (nyfft_ = ntg_).
 _PW_FLAGS = {
-    "-ni": "images", "-nimage": "images", "-nimages": "images", "-images": "images",
-    "-nk": "pools", "-npool": "pools", "-npools": "pools", "-pools": "pools",
+    "-ni": "images", "-nimage": "images", "-nimages": "images", "-npot": "images",
+    "-nk": "pools", "-npool": "pools", "-npools": "pools",
     "-nb": "bands", "-nband": "bands", "-nbgrp": "bands", "-nband_group": "bands",
+    "-nt": "taskgroups", "-ntg": "taskgroups", "-ntask_groups": "taskgroups",
+    "-nyfft": "taskgroups",
     "-nd": "diag", "-ndiag": "diag", "-northo": "diag", "-nproc_diag": "diag",
     "-nproc_ortho": "diag",
 }
@@ -405,19 +410,31 @@ def check_launch(options, setup, pw_command):
     setup:      the shell lines before pw.x (cluster.setup)
     pw_command: the command without -input (cluster.pw_command), or None
 
-    Checks, in order:
+    Checks, in order (sources: QE 7.4.1, read on GitLab on 2026-12-11):
     1. MPI processes of the command (-np, -n, --ntasks) = tasks of the job
        (ntasks, or nodes x ntasks-per-node);
-    2. pw.x levels: images divide the processes, pools divide the processes
-       of an image, band groups those of a pool (pw.x stops otherwise:
-       Modules/mp_images.f90, mp_pools.f90, mp_bands.f90);
-    3. -nd is a square (pw.x uses a square grid of processes for the
-       diagonalization, and silently takes a smaller one);
-    4. OMP_NUM_THREADS=<n> in setup and PE=<n> of mpirun --map-by equal
+    2. pw.x levels, each 1 <= n <= the processes of the level above and a
+       divisor of them, or pw.x stops (errore): images of all processes
+       (Modules/mp_images.f90: "n. of images must be divisor of nproc"),
+       pools of an image (mp_pools.f90: "invalid number of pools,
+       parent_nproc /= nproc_pool * npool"), band groups of a pool
+       (mp_bands.f90: "n. of band groups must be divisor of parent_nproc");
+    3. task groups (-nt, = nyfft): they divide the processes of a band group
+       (mp_bands.f90: "nyfft value incompatible with nproc_bgrp"); with GPUs
+       (a GPU build) more than 1 stops pw.x (Modules/mp_global.f90, under
+       __CUDA: "No task groups for GPUs");
+    4. -nd: pw.x takes min(-nd, processes of its group), then the largest
+       square not above it (LAXlib/la_helper.f90 init_ortho_group,
+       distools.f90 grid2d_dims: INT(SQRT(n))**2), SILENTLY: a non-square
+       value, or one above the processes, would not be what is used;
+    5. OMP_NUM_THREADS=<n> in setup and PE=<n> of mpirun --map-by equal
        cpus-per-task (each MPI process has cpus-per-task CPUs);
-    5. tasks per node >= GPUs per node (pw.x uses one GPU per MPI process:
-       more GPUs than processes would stay idle).
-    Used by config._cluster.
+    6. tasks per node >= GPUs per node. NOT a rule of pw.x (QE 7.4.1 only
+       warns, Modules/environment.f90, when the processes exceed twice the
+       GPUs: "High GPU oversubscription"): a rule of good use, since QE's GPU
+       version runs one MPI process per GPU and the GPUs beyond the
+       processes would be paid for and stay idle.
+    Used by cluster.read_cluster.
     """
     normalized = normalize(options)
     numbers = _launch_numbers(pw_command) if pw_command else None
@@ -437,7 +454,8 @@ def check_launch(options, setup, pw_command):
             return (f"pw_command starts {processes} MPI processes, but the job has {tasks} "
                     "task(s) (ntasks, or nodes x ntasks-per-node): make them equal, or use "
                     "$SLURM_NTASKS in pw_command")
-        # 2. parallelization levels of pw.x
+        # 2. parallelization levels of pw.x; left: processes of one group of
+        #    the level (n > left also fails: left % n = left)
         total = processes if processes is not None else tasks
         if total is not None:
             left = total
@@ -447,24 +465,36 @@ def check_launch(options, setup, pw_command):
                     return (f"pw.x {flag} {n}: the {level} must divide the MPI processes "
                             f"({left} at this level, {total} in total); pw.x stops otherwise")
                 left //= n
-        # 3. square diagonalization grid
+            # 3. task groups: a divisor of the processes of a band group
+            groups = levels.get("taskgroups", 1)
+            if groups < 1 or left % groups:
+                return (f"pw.x -nt {groups}: the task groups must divide the processes of "
+                        f"a band group ({left}); pw.x stops otherwise")
+        if levels.get("taskgroups", 1) > 1 and _gpus_per_node(options, normalized):
+            return (f"pw.x -nt {levels['taskgroups']}: pw.x built for GPUs stops with "
+                    "\"No task groups for GPUs\": leave out -nt")
+        # 4. diagonalization grid: a square, not above the processes
         diag = levels.get("diag")
         if diag is not None and round(diag ** 0.5) ** 2 != diag:
             return (f"pw.x -nd {diag}: the diagonalization uses a square number of "
-                    "processes (1, 4, 9, ...); pw.x would silently use a smaller one")
-        # 4b. PE=<n> of --map-by
+                    f"processes (1, 4, 9, ...); pw.x would silently use "
+                    f"{int(diag ** 0.5) ** 2}")
+        if diag is not None and total is not None and diag > total:
+            return (f"pw.x -nd {diag}: more than the {total} MPI processes; pw.x would "
+                    "silently use fewer")
+        # 5b. PE=<n> of --map-by
         if pe is not None and cpus is not None and pe != cpus:
             return (f"pw_command binds {pe} cores per process (PE={pe}), but cpus-per-task "
                     f"is {cpus}: make them equal, or use PE=$SLURM_CPUS_PER_TASK")
 
-    # 4a. OpenMP threads
+    # 5a. OpenMP threads
     threads = [int(m[1]) for line in setup
                for m in re.finditer(r"\bOMP_NUM_THREADS=(\d+)\b", line)]
     if threads and cpus is not None and threads[-1] != cpus:
         return (f"setup sets OMP_NUM_THREADS={threads[-1]}, but cpus-per-task is {cpus}: "
                 "make them equal, or use OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK")
 
-    # 5. one GPU per MPI process
+    # 6. one GPU per MPI process (a rule of good use, see above)
     gpus = _gpus_per_node(options, normalized)
     if gpus is not None and per_node is not None and per_node < gpus:
         return (f"{gpus} GPUs per node but {per_node} task(s) per node: pw.x uses one GPU "

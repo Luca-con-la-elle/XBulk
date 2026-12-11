@@ -25,6 +25,7 @@ XBulk --help
 
 ```bash
 cp input_template.yaml Si.yaml      # fill in PART 1 (physics) and PART 2 (computation)
+                                    # (or input_template_short.yaml: one line per entry)
 python examples/write_test_input.py Si.yaml   # optional: every pw.x input and job script, no SLURM
 XBulk run Si.yaml --dry-run         # optional: inputs and job script of the first phase
 XBulk run Si.yaml                   # start (or resume) the run
@@ -32,7 +33,8 @@ XBulk status                        # all runs, one line each
 XBulk status Si.yaml                # this run in detail
 ```
 
-[input_template.yaml](input_template.yaml) explains every option: meaning, units,
+[input_template_short.yaml](input_template_short.yaml) has every entry with one line
+(units, allowed values, default); [input_template.yaml](input_template.yaml) explains every option: meaning, units,
 allowed values, default, and what XBulk does with it. Every `sbatch` option can be
 given in the `cluster` section, also per kind of calculation (`sbatch_by_kind`, e.g.
 more time for a vc-relax); XBulk checks them, and their agreement with
@@ -48,6 +50,7 @@ more time for a vc-relax); XBulk checks them, and their agreement with
 | `XBulk status [file.yaml]` | all registered runs, or one run in detail (table, SLURM state, last log lines) |
 | `XBulk log file.yaml [-n N]` | the log of the run |
 | `XBulk stop file.yaml` | cancel the jobs of the run (`XBulk run` resumes) |
+| `XBulk check file.yaml [--new]` | on a new cluster, before the first run: tests sbatch, squeue, python, pw.x and the folders, on the login node and in two small jobs; again: shows their reports |
 | `XBulk results file.yaml` | write results.json, tables and plots again (e.g. after changing `plotting.STYLE`) |
 
 Every command also accepts the run folder instead of the YAML.
@@ -84,7 +87,8 @@ cutoff -> k-points -> [vc-relax] -> [relax] -> E(V) + fit -> [verification] -> [
 - If the verification raises the cutoff or the grid, the relaxations and the E(V)
   are repeated with the raised values.
 - If the cell moves by more than 5 % from the one where the cutoff and k-points were
-  converged, everything is repeated at the new cell (`recheck`).
+  converged, everything is repeated at the new cell (`recheck`); a cutoff or grid
+  raised by the verification before is kept as the least value.
 
 ## Development
 

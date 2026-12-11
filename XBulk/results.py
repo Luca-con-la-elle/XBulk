@@ -190,7 +190,11 @@ def _plots(config, state, folder):
         for role in ("ecutwfc", "kpoints"):
             if role in last and last["main"] == main["targets"]["main"]:
                 r = last[role]
-                labels[role] += f": ΔV₀ {r['dV0_percent']:.3f} %, ΔB₀ {r['dB0_percent']:.2f} %"
+                # ± the noise of the difference (phases.compare_fits), if known
+                sv = f" ± {r['sigma_V0_percent']:.3f}" if "sigma_V0_percent" in r else ""
+                sb = f" ± {r['sigma_B0_percent']:.2f}" if "sigma_B0_percent" in r else ""
+                labels[role] += (f": ΔV₀ {r['dV0_percent']:.3f}{sv} %, "
+                                 f"ΔB₀ {r['dB0_percent']:.2f}{sb} %")
         curves = []
         for role, key in main["targets"].items():
             f, cs = fit_sweep(state, key)

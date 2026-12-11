@@ -22,7 +22,8 @@ Files of a run, in config.run_folder (<run_dir>/<prefix>/):
     1_cutoff/, 2_kpoints/, ...  one folder per phase (phases.phase_folder):
                         <name>.pwi, .pwo, .end (and .pwo.1, ... of restarts)
     jobs/               job scripts and SLURM logs
-    lock/               exists while someone works on the run
+    lock/               exists while someone works on the run (owner: token, who, when)
+    lock.break/         exists for a moment while a stale lock is removed (Lock._break)
     error.json          the last failure of "XBulk advance" run by a job
                         (record_error): shown by status, removed by "XBulk run"
 pw.x's own files (outdir) go to config.scratch_folder/<phase folder>.
@@ -39,6 +40,7 @@ import shutil
 import socket
 import subprocess
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 
@@ -72,6 +74,9 @@ LOCK_STALE = 900         # s
 # a stale lock lives, so a lock left by a dead process is removed first.
 # Used by cli.py for "XBulk advance".
 JOB_LOCK_WAIT = LOCK_STALE + 60     # s
+# A lock.break (Lock._break) older than this was left by a process that died
+# while removing a stale lock, which takes milliseconds
+BREAK_STALE = 60    # s
 
 
 class BusyError(RuntimeError):
@@ -111,29 +116,61 @@ class Lock:
     (flock) are not always available. Whoever finds it taken WAITS (polling
     every second): giving up could leave a phase where every task has ended
     but none has moved the run forward. A lock older than `stale` seconds was
-    left by a process that died, and is removed.
+    left by a process that died, and is removed (_break).
+
+    Two rules keep two processes from ever holding it together:
+    - Removing a stale lock is done by one process at a time, under a second
+      lock, <run>/lock.break (also a mkdir), and only after checking its age
+      AGAIN under it. Without this, two processes could both see the same old
+      lock: the first removes it and takes a new one, the second, which had
+      already decided, removes the new one, and both go on.
+    - Each lock holds a random token (uuid4) in lock/owner, and its holder
+      removes it on release only if the token is still its own: a process that
+      held it longer than `stale` (its lock was taken as dead and broken) must
+      not remove the lock of the process that came after.
     """
 
     def __init__(self, folder, wait=LOCK_WAIT, stale=LOCK_STALE, sleep=time.sleep):
         self.path = Path(folder) / "lock"
+        self.breaking = Path(folder) / "lock.break"
         self.wait, self.stale, self.sleep = wait, stale, sleep
+        self.token = None            # set while this object holds the lock
+
+    def _age(self, path):
+        """Seconds since path (a lock folder) was last modified (the owner
+        file written inside counts), or None if it does not exist."""
+        try:
+            return time.time() - path.stat().st_mtime
+        except FileNotFoundError:
+            return None
+
+    def _owner(self):
+        """The token written in lock/owner, or None (no lock, no file yet)."""
+        try:
+            return (self.path / "owner").read_text().split()[0]
+        except (OSError, IndexError):
+            return None
 
     def __enter__(self):
         waited = 0
         while True:
+            token = uuid.uuid4().hex
             try:
                 self.path.mkdir()
-                (self.path / "owner").write_text(f"{who()} {now()}\n")
-                return self
             except FileExistsError:
                 pass
-            try:
-                age = time.time() - self.path.stat().st_mtime
-            except FileNotFoundError:        # released in the meantime: try again
+            else:
+                try:
+                    (self.path / "owner").write_text(f"{token} {who()} {now()}\n")
+                except FileNotFoundError:    # removed by hand in the meantime: try again
+                    continue
+                self.token = token
+                return self
+            age = self._age(self.path)
+            if age is None:                  # released in the meantime: try again
                 continue
             if age > self.stale:
-                log.warning("removing a lock left %.0f s ago by a process that died", age)
-                shutil.rmtree(self.path, ignore_errors=True)
+                self._break()
                 continue
             if waited >= self.wait:
                 raise BusyError(f"{self.path} is held by another XBulk since {age:.0f} s; "
@@ -141,7 +178,39 @@ class Lock:
             self.sleep(1)
             waited += 1
 
+    def _break(self):
+        """Remove the lock if it is (still) stale, as the only process doing it
+        (see the class docstring). If another process is breaking it, wait one
+        second and let the caller look again. A lock.break left by a process
+        that died while breaking (older than BREAK_STALE: breaking takes
+        milliseconds) is removed. Used by __enter__."""
+        try:
+            self.breaking.mkdir()
+        except FileExistsError:
+            age = self._age(self.breaking)
+            if age is not None and age > BREAK_STALE:
+                shutil.rmtree(self.breaking, ignore_errors=True)
+            else:
+                self.sleep(1)
+            return
+        try:
+            # again, now that nobody else can be removing it: if another
+            # process broke the old lock and took a new one, this one is fresh
+            age = self._age(self.path)
+            if age is not None and age > self.stale:
+                log.warning("removing a lock left %.0f s ago by a process that died", age)
+                shutil.rmtree(self.path, ignore_errors=True)
+        finally:
+            shutil.rmtree(self.breaking, ignore_errors=True)
+
     def __exit__(self, *exc):
+        if self.token is None:
+            return
+        token, self.token = self.token, None
+        if self._owner() != token:
+            log.warning("the lock of %s was taken by another XBulk (held more than %d s): "
+                        "left in place", self.path.parent, self.stale)
+            return
         shutil.rmtree(self.path, ignore_errors=True)
 
 
@@ -157,7 +226,7 @@ def load_state(folder):
     # copy of the input): a run started before has none
     for key, empty in (("structures", {}), ("eos", {}), ("main", None), ("verification", []),
                        ("pass", 1), ("start", None), ("rechecks", []), ("geometry", 1),
-                       ("source_dir", None), ("pseudos", {})):
+                       ("source_dir", None), ("pseudos", {}), ("floor", None)):
         state.setdefault(key, empty)
     for calc in state["calculations"].values():
         for key, empty in (("volume_factor", 1.0), ("structure", None), ("sweep", None),
@@ -188,7 +257,10 @@ def _new_state(config):
             "created": now(), "phase": None,
             "stop_reason": None, "chosen": {"ecutwfc": None, "kpoints": None},
             "jobs": [], "calculations": {}, "structures": {}, "eos": {}, "main": None,
-            "verification": [], "pass": 1, "start": None, "rechecks": [], "geometry": 1}
+            "verification": [], "pass": 1, "start": None, "rechecks": [], "geometry": 1,
+            # values raised by the verification: the least the sweeps may choose,
+            # also in a later pass (phases._with_floor)
+            "floor": None}
 
 
 def _changed_pseudos(config, state):
@@ -332,11 +404,13 @@ def _step(config, state, from_job, run):
         if len(ended) < len(submitted):
             if from_job:
                 return f"{phase}: {len(submitted) - len(ended)} task(s) still running"
-            # By hand: ask SLURM. A task that SLURM gives as finished but has
-            # no marker died (walltime, node failure): collect it as it is.
+            # By hand (or the watchdog): ask SLURM (squeue). A task that has
+            # left the queue, or is listed as ended, but has no marker died
+            # (walltime, node failure): collect it as it is. If squeue fails,
+            # SlurmError goes up: no task is taken for dead on a missing answer.
             states = job_states(sorted({c["job"].split("_")[0] for c in submitted}), run)
             active = [c for c in submitted if c not in ended
-                      and not is_finished(states.get(c["job"], "PENDING"))]
+                      and not is_finished(states.get(c["job"]))]
             if active:
                 return f"{phase}: {len(active)} calculation(s) still queued or running"
         _collect(config, state, submitted)
@@ -642,6 +716,10 @@ def status_text(config, run=subprocess.run, log_lines=10):
         lines.append(f"chosen ecutwfc: {chosen['ecutwfc']:g} Ry")
     if chosen["kpoints"] is not None:
         lines.append(f"chosen k-points: {'x'.join(str(n) for n in chosen['kpoints'])}")
+    floor = state.get("floor")
+    if floor:
+        lines.append(f"least values (raised by the verification, kept across passes): "
+                     f"{floor['ecutwfc']:g} Ry, {'x'.join(str(n) for n in floor['kpoints'])}")
     if state["stop_reason"]:
         lines.append(f"STOPPED: {state['stop_reason']}")
     error = read_error(folder)
@@ -666,28 +744,38 @@ def status_text(config, run=subprocess.run, log_lines=10):
     for result in state["verification"]:
         for role in ("ecutwfc", "kpoints"):
             r = result[role]
+            # +- the noise of the difference (phases.compare_fits; absent in
+            # rounds of runs started before 2026-12-11)
+            sv = f" +- {r['sigma_V0_percent']:.4f}" if "sigma_V0_percent" in r else ""
+            sb = f" +- {r['sigma_B0_percent']:.3f}" if "sigma_B0_percent" in r else ""
+            verdict = {"ok": "ok", "raise": "not converged", "noise": "within the noise"}[
+                r.get("verdict", "ok" if r["passed"] else "raise")]
+            if r.get("resolved") is False and verdict == "ok":
+                verdict = "ok, but not resolved: noise of the fits > tolerance"
             lines.append(f"  verify round {result['round']} {role}: dV0 = "
-                         f"{r['dV0_percent']:.4f} %, dB0 = {r['dB0_percent']:.3f} % "
-                         f"({'ok' if r['passed'] else 'not converged'})")
+                         f"{r['dV0_percent']:.4f}{sv} %, dB0 = {r['dB0_percent']:.3f}{sb} % "
+                         f"({verdict})")
     if state["phase"] == "done":
         lines.append(phases.done_message(config, state))
 
     submitted = [c for c in state["calculations"].values() if c["status"] == "submitted"]
     arrays = sorted({c["job"].split("_")[0] for c in submitted})
     watchdogs = {e["id"]: e for e in state["jobs"] if e["id"] in arrays}
+    # live: the tasks squeue still lists (job_states: a missing one has ended),
+    # or None if SLURM could not be asked: then nothing is said about them
     try:
         live = job_states(arrays + [e["watchdog"] for e in watchdogs.values()
                                     if e.get("watchdog")], run)
-    except Exception as error:                     # sacct missing or slow: still show the rest
-        live, lines = {}, lines + [f"(SLURM state not available: {error})"]
+    except Exception as error:                     # squeue missing or slow: still show the rest
+        live, lines = None, lines + [f"(SLURM state not available: {error})"]
     # Stalled: every submitted task has ended for SLURM, but the run has not
     # moved on (the advance of the last task failed, or tasks died without
     # their marker). Only "XBulk run" (or the watchdog job) moves it now.
-    if (submitted and not state["stop_reason"] and live
-            and all(is_finished(live.get(c["job"], "PENDING")) for c in submitted)):
+    if (submitted and not state["stop_reason"] and live is not None
+            and all(is_finished(live.get(c["job"])) for c in submitted)):
         # a watchdog still waiting or running will move it on by itself
         coming = [e["watchdog"] for e in watchdogs.values() if e.get("watchdog")
-                  and not is_finished(live.get(e["watchdog"], "PENDING"))]
+                  and not is_finished(live.get(e["watchdog"]))]
         if coming:
             lines.insert(2, f"every task of {state['phase']} has ended: the watchdog job "
                             f"{coming[0]} will move the run on")
@@ -715,8 +803,10 @@ def status_text(config, run=subprocess.run, log_lines=10):
                   f"  {'value':<28} {'status':<10} {'slurm':<11} {'dE meV/at':>10} "
                   f"{'P kbar':>9} {'restarts':>8}"]
         for c in calcs:
-            slurm = live.get(c["job"], "") if c["status"] == "submitted" else \
-                "reused" if c.get("reused") else ""
+            # a submitted task no longer listed by squeue has ended ("ended":
+            # its marker is read by the next advance)
+            slurm = ("?" if live is None else live.get(c["job"], "ended")) \
+                if c["status"] == "submitted" else "reused" if c.get("reused") else ""
             de = f"{(c['energy'] - reference) * 1000:10.3f}" if c["energy"] is not None \
                 and reference is not None else " " * 10
             p = f"{c['pressure']:9.2f}" if c["pressure"] is not None else " " * 9

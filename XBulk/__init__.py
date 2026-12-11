@@ -24,7 +24,8 @@ How the modules work together (PLAN.md, section 6; README.md for the user):
            -> qe_input.py    pw_input: the pw.x input (ASE), calculation_name
                 -> structure.py    build_atoms: cell (lattice.py) + atoms, scaled to a volume
                 -> kpoints.py      check_grid: the grid respects the lattice symmetry
-           -> slurm.py       job_script, sbatch (job array), sacct, scancel
+           -> slurm.py       job_script, sbatch (job array), squeue, scancel
+           check.py      "XBulk check": test a new cluster (login node + two small jobs)
            -> results.py     results.json, CSV tables; plots by plotting.py
     each task of a job: pw.x, then "XBulk advance <run folder>" (the same advance)
 

@@ -185,13 +185,33 @@ def test_script_ends_with_the_code_of_advance():
 # ------------------------------------------------------------------ job_states
 
 def test_states():
+    """squeue lists every job of the user, one line per task: only the asked
+    jobs are kept; a grouped pending line (old squeue) is expanded; a task just
+    ended (still listed for a few minutes) keeps its state."""
     run = FakeRun(stdout="100_0|COMPLETED\n100_1|RUNNING\n100_[2-4,7%2]|PENDING\n"
-                         "101_0|CANCELLED by 1234\n")
-    states = job_states(["100", "101"], run=run)
+                         "101|PENDING\n555_0|RUNNING\n556|RUNNING\n")
+    states = job_states(["100", "101"], run=run, user="me")
     assert states == {"100_0": "COMPLETED", "100_1": "RUNNING", "100_2": "PENDING",
                       "100_3": "PENDING", "100_4": "PENDING", "100_7": "PENDING",
-                      "101_0": "CANCELLED"}
-    assert run.commands[0][:3] == ["sacct", "-j", "100,101"]
+                      "101": "PENDING"}
+    assert run.commands == [["squeue", "-h", "-r", "-u", "me", "-o", "%i|%T"]]
+
+
+def test_missing_task_has_ended():
+    """A task that squeue no longer lists has left the queue: ended. This is
+    how a task that died without its marker is found (orchestrator._step)."""
+    states = job_states(["100"], run=FakeRun(stdout="100_1|RUNNING\n"), user="me")
+    assert is_finished(states.get("100_0")) and not is_finished(states.get("100_1"))
+
+
+def test_squeue_failure_is_an_error_not_an_empty_queue():
+    """If squeue fails, nothing may be read as ended (a live task would be
+    collected as dead): the error goes up."""
+    run = FakeRun(returncode=1, stderr="slurm_load_jobs error: Unable to contact slurm "
+                                       "controller (connect failure)")
+    with pytest.raises(SlurmError) as error:
+        job_states(["100"], run=run, user="me")
+    assert error.value.transient
 
 
 def test_states_of_nothing():
@@ -201,7 +221,8 @@ def test_states_of_nothing():
 
 @pytest.mark.parametrize("state, finished", [
     ("COMPLETED", True), ("TIMEOUT", True), ("CANCELLED", True), ("FAILED", True),
-    ("PENDING", False), ("RUNNING", False), ("REQUEUED", False)])
+    (None, True), ("PENDING", False), ("RUNNING", False), ("COMPLETING", False),
+    ("REQUEUED", False)])
 def test_is_finished(state, finished):
     assert is_finished(state) is finished
 

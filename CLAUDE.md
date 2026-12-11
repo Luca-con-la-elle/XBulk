@@ -17,6 +17,7 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - Every file (code, tests, example YAML) must have detailed comments: what each part does, how it works
   and why. For each function, also say which other functions or modules use its result
   (write "planned" if that code does not exist yet). Keep these references up to date.
+  `tests/test_references.py` fails on a `module.name` in a comment or docstring that does not exist.
   In YAML files, explain every option: meaning, units, allowed values, default.
 - Every new module comes with pytest tests. Tell me when a stage is complete so I can commit.
 
@@ -95,10 +96,13 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - Example inputs: `python examples/write_test_input.py file.yaml` (whole sequence in `<prefix>_inputs/`, job
   scripts in `<prefix>_inputs/jobs/`; `--help`)
 - Read outputs: `python examples/read_test_output.py run.pwo [...]` (`--short`, `--calculation`)
-- New input: copy `input_template.yaml` (root; filled examples in `examples/`). User docs: `README.md`
+- New input: copy `input_template.yaml` (root; filled examples in `examples/`), or its one-line-per-entry
+  copy `input_template_short.yaml`: a new entry goes in both (a test compares their keys). User docs: `README.md`
 - pw.x / sbatch databases: edit `XBulk/data/pw_input.yaml` or `sbatch_options.yaml` (format in their headers),
   then run `pytest` (a new sbatch option also needs its line in `input_template.yaml`, PART 3)
 - Plot layout: `STYLE` in `XBulk/plotting.py`, then `XBulk results file.yaml`
 - Runs: `XBulk run file.yaml [--dry-run]`, `XBulk status [file.yaml]`, `XBulk log file.yaml [-n N]`,
   `XBulk stop file.yaml` (also `python -m XBulk ...`; every command also takes the run folder).
   --dry-run is an optional check (new run only).
+- New cluster: `XBulk check file.yaml` (then again to read the reports; `--new` to redo it).
+  SLURM states come from `squeue` only (never `sacct`): a task no longer listed has ended.

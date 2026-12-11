@@ -177,8 +177,16 @@ def test_launch_leonardo():
     ({"ntasks": 8}, [], "mpirun -np $SLURM_NTASKS pw.x -ni 2 -npool 3", "-nk 3"),
     ({"ntasks": 8}, [], "srun pw.x -ni 3", "pw.x -ni 3: the images"),
     ({"ntasks": 8}, [], "srun pw.x -nk 4 -nb 3", "pw.x -nb 3"),
-    # 3. square diagonalization grid
-    ({"ntasks": 8}, [], "srun pw.x -nd 2", "pw.x -nd 2"),
+    ({"ntasks": 8}, [], "srun pw.x -npot 3", "pw.x -ni 3"),          # alias of -ni (QE 7.4.1)
+    # 3. task groups (-nt = -ntg = -nyfft): divide a band group; none with GPUs
+    ({"ntasks": 8}, [], "srun pw.x -nk 2 -nt 3", "the task groups must divide the processes "
+                                                 "of a band group (4)"),
+    ({"ntasks": 8}, [], "srun pw.x -nyfft 3", "pw.x -nt 3"),
+    ({"ntasks-per-node": 4, "gres": "gpu:4"}, [], "srun pw.x -ntg 2", "No task groups for GPUs"),
+    # 4. diagonalization grid: square, not above the processes
+    ({"ntasks": 8}, [], "srun pw.x -nd 2", "pw.x would silently use 1"),
+    ({"ntasks": 8}, [], "srun pw.x -ndiag 6", "pw.x would silently use 4"),
+    ({"ntasks": 8}, [], "srun pw.x -nd 16", "more than the 8 MPI processes"),
     # 4. threads
     ({"cpus-per-task": 8}, ["export OMP_NUM_THREADS=4"], "pw.x", "OMP_NUM_THREADS=4"),
     ({"cpus-per-task": 8}, [], "mpirun --map-by socket:PE=4 pw.x", "PE=4"),
@@ -199,6 +207,9 @@ def test_launch_problems(options, setup, command, message):
     ({"ntasks-per-node": 4, "gres": "gpu:4"}, [], "pw.x"),
     ({"ntasks-per-node": 8, "gres": "gpu:4"}, [], "pw.x"),     # GPUs shared: allowed
     ({"ntasks": 4}, [], "mpirun -np 4 'pw.x"),                 # cannot be split: skipped
+    ({"ntasks": 8}, [], "mpirun -np 8 pw.x -nk 2 -nt 2"),      # task groups divide 4
+    ({"ntasks": 8}, [], "mpirun -np 8 pw.x -pools 3"),         # not a pw.x option: ignored
+    ({"ntasks": 8}, [], "mpirun -np 8 pw.x -images 3"),        # (pw.x: "unexpected argument")
 ])
 def test_launch_fine(options, setup, command):
     assert check_launch(options, setup, command) is None

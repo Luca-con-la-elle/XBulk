@@ -15,7 +15,7 @@ All DFT calculations run on a SLURM cluster.
 ## 1. Constraints (cluster)
 
 - Scheduler: **SLURM**. No calculation may run on the login node: every `pw.x` run goes through `sbatch`.
-- The Python driver runs on the login node **only for short operations** (writing inputs, calling `sbatch`/`sacct`, parsing). No long polling loops.
+- The Python driver runs on the login node **only for short operations** (writing inputs, calling `sbatch`/`squeue`, parsing). No long polling loops.
 - XBulk is a command (`XBulk`, installed by `install.sh` in `~/.local/bin`; no venv to activate). Commands
   finish immediately (`cli.py`):
   - `XBulk run file.yaml [--dry-run]`: starts a run, or resumes a stopped one (failed calculations run again,
@@ -23,6 +23,12 @@ All DFT calculations run on a SLURM cluster.
   - `XBulk status [file.yaml]`: all runs (registry `~/.xbulk/runs.json`), or one run in detail (table, SLURM
     state, last log lines);
   - `XBulk log file.yaml [-n N]`, `XBulk stop file.yaml` (cancels the jobs; `XBulk run` resumes);
+  - `XBulk check file.yaml [--new]` (2026-12-11, `check.py`): test of a new cluster before the first run.
+    On the login node: `squeue`, `sbatch --test-only` of the job script of every kind used and of the
+    watchdog. Then two small jobs (options of the scf tasks with 10 min; options of the watchdog) that test
+    on the node: pw.x after `setup`, the python of XBulk, `squeue` and `sbatch --test-only` from the node,
+    run folder and scratch writable (report in bash, `<run>/check/report_<role>.txt`). Called again it
+    shows the reports; it never waits and never touches the run;
   - `XBulk advance file.yaml`: run by the jobs themselves (hidden from the help).
 - **The jobs move the run forward** (decision of 2026-12-09, no extra job on another partition): each phase
   is one **job array** (`sbatch --array=0-N`; task i runs calculation i). Each task, after pw.x, writes
@@ -30,10 +36,22 @@ All DFT calculations run on a SLURM cluster.
   `XBulk run` that started the run. Only the last task to finish (all markers present) acts: it reads the
   outputs, restarts the runs stopped by `max_seconds` (`restart_mode='restart'`, at most `max_restarts`),
   applies the convergence rule (one more point, or the next phase) and submits. A task that dies without a
-  marker (walltime, node failure) is found by `XBulk run`, which asks `sacct`.
+  marker (walltime, node failure) is found by the watchdog or `XBulk run`, which ask `squeue`.
+- **SLURM states from `squeue` only** (decision of 2026-12-11, `slurm.job_states`; `sacct` needs the
+  accounting database, not configured everywhere): `squeue -h -r -u <user> -o "%i|%T"`, filtered by job id
+  (not `-j`: squeue fails with "Invalid job id" for a job that has left the queue). A task **not listed has
+  ended** (`is_finished(None)`): safe because sbatch returns only after the controller has stored the job,
+  and a failing squeue raises `SlurmError` (never an empty answer), so a live task is never taken for dead.
 - **Lock**: a folder `<run>/lock` made with `os.mkdir` (atomic also on GPFS/Lustre); whoever finds it waits,
   a lock older than 15 min is removed. Each task writes its marker before taking the lock, so the last one
-  always sees every marker.
+  always sees every marker. Never two holders (2026-12-11, `orchestrator.Lock`): a stale lock is removed
+  under a second lock, `<run>/lock.break` (mkdir; left by a dead process after 60 s), and only if it is
+  still stale once that is held (two processes that saw the same old lock: the second would otherwise remove
+  the new lock of the first); each lock holds a random token in `lock/owner`, and its holder removes it only
+  if the token is still its own (a holder slower than 15 min does not remove the lock of the next one).
+- **Folders of the jobs** (2026-12-11, `config._job_folder`): run folder and scratch folder without spaces,
+  `%`, quotes or `\`, refused when the YAML is read: `#SBATCH --output=<run folder>/jobs/...` is not quoted
+  and `%` is a SLURM placeholder.
 - The state lives in `<run>/state.json` (JSON, written atomically), never only in memory, with a hash of the
   YAML: if the physics of the YAML changes, XBulk stops (new prefix needed); `cluster`, `run_dir`,
   `scratch_dir`, `max_restarts`, `keep_tmp`, `max_extra`, `verification`, `recheck` may change. Every action
@@ -56,9 +74,16 @@ All DFT calculations run on a SLURM cluster.
   - **Per kind of calculation**: `cluster.sbatch_by_kind` (`scf`, `relax`, `vc-relax`, `vc-relax-shape`)
     replaces single options for the jobs of one kind (e.g. more time for a vc-relax); each job array has
     one kind (`orchestrator._submit` checks it) and gets `Cluster.options(kind)`.
-  - **Agreement with pw.x** (`sbatch_keys.check_launch`, per kind, only numbers written as such):
-    `-np` / `-n` = tasks of the job; `-ni`, `-nk`, `-nb` divide the processes; `-nd` a square;
-    `OMP_NUM_THREADS` and `PE=` = `cpus-per-task`; tasks per node ≥ GPUs per node.
+  - **Agreement with pw.x** (`sbatch_keys.check_launch`, per kind, only numbers written as such; rules
+    read in the QE 7.4.1 source on 2026-12-11, file and message in the docstring): `-np` / `-n` = tasks of
+    the job; `-ni`, `-nk`, `-nb` each between 1 and the processes of the level above and a divisor of them
+    (`mp_images.f90`, `mp_pools.f90`, `mp_bands.f90`: pw.x stops); `-nt` (= `-ntg` = `-nyfft`) divides the
+    processes of a band group, and with GPUs is refused (`mp_global.f90`, `__CUDA`: "No task groups for
+    GPUs"); `-nd` a square and not above the processes (`la_helper.f90`, `distools.f90`: pw.x silently takes
+    min(-nd, processes) rounded down to a square); `OMP_NUM_THREADS` and `PE=` = `cpus-per-task`; tasks per
+    node ≥ GPUs per node (not a pw.x rule: QE only warns above 2 processes per GPU; GPUs beyond the
+    processes would stay idle). Aliases exactly those of `command_line_options.f90` (`-npot` = `-ni`;
+    `-pools`, `-images` are not pw.x options and are not read).
 - Code is developed locally, pushed to a private git remote, and pulled on the cluster (`git pull`).
 
 ---
@@ -194,6 +219,15 @@ On the cutoff data it chooses 80 Ry and stops at 110 Ry.
 Phase A tests one geometry only, so the final result is tested directly:
 - repeat the EOS once with the next cutoff of the sweep, and once with the next k-grid, at the same volumes;
 - accept if V₀ changes by less than 0.1 % and B₀ by less than 1 % (`verification.volume_tol`, `bulk_tol`);
+- **noise of the fits** (decision of 2026-12-11, `phases.compare_fits`): for V₀ and B₀, d = 100 |q₂ − q₁| / q₁
+  and its standard error s = 100 √(σ₁² + σ₂²) / q₁ (σ from the covariance of `curve_fit`; the squares add
+  because the two sweeps have independent noise). d < tol → ok; d ≥ tol and d > 2s → a real change, raise;
+  d ≥ tol and d ≤ 2s → the change may be only noise: **stop** with a message (reduce the noise or widen the
+  tolerances), instead of raising up to `max_rounds` times for nothing. The plan said "stop if 2s ≥ tol";
+  restricted to d ≤ 2s, because a change well above the noise (e.g. 5 % with s = 0.2 %) is real and must be
+  raised. An ok with 2s ≥ tol is accepted with a warning (`resolved: false`). Monte Carlo check of the
+  errors (BM data, Gaussian noise, 9 and 15 points, 2000 pairs): |d| ≤ 2s in 93-96 % of the cases, as
+  expected for a t distribution with 5 degrees of freedom, so s is a calibrated error;
 - otherwise raise the parameter that failed: the E(V) at the new values becomes the main one (reused if
   already computed), and repeat, at most `verification.max_rounds` times (`phases._decide_round`);
 - with `vc_relax` or `relax` (decision of 2026-12-10), a raise first repeats the vc-relax / relax with the
@@ -203,6 +237,12 @@ Phase A tests one geometry only, so the final result is tested directly:
   values in use;
 - if V₀ is more than 5 % away from the volume where phase A was done, phase A is repeated at V₀ (the
   recheck above, done right after the fit, before the verification).
+- **raised values are kept across passes** (decision of 2026-12-11, `phases._with_floor`): a raise stores
+  `state["floor"]` (cutoff and grid); in a later pass (a recheck repeats the sweeps at the new cell) the
+  convergence sweeps choose the higher of their value and the floor. Grids are compared by their place in
+  the sweep `start + i·step` (a raise adds `step` to every number, so both are on it and the later one is a
+  grid of the sweep, symmetry checked), not number by number: for cells given by vectors the symmetry
+  condition is `N_j R_ij / N_i` integer, and a number-by-number maximum of two valid grids may not be valid.
 
 ### Why this order
 A full E(V) curve for every cutoff is **not** needed. Existing Au data (`Au_Interface/step_1`):
@@ -369,7 +409,9 @@ XBulk/
 │   ├── __init__.py
 │   ├── __main__.py      # python -m XBulk ... = the command XBulk
 │   ├── cli.py           # the command XBulk: run, status, log, stop, advance; logging
-│   ├── config.py        # load and validate the YAML input, defaults
+│   ├── config.py        # load and validate the YAML input, defaults (imports cluster.py, validate.py)
+│   ├── cluster.py       # the cluster and notify sections: Cluster, read_cluster, read_notify, KINDS
+│   ├── validate.py      # ConfigError and the checks of single YAML values (shared by config, cluster)
 │   ├── lattice.py       # parameters → primitive vectors; volume; scaling
 │   ├── structure.py     # cell + species + positions → ASE Atoms; volume scaling; crystal symmetry
 │   ├── kpoints.py       # symmetry check of the grids, k-spacing
@@ -380,7 +422,8 @@ XBulk/
 │   ├── data/
 │   │   ├── pw_input.yaml       # pw.x database: keys, types, defaults, values, ranges, relations (QE 7.5)
 │   │   └── sbatch_options.yaml # sbatch database: options, types, syntax, reserved, relations (Slurm 26.11)
-│   ├── slurm.py         # job-array script, sbatch, sacct, scancel
+│   ├── slurm.py         # job-array, watchdog and check scripts; sbatch, squeue, scancel
+│   ├── check.py         # XBulk check: test a new cluster (login node + two small jobs)
 │   ├── orchestrator.py  # state.json, lock, inputs, submission, outputs, restarts, status, registry
 │   ├── phases.py        # the phases: which calculations, what to decide (convergence, fit, verify, final)
 │   ├── parser.py        # parse pw.x outputs (energy, pressure, volume, convergence, JOB DONE)
@@ -390,6 +433,7 @@ XBulk/
 │   └── plotting.py      # plots (PNG + PDF): sweeps, E(V) + fit, P check, verification; STYLE
 ├── tests/
 │   ├── conftest.py          # fake cluster (SLURM + a fake pw.x following a Birch–Murnaghan model)
+│   ├── test_references.py   # every "module.name" in comments and docstrings must exist
 │   └── data/                # real pw.x outputs used by test_parser.py (origin in its README.md)
 ├── examples/
 │   ├── Au_fcc.yaml          # filled example: fcc gold, scf E(V)
@@ -399,6 +443,7 @@ XBulk/
 │   └── read_test_output.py  # any .pwo → what the parser reads (options: --help)
 ├── input_template.yaml  # every option explained, in four parts (physics, computation, cluster,
 │                        #   qe_overrides with all defaults), empty: copy and fill in
+├── input_template_short.yaml  # the same entries, one line each (a test compares the keys)
 ├── README.md            # for the user: install, quick start, commands, run folder
 ├── install.sh           # venv + "XBulk" command in ~/.local/bin (once per machine)
 ├── CLAUDE.md
@@ -530,7 +575,12 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 
 | SLURM options | `rules.py`, `sbatch_keys.py`, `data/sbatch_options.yaml`; `config.py` (`_cluster`, `Cluster.options`, `time_seconds(kind)`, `KINDS`), `qe_input.py` (`max_seconds` per kind), `slurm.py`, `orchestrator.py`; template PART 3, `Au_hex.yaml`, `write_test_input.py` (job scripts) | 2026-12-11, committed step by step (steps 1-5; step 6, docs and examples, to commit). Every sbatch option checked against the man page (Slurm 26.11), relations, agreement with pw_command; `sbatch_by_kind`; `max_seconds` from the time of each kind. Tested on the fake cluster (`test_sbatch_keys.py`, `test_rules.py`, `test_phases.py`) |
 
-- Tests: 694, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
+| Weak points (plan of 2026-12-11, second part), steps 1-4 | `config.py` (`dual`/`spin` required, UPF sha256 in the fingerprint, `notify`), `slurm.py` (exit code of advance, sbatch retry, watchdog script, `squeue`, check script), `orchestrator.py` (exit code of pw.x, `error.json`, STALLED, watchdogs), new `check.py`, `cli.py` (`check`); template (notify, `XBulk check`, CPU example) | steps 1-3 + notify committed (af8f35d, 1e563f4, af8577e, 425d887). Step 4 (2026-12-11, to commit): SLURM states from `squeue` only (a task no longer listed has ended; a failing squeue is an error), `XBulk check`, CPU example in the template (a test loads it); lock without two holders (`lock.break`,
+token in `lock/owner`); run and scratch folders without spaces / `%` / quotes / `\`. Step 5 (2026-12-11, to
+commit): noise of the fits in the verification (`phases.compare_fits`, stop when within the noise). Step 6
+(2026-12-11, to commit): raised values kept across a recheck (`state["floor"]`, `phases._with_floor`). Step 7 (2026-12-11, to commit): `check_launch` rules and aliases from the QE 7.4.1 source (task groups, `-nd` limit), `tests/test_references.py` (it found three stale references), `cluster.py` + `validate.py` split from `config.py` (971 -> 698 lines). Step 8 (2026-12-11, to commit): `input_template_short.yaml` (same entries and order as the full one, one line each; tests: same keys, loads when filled). Step 9 still to do: docs |
+
+- Tests: 782, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
   (skipped where that folder does not exist) and check the pressures quoted in section 2.
 - Example inputs: `python examples/write_test_input.py <file.yaml>` writes the whole sequence in
   `<prefix>_inputs/<n>_<step>/<calculation name>.pwi` and the job script of each step in
@@ -548,9 +598,11 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 - `sbatch --version` on leonardo: the database is for Slurm 26.11. Then `sbatch --test-only
   <prefix>_inputs/jobs/1_cutoff.sh` (written by `examples/write_test_input.py` on the cluster): SLURM checks
   the options without submitting.
-- The pw.x rules of `sbatch_keys.check_launch` were written from memory, not from the QE source: check
-  in QE 7.4.1 (`Modules/mp_images.f90`, `mp_pools.f90`, `mp_bands.f90`, `mp_diag.f90`) that pw.x stops when
-  `-ni`, `-nk`, `-nb` do not divide the processes, and what it does with a non-square `-nd`.
+- `check_launch`, not found in the QE source (2026-12-11): which communicator limits `-nd` (pool or band
+  group: the caller of `laxlib_start_drv` was not found; XBulk compares `-nd` with all the processes only),
+  and how GPUs are given to the MPI processes (no device selection in `UtilXlib/mp.f90`, `mp_global.f90`,
+  `environment.f90`). On a GPU node, pw.x's output says "GPU acceleration is ACTIVE" and the visible GPUs
+  per rank: check it in the first run.
 - **First run of XBulk on leonardo** (stages 7–8): `./install.sh` with a python module (>= 3.10) and
   `XBulk --help` in a new shell; a tiny Au run (cutoff 30–60 Ry, k 6–12, short time): `XBulk run --dry-run`,
   then `XBulk run`, `XBulk status` until "done". Check: the last task of the cutoff submits the k-point phase
@@ -570,13 +622,17 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 - Keep one real `vc-relax` output in `tests/data`: it replaces the synthetic text in `test_parser.py`.
 
 ### Next step
-The first run on leonardo, as soon as the login nodes are back (above), now up to "done": a small Au fcc
+On the test cluster (not leonardo, 2026-12-11): `./install.sh`, then `XBulk check run.yaml` until
+every line is OK, then `XBulk run --dry-run` and a small Au run up to "done"; then a deliberate `scancel`
+of a task in the middle (the watchdog must collect it and the run go on).
+Then, as before: the first run on leonardo, as soon as the login nodes are back (above), now up to "done": a small Au fcc
 run, then `Au_hex.yaml` with `vc_relax` (c/a must stay √6). Then stage 10 (end-to-end validation
 against PBE literature values).
 
 ### Known limits (to fix later)
-- The pw.x database is for QE 7.5; the cluster runs 7.3/7.4: a key or value new in 7.5 passes the check
-  and pw.x refuses it. Fix if it happens: edit `XBulk/data/pw_input.yaml`. Rules that need the atoms or the
+- The pw.x database is for QE 7.5; the clusters run 7.1 or 7.4.1. Decision of 2026-12-11 (user): no
+  per-version database; a key or value new in 7.5 would pass the check and be refused by pw.x (not
+  verified key by key). Fix if it happens: edit `XBulk/data/pw_input.yaml`. Rules that need the atoms or the
   pseudopotentials (e.g. `nbnd`, number of electrons) are left to pw.x.
 - The ranges marked "physical meaning" in the database are stricter than pw.x (e.g. `mixing_beta > 0`):
   change the database if a legitimate value is refused.
@@ -598,8 +654,6 @@ against PBE literature values).
   (shape-relaxed) bulk modulus (derivation in section 2, Phase B).
 - `write_test_input.py` writes the final calculation at the starting structure (placeholder: the real one
   is at V₀) and only the first round of the verification.
-- A repeated vc-relax (new generation) may trigger the recheck: then a new pass starts and the raised
-  values are forgotten (the convergence sweeps choose again).
 - The fit uses the E(V) points of one sweep; the scatter of vc-relax-shape energies (stopped at
   `press_conv_thr`) shows in the residuals plot.
 - Calculation names do not contain positions, spin or overrides: a new input needs a new prefix.

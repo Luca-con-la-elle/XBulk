@@ -7,6 +7,9 @@
                                         (they are written by the run itself when it
                                         ends; this is for a new plot layout)
     XBulk stop run.yaml                 stop a run: cancel its calculations in SLURM
+    XBulk check run.yaml [--new]        test the cluster before the first run (check.py):
+                                        tests on the login node, two small jobs; called
+                                        again, shows their reports
     XBulk advance <run folder>          used by the job scripts (slurm.job_script)
     XBulk advance --watchdog ID <run folder>   used by the watchdog of job array ID
                                         (slurm.watchdog_script)
@@ -36,6 +39,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .check import check
 from .config import ConfigError, load_config
 from .orchestrator import (INPUT_FILE, JOB_LOCK_WAIT, LOCK_WAIT, LOG_FILE, STATE_FILE, BusyError,
                            advance, load_state, record_error, register, registered_runs,
@@ -127,6 +131,13 @@ def parse_arguments(argv):
     halt = commands.add_parser("stop", help="stop a run (cancel its calculations in SLURM)")
     halt.add_argument("yaml", type=Path)
 
+    test = commands.add_parser("check", help="test the cluster before the first run: "
+                                             "sbatch, squeue, python, pw.x, folders "
+                                             "(again: show the reports)")
+    test.add_argument("yaml", type=Path)
+    test.add_argument("--new", action="store_true",
+                      help="forget the last check and start a new one")
+
     # used by the job scripts: without help= it is not listed by "XBulk --help"
     step = commands.add_parser("advance")
     step.add_argument("yaml", type=Path)
@@ -177,6 +188,10 @@ def main(argv=None, run=subprocess.run):
             paths = write_results(config, state)
             print(summary_text(config, state))
             print(f"{len(paths)} files in {results_folder(config)}")
+            return 0
+        if args.command == "check":
+            # no log and no lock: the check does not touch the run (check.py)
+            print(check(config, new=args.new, run=run))
             return 0
         if args.command == "log":
             path = config.run_folder / LOG_FILE

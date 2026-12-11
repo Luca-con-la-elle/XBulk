@@ -1,0 +1,93 @@
+# =============================================================================
+# XBulk input TEMPLATE, SHORT: the same entries as input_template.yaml, in the
+# same order, with one line each. The full explanation of every entry (what
+# XBulk does with it, examples, the list of every sbatch option) is in
+# input_template.yaml. Copy this file, rename it, fill it in.
+# Empty entries count as not given: OPTIONAL ones get their default.
+#   XBulk check my.yaml    (new cluster: tests sbatch, squeue, python, pw.x, folders)
+#   XBulk run my.yaml      (start or resume)      XBulk status my.yaml   (where it is)
+# =============================================================================
+
+# ---------------------------------------------------------------- PART 1. PHYSICS
+prefix:                  # OPTIONAL, letters digits _ - . ; default: the YAML file name
+structure:               # REQUIRED: bravais + its parameters, OR cell_vectors
+  bravais:               # sc bcc fcc tet bct ortho ortho_c ortho_bc ortho_fc hex rhombo mono mono_c tric
+  a:                     # Angstrom (sc bcc fcc: a; tet bct hex: a c; ortho*: a b c; rhombo: a alpha;
+  b:                     #   mono mono_c: a b c beta (unique axis b); tric: all six)
+  c:
+  alpha:                 # degrees
+  beta:                  # degrees
+  gamma:                 # degrees
+  cell_vectors:          # instead of bravais: 3 primitive vectors [[x, y, z], ...], Angstrom
+  positions_crystal:     # REQUIRED, one of the two: [[El, x1, x2, x3], ...] crystal (primitive cell)
+  positions_angstrom:    #   or [[El, x, y, z], ...] Cartesian Angstrom
+pseudo_dir:              # REQUIRED, folder of the UPF files (relative: from this YAML)
+pseudos:                 # REQUIRED, one line per element, e.g.  Au: Au.upf
+dual:                    # REQUIRED, ecutrho / ecutwfc, > 1: usually 4 for NC, 8-12 for US/PAW
+spin:                    # REQUIRED: none | collinear | noncollinear (with spin-orbit)
+starting_magnetization:  # per element, -1 ... 1, e.g. {Fe: 0.5}; not with spin none
+
+# ------------------------------------------------------------ PART 2. COMPUTATION
+relax:                   # true | false (default): relax the atoms after the k-points and at V0
+vc_relax:                # true | false (default): vc-relax 'all', then vc-relax 'shape' at each volume
+convergence:             # REQUIRED
+  ecutwfc:
+    start:               # Ry, first cutoff of the sweep
+    step:                # Ry, > 0
+    nstep:               # integer >= 0: nstep + 1 cutoffs
+  kpoints:
+    start:               # [n1, n2, n3], first grid (symmetry checked)
+    step:                # integer >= 1, added to all three numbers
+    nstep:               # integer >= 0: nstep + 1 grids
+eos:
+  n_points:              # integer >= 5, default 9: volumes of the E(V)
+  volume_range:          # fraction, 0 ... 1, default 0.05: volumes from V x 0.95 to V x 1.05
+tolerances:
+  energy_meV_atom:       # > 0, default 1.0: convergence of the energy, meV/atom
+  pressure_kbar:         # > 0, default 0.5: convergence of the pressure, kbar
+max_extra:               # integer >= 0, default 10: points that may be added to a sweep or E(V)
+verification:
+  enabled:               # true (default) | false: E(V) again at cutoff + step and k + step
+  volume_tol:            # percent, default 0.1: largest change of V0
+  bulk_tol:              # percent, default 1.0: largest change of B0
+  max_rounds:            # integer >= 1, default 3: times a value may be raised
+recheck:
+  enabled:               # true (default) | false: repeat the sweeps if the cell moves
+  volume_tol:            # percent, default 5.0
+  spacing_tol:           # percent, default 5.0: k-point spacing along one axis
+  max_passes:            # integer >= 1, default 3: passes in all
+
+# ---------------------------------------------------------------- PART 3. CLUSTER
+cluster:                 # REQUIRED to submit; filled for leonardo GPU (every option: full template)
+  sbatch:                # any sbatch option, long name without "--"
+    account: AIFAC_S07_172
+    partition: boost_usr_prod
+    time: "02:00:00"     # per calculation; keep the quotes
+    nodes: 1
+    ntasks-per-node: 1   # MPI processes
+    cpus-per-task: 8     # OpenMP threads per process
+    gres: "gpu:1"
+  sbatch_by_kind:        # per kind (scf relax vc-relax vc-relax-shape), e.g. vc-relax: {time: "06:00:00"}
+  watchdog:              # empty: on; false: off; or sbatch options, e.g. {partition: <serial>}
+  setup:                 # shell lines before pw.x
+    - export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+    - export OMP_PLACES=cores
+    - export OMP_PROC_BIND=close
+    - module purge
+    - module load profile/chem-phys
+    - module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas
+  pw_command: "mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1"
+notify:
+  email:                 # an address (or your user name on the cluster): mail when a job fails
+run_dir:                 # default: the folder of this YAML; no spaces, %, quotes or \
+scratch_dir:             # default: $SCRATCH/XBulk if $SCRATCH exists, else <run folder>/tmp
+max_restarts:            # integer >= 0, default 5: restarts after max_seconds
+keep_tmp:                # true | false (default): keep pw.x's files in the scratch
+
+# ---------------------------------------------------------- PART 4. qe_overrides
+qe_overrides:            # any pw.x key, replaces XBulk's default (list: full template)
+  control:
+  system:                # e.g. {smearing: mv, degauss: 0.01}
+  electrons:
+  ions:
+  cell:

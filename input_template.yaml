@@ -1,6 +1,8 @@
 # =============================================================================
 # XBulk input TEMPLATE: copy this file, rename it and fill in the values.
 # Filled examples: examples/Au_fcc.yaml (cubic) and examples/Au_hex.yaml (vc_relax).
+# Short copy, one line per entry: input_template_short.yaml (same entries, same
+# order; a test keeps the two in step: an entry added here goes there too).
 # Empty entries count as not given: leave an OPTIONAL one empty to get its
 # default. REQUIRED entries must be filled (XBulk says which one is missing).
 # =============================================================================
@@ -446,6 +448,18 @@ max_extra:
 # relax / vc_relax those are repeated first with the raised value. After
 # max_rounds rounds without success the run stops: widen the tolerances or
 # check the pseudopotentials.
+# Noise of the fits: V0 and B0 come with standard errors (from the scatter of the
+# E(V) points around the fitted curve). For each comparison XBulk computes the
+# difference d and its noise s = sqrt(err1^2 + err2^2) (in %), and decides:
+#   d < tolerance              fine
+#   d >= tolerance, d > 2 s    a real change: the value is raised (as above)
+#   d >= tolerance, d <= 2 s   the change may be only noise: raising cannot be
+#                              judged, the run STOPS and says so. Reduce the
+#                              noise (qe_overrides electrons.conv_thr; with
+#                              vc_relax cell.press_conv_thr; eos.n_points) or
+#                              widen the tolerances, then XBulk run.
+#   A "fine" with 2 s >= tolerance is accepted with a warning (the fits cannot
+#   tell a change of that size from zero). XBulk status shows d +- s.
 # Cost: two more E(V) sweeps (2 x n_points calculations) per round.
 # enabled: false skips it (e.g. for a quick test).
 verification:
@@ -483,6 +497,8 @@ verification:
 # If one is larger: that cell becomes the new starting cell and the run starts
 # again from the cutoff sweep, with the sweeps as written in "convergence": a
 # new "pass". Earlier results stay in the files (keys "p2_..." in state.json).
+# A cutoff or grid raised by the verification in an earlier pass is kept: the
+# sweeps of the new pass choose their value or the raised one, the higher.
 #
 #   Example: you start fcc Au at a = 3.90 A (V = 14.83 A^3), but V0 = 17.0 A^3.
 #     The E(V) first adds volumes until V0 is inside (max_extra), then the fit.
@@ -577,7 +593,10 @@ recheck:
 # What XBulk checks across sbatch, setup and pw_command (for every kind), when the
 # numbers are written as such ($SLURM_NTASKS, $SLURM_CPUS_PER_TASK always pass):
 #   - mpirun -np / srun -n = the tasks of the job (ntasks, or nodes x ntasks-per-node);
-#   - pw.x -ni, -nk, -nb divide the MPI processes; -nd is a square (1, 4, 9, ...);
+#   - pw.x -ni, -nk, -nb divide the MPI processes (pw.x stops otherwise); -nt (task
+#     groups) divides the processes of a band group, and is refused with GPUs;
+#     -nd is a square (1, 4, 9, ...) not above the processes (pw.x would silently
+#     use a smaller square);
 #   - OMP_NUM_THREADS=<n> in setup, and PE=<n> of mpirun --map-by = cpus-per-task;
 #   - at least as many tasks per node as GPUs per node (pw.x: one GPU per process).
 #
@@ -589,6 +608,35 @@ recheck:
 # Submitting needs a time (in sbatch, or for every kind in sbatch_by_kind) and
 # pw_command. To only write inputs on another machine
 # (examples/write_test_input.py) the section may stay as it is.
+#
+# ON A CLUSTER NEVER USED BEFORE, first run   XBulk check my.yaml   (it waits for
+# nothing). On the login node it asks squeue and gives the job scripts of the run
+# to "sbatch --test-only" (SLURM checks account, partition, gres, time, ...
+# without submitting). Then it submits two small jobs, one with the options of
+# the tasks (10 minutes) and one with those of the watchdog; on the node each
+# tests what the run needs: pw.x after the setup lines, the python of XBulk,
+# squeue and sbatch from the node (the jobs submit the next phase), the run
+# folder and the scratch writable. "XBulk check my.yaml" again shows the reports;
+# "XBulk check my.yaml --new" starts over. Files in <run folder>/check/.
+# XBulk asks SLURM about its jobs with squeue only (no sacct: the accounting
+# database is not configured on every cluster).
+#
+# Example for a CPU-only cluster (adapt partition, account, modules, cores per
+# node; pools -nk must divide the MPI processes, 32 here):
+#   cluster:
+#     sbatch:
+#       account: my_project
+#       partition: cpu
+#       time: "02:00:00"
+#       nodes: 1
+#       ntasks-per-node: 32
+#       cpus-per-task: 1
+#     setup:
+#       - export OMP_NUM_THREADS=1
+#       - module purge
+#       - module load quantum-espresso
+#     pw_command: "mpirun -np $SLURM_NTASKS pw.x -nk 4"
+# (end of the CPU example)
 #
 # ALL THE OPTIONS OF sbatch (option: value; meaning). Many work only if the cluster
 # is configured for them: XBulk checks the syntax, sbatch the rest.
@@ -859,6 +907,11 @@ notify:
 # Where a run keeps its files, and how it treats pw.x's own files. Folders:
 # environment variables ($WORK, $SCRATCH) and ~ are expanded on the cluster; a
 # relative folder starts from this YAML's folder.
+# Both folders (after expansion, the run folder included) must NOT contain
+# spaces, %, quotes or \ : they are written in the job scripts, where SLURM
+# reads "#SBATCH --output=<run folder>/..." without quoting and takes % for a
+# placeholder. XBulk refuses them when it reads the YAML. If the folder of this
+# YAML has a space, set run_dir to one without.
 #
 # run_dir       Syntax: run_dir: <folder>        Default: the folder of this YAML
 #               Each run has its own folder, <run_dir>/<prefix>/:

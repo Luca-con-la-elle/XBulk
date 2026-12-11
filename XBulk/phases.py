@@ -451,12 +451,43 @@ def _decide_convergence(config, state, phase):
     if action == "failed":
         return f"{phase}: {value}"
     chosen, last = calcs[value], calcs[-1]
-    if phase == "cutoff":
-        state["chosen"]["ecutwfc"] = chosen["ecutwfc"]
-    else:
-        state["chosen"]["kpoints"] = chosen["kpoints"]
     log.info("%s: %s converged (computed up to %s)", phase, describe(chosen), describe(last))
+    if phase == "cutoff":
+        state["chosen"]["ecutwfc"] = _with_floor(state, "ecutwfc", chosen["ecutwfc"])
+    else:
+        state["chosen"]["kpoints"] = _with_floor(state, "kpoints", chosen["kpoints"])
     return _next_phase(config, state, phase)
+
+
+def _with_floor(state, name, value):
+    """The value chosen by a convergence sweep, or the one the verification
+    raised it to in an earlier pass (state["floor"]), whichever is higher
+    (decision of 2026-12-11). A recheck starts a new pass from the sweeps,
+    which choose again at the new cell: without this, a raise of the
+    verification would be forgotten and found again, one round later.
+    name: "ecutwfc" (a number) or "kpoints" (a grid). Grids are compared by
+    their place in the sweep, start + i * step: a raise adds step to every
+    number, so both grids are on it and the later one has every number
+    larger or equal, and it is a grid of the sweep (its symmetry was checked).
+    A pair that is not ordered like this (not expected) keeps the chosen
+    grid, with a warning. Used by _decide_convergence."""
+    floor = (state.get("floor") or {}).get(name)
+    if floor is None:
+        return value
+    if name == "ecutwfc":
+        higher = floor > value
+    else:
+        higher = all(f >= v for f, v in zip(floor, value)) and list(floor) != list(value)
+        if not higher and not all(f <= v for f, v in zip(floor, value)):
+            log.warning("kpoints: grid %s and the one raised earlier, %s, are not in the "
+                        "same sweep: keeping %s", value, floor, value)
+            return value
+    if not higher:
+        return value
+    log.info("%s: using %s, the value the verification raised it to in an earlier pass "
+             "(the sweep chose %s)", name, floor if name == "kpoints" else f"{floor:g} Ry",
+             value if name == "kpoints" else f"{value:g} Ry")
+    return list(floor) if name == "kpoints" else floor
 
 
 # ------------------------------------------------------------------- E(V)
@@ -535,9 +566,44 @@ def _start_round(config, state):
     main["sweep"] = main["targets"]["main"]
 
 
+def compare_fits(reference, other, name, tol):
+    """Compare one quantity (name: "v0" or "b0") of two E(V) fits (dicts of
+    fit_summary) with a tolerance in percent, taking the noise of the fits
+    into account (decision of 2026-12-11, PLAN.md, phase C).
+
+        d = 100 |q_other - q_ref| / q_ref                  the difference, %
+        s = 100 sqrt(err_ref^2 + err_other^2) / q_ref      its standard error, %
+
+    err: the standard errors of the fits (covariance of curve_fit, eos.fit_eos).
+    The squares add because the two fits are independent: different cutoff or
+    grid, so their noise (scf convergence, a vc-relax-shape stopped at
+    press_conv_thr) is not the same. Verdict:
+        "ok"     d < tol
+        "raise"  d >= tol and d > 2 s: a real difference, raise the parameter
+        "noise"  d >= tol and d <= 2 s: the difference may be all noise (then
+                 2 s >= tol too): raising cannot be judged, stop
+    resolved: 2 s < tol, i.e. the fits can tell a difference of size tol
+    from zero (an "ok" that is not resolved is accepted with a warning).
+    Returns {"percent": d, "sigma_percent": s, "verdict": ..., "resolved": ...}.
+    Used by _decide_round."""
+    q = reference[name]
+    percent = abs(other[name] - q) / q * 100
+    sigma = float(np.hypot(reference[f"{name}_error"], other[f"{name}_error"]) / q * 100)
+    if percent < tol:
+        verdict = "ok"
+    elif percent > 2 * sigma:
+        verdict = "raise"
+    else:
+        verdict = "noise"
+    return {"percent": float(percent), "sigma_percent": sigma, "verdict": verdict,
+            "resolved": bool(2 * sigma < tol)}
+
+
 def _decide_round(config, state):
     """All sweeps of the round have ended: fit them (adding points if needed),
-    then compare V0 and B0 with those of the main sweep. Passed: next phase.
+    then compare V0 and B0 with those of the main sweep (compare_fits, with
+    the noise of the fits). Passed: next phase. A difference within the noise
+    (verdict "noise"): a stop message, raising would not help.
     Failed: raise the failing value(s) in state["main"]; with vc_relax / relax
     go back to that phase (new generation), else start the next round here.
     Too many rounds: a stop message."""
@@ -551,20 +617,45 @@ def _decide_round(config, state):
                 return None                      # wait for the added point
     reference = state["eos"][main["targets"]["main"]]["fit"]
     result = {"round": main["round"], "main": main["targets"]["main"]}
-    failed = []
+    failed, noisy = [], []
     for role in ("ecutwfc", "kpoints"):
         other = state["eos"][main["targets"][role]]["fit"]
-        dv = abs(other["v0"] - reference["v0"]) / reference["v0"] * 100
-        db = abs(other["b0"] - reference["b0"]) / reference["b0"] * 100
-        passed = bool(dv < settings.volume_tol and db < settings.bulk_tol)
-        result[role] = {"sweep": main["targets"][role], "dV0_percent": dv, "dB0_percent": db,
-                        "passed": passed}
-        log.info("verify %s: %s vs %s: dV0 = %.4f %%, dB0 = %.3f %% -> %s", role,
-                 main["targets"][role], main["targets"]["main"], dv, db,
-                 "ok" if passed else "NOT converged")
-        if not passed:
+        checks = {name: compare_fits(reference, other, name, tol)
+                  for name, tol in (("v0", settings.volume_tol), ("b0", settings.bulk_tol))}
+        verdicts = {c["verdict"] for c in checks.values()}
+        verdict = "noise" if "noise" in verdicts else "raise" if "raise" in verdicts else "ok"
+        resolved = all(c["resolved"] for c in checks.values())
+        result[role] = {"sweep": main["targets"][role],
+                        "dV0_percent": checks["v0"]["percent"],
+                        "dB0_percent": checks["b0"]["percent"],
+                        "sigma_V0_percent": checks["v0"]["sigma_percent"],
+                        "sigma_B0_percent": checks["b0"]["sigma_percent"],
+                        "passed": verdict == "ok", "verdict": verdict, "resolved": resolved}
+        log.info("verify %s: %s vs %s: dV0 = %.4f +- %.4f %%, dB0 = %.3f +- %.3f %% -> %s",
+                 role, main["targets"][role], main["targets"]["main"],
+                 checks["v0"]["percent"], checks["v0"]["sigma_percent"],
+                 checks["b0"]["percent"], checks["b0"]["sigma_percent"],
+                 {"ok": "ok", "raise": "NOT converged",
+                  "noise": "NOT resolved (within the noise of the fits)"}[verdict])
+        if verdict == "ok" and not resolved:
+            log.warning("verify %s: accepted, but twice the noise of the fits is larger than "
+                        "a tolerance: the agreement is not resolved at that level", role)
+        if verdict == "raise":
             failed.append(role)
+        if verdict == "noise":
+            noisy.append(role)
     state["verification"].append(result)
+    if noisy:
+        # raising a value would not help: the difference may be all noise
+        details = "; ".join(
+            f"{role}: dV0 = {result[role]['dV0_percent']:.4f} +- "
+            f"{result[role]['sigma_V0_percent']:.4f} %, dB0 = {result[role]['dB0_percent']:.3f}"
+            f" +- {result[role]['sigma_B0_percent']:.3f} %" for role in noisy)
+        return (f"verify: the differences are within the noise of the E(V) fits ({details}; "
+                f"tolerances {settings.volume_tol:g} % and {settings.bulk_tol:g} %), so "
+                "raising the cutoff or the grid cannot be judged. Reduce the noise (conv_thr; "
+                "press_conv_thr with vc_relax; more E(V) points with eos.n_points), or widen "
+                "verification.volume_tol / bulk_tol; then XBulk run")
     if not failed:
         return _next_phase(config, state, "verify")
     main["round"] += 1
@@ -578,6 +669,10 @@ def _decide_round(config, state):
         main["kpoints"] = [n + config.kpoints.step for n in main["kpoints"]]
     log.info("verify: raising %s; new main values %s Ry, %s", " and ".join(failed),
              f"{main['ecutwfc']:g}", "x".join(str(n) for n in main["kpoints"]))
+    # the raised values are the least that may be used from now on, also in a
+    # later pass (a recheck repeats the sweeps, which would choose again):
+    # _decide_convergence keeps them
+    state["floor"] = {"ecutwfc": main["ecutwfc"], "kpoints": list(main["kpoints"])}
     relaxing = [p for p in ("vc-relax", "relax") if p in phase_list(config)]
     if relaxing:
         # the relaxed structure was found with the old values: a new generation

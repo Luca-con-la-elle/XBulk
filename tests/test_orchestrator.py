@@ -216,6 +216,51 @@ def test_lock_busy_and_stale(tmp_path):
     assert not (tmp_path / "lock").exists()
 
 
+def make_old(path, seconds=3600):
+    old = time.time() - seconds
+    os.utime(path, (old, old))
+
+
+def test_late_breaker_leaves_the_new_lock(tmp_path):
+    """The race of two processes that both saw the same old lock: A removed
+    it and took a new one; B, which had decided before, breaks only after
+    checking the age again under lock.break, so A keeps its lock."""
+    (tmp_path / "lock").mkdir()
+    make_old(tmp_path / "lock")
+    with Lock(tmp_path, wait=0) as a:
+        late = Lock(tmp_path, wait=0, sleep=lambda s: None)
+        late._break()                                  # B, too late
+        assert (tmp_path / "lock" / "owner").read_text().split()[0] == a.token
+        assert not (tmp_path / "lock.break").exists()
+    assert not (tmp_path / "lock").exists()
+
+
+def test_break_waits_for_another_breaker(tmp_path):
+    """While another process removes a stale lock (lock.break exists), nobody
+    else touches it; a lock.break left by a dead process is removed."""
+    (tmp_path / "lock").mkdir()
+    make_old(tmp_path / "lock")
+    (tmp_path / "lock.break").mkdir()
+    pauses = []
+    breaker = Lock(tmp_path, wait=0, sleep=pauses.append)
+    breaker._break()
+    assert (tmp_path / "lock").exists() and pauses == [1]
+    make_old(tmp_path / "lock.break", 120)             # its breaker died
+    breaker._break()
+    assert not (tmp_path / "lock.break").exists() and (tmp_path / "lock").exists()
+    with Lock(tmp_path, wait=0):                       # now the stale lock goes
+        pass
+    assert not (tmp_path / "lock").exists()
+
+
+def test_release_keeps_a_lock_taken_over(tmp_path):
+    """A process that held the lock too long (it was broken as dead and taken
+    by another) must not remove the other's lock when it ends."""
+    with Lock(tmp_path):
+        (tmp_path / "lock" / "owner").write_text("someone-else job 7_1\n")
+    assert (tmp_path / "lock" / "owner").read_text().startswith("someone-else")
+
+
 # -------------------------------------------------------------------- status
 
 def test_status_text(make_yaml, cluster, config_of):

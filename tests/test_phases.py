@@ -3,6 +3,7 @@ E(V) with fit and extension, verification, final calculation at V0), on the
 fake cluster of tests/conftest.py, whose pw.x follows a known Birch-Murnaghan
 E(V) (conftest.Model)."""
 
+import hashlib
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +12,7 @@ from conftest import Model, converging
 
 from XBulk.lattice import parameters_from_vectors, primitive_vectors
 from XBulk.orchestrator import advance, load_state, status_text
-from XBulk.phases import (calculation_name, config_for, describe, geometry_change,
+from XBulk.phases import (_with_floor, calculation_name, compare_fits, config_for, describe, geometry_change,
                           phase_calculations, phase_folder, phase_list, signature,
                           structure_from_dict, structure_to_dict, sweep_calculations)
 
@@ -179,6 +180,123 @@ def test_verification_redoes_the_vc_relax(make_yaml, cluster, config_of):
     # the phases after the k-points show the current generation only
     assert [c["ecutwfc"] for c in phase_calculations(state, "vc-relax")] == [80]
     assert phase_calculations(state, "final")[0]["ecutwfc"] == 80
+
+
+def noisy(amplitude):
+    """Physics of the fake pw.x: conftest.converging plus Gaussian noise of
+    the given standard deviation (meV/atom) on the E(V) points away from V_s,
+    as the scatter of real energies (scf convergence, vc-relax-shape stopped
+    at press_conv_thr). The noise is a function of the input (its random
+    generator is seeded with a hash of cutoff, grid and volume): identical
+    inputs give identical results, as phases.add_calculation assumes, and two
+    sweeps at different cutoffs get independent noise."""
+    def physics(calc):
+        energy, pressure = converging(calc)
+        if calc["volume_factor"] == 1.0:
+            return energy, pressure
+        key = repr((calc["ecutwfc"], tuple(calc["kpoints"]), round(calc["volume_factor"], 6)))
+        seed = int(hashlib.sha256(key.encode()).hexdigest()[:12], 16)
+        return energy + amplitude * np.random.default_rng(seed).normal(), pressure
+    return physics
+
+
+@pytest.mark.parametrize("percent, sigma, tol, verdict, resolved", [
+    (0.05, 0.001, 0.1, "ok", True),          # small difference, small noise
+    (0.05, 0.10, 0.1, "ok", False),          # accepted, but the noise is above tol
+    (0.50, 0.01, 0.1, "raise", True),        # a real difference: 50 sigma
+    (0.50, 0.20, 0.1, "raise", False),       # 2.5 sigma: real even with a large noise
+    (0.15, 0.20, 0.1, "noise", False),       # above tol, but within 2 sigma
+])
+def test_compare_fits(percent, sigma, tol, verdict, resolved):
+    """The verdicts of phases.compare_fits. The two fits have the same error,
+    so sigma of the difference = sqrt(2) * error."""
+    error = sigma / np.sqrt(2) / 100 * 17.0
+    reference = {"v0": 17.0, "v0_error": error}
+    other = {"v0": 17.0 * (1 + percent / 100), "v0_error": error}
+    result = compare_fits(reference, other, "v0", tol)
+    assert result["percent"] == pytest.approx(percent)
+    assert result["sigma_percent"] == pytest.approx(sigma)
+    assert (result["verdict"], result["resolved"]) == (verdict, resolved)
+
+
+def test_verification_stops_within_the_noise(make_yaml, cluster, config_of):
+    """1 meV/atom of noise on the E(V) energies: V0 is known to ~0.3 %, far
+    worse than volume_tol = 0.01 %. The difference at the next cutoff cannot
+    be judged: the run stops with a message, instead of raising the cutoff
+    max_rounds times for nothing."""
+    cluster.model = Model(v0_shift=shifted)
+    config, state = run(make_yaml, cluster, config_of, lambda d: d.update(
+        verification={"volume_tol": 0.01}), physics=noisy(1.0))
+    first = state["verification"][0]["ecutwfc"]
+    assert first["verdict"] == "noise" and not first["passed"] and not first["resolved"]
+    assert first["dV0_percent"] >= 0.01 and first["dV0_percent"] <= 2 * first["sigma_V0_percent"]
+    assert len(state["verification"]) == 1 and state["main"]["ecutwfc"] == 70   # not raised
+    assert "within the noise of the E(V) fits" in state["stop_reason"]
+    assert "verify round 0 ecutwfc" in status_text(config, run=cluster)
+    assert "(within the noise)" in status_text(config, run=cluster)
+
+
+def test_verification_small_noise_raises_as_before(make_yaml, cluster, config_of):
+    """0.001 meV/atom of noise: the 0.02 % change of V0 below 80 Ry is many
+    sigma away from zero: the cutoff is raised as without noise, then passes."""
+    cluster.model = Model(v0_shift=shifted)
+    config, state = run(make_yaml, cluster, config_of, lambda d: d.update(
+        verification={"volume_tol": 0.01}), physics=noisy(0.001))
+    rounds = state["verification"]
+    assert state["phase"] == "done" and state["main"]["ecutwfc"] == 80
+    assert rounds[0]["ecutwfc"]["verdict"] == "raise" and rounds[0]["ecutwfc"]["resolved"]
+    assert rounds[0]["ecutwfc"]["sigma_V0_percent"] < 0.001
+    assert rounds[1]["ecutwfc"]["verdict"] == "ok"
+    assert " +- " in status_text(config, run=cluster)
+
+
+def test_raised_cutoff_survives_a_recheck(make_yaml, cluster, config_of):
+    """The case of the old known limit: the verification raises the cutoff to
+    80 Ry; the vc-relax at 80 Ry (generation 2) moves the cell more than the
+    recheck allows, so pass 2 repeats the sweeps at the new cell, where the
+    cutoff sweep chooses 70 Ry again. The floor keeps 80 Ry: pass 2 needs no
+    raise, its first verification round passes.
+    Numbers: start cell a = 4.0833 A, V = 17.0206 A^3; the vc-relax gives the
+    model's V0, 17.0034 A^3 at 70 Ry (0.101 % away: no recheck with
+    volume_tol 0.11 %) and 17.0 A^3 at 80 Ry (0.121 %: recheck)."""
+    cluster.model = Model(v0_shift=shifted)
+    def change(data):
+        data["structure"]["a"] = 4.0833
+        data.update(vc_relax=True, verification={"volume_tol": 0.01},
+                    recheck={"volume_tol": 0.11})
+    config, state = run(make_yaml, cluster, config_of, change)
+    assert state["phase"] == "done" and state["pass"] == 2
+    assert [r["where"] for r in state["rechecks"]] == ["vc-relax"]
+    assert state["floor"] == {"ecutwfc": 80, "kpoints": [6, 6, 6]}
+    # pass 2: the sweep chose 70 Ry (its first converged point), 80 Ry is used
+    cutoff = phase_calculations(state, "cutoff")
+    assert min(c["ecutwfc"] for c in cutoff if c["status"] == "done") == 50
+    assert state["chosen"]["ecutwfc"] == 80
+    assert {c["ecutwfc"] for c in phase_calculations(state, "kpoints")} == {80}
+    # round 0 of pass 1 raised; round 0 of pass 2 passed at once
+    rounds = state["verification"]
+    assert len(rounds) == 2 and rounds[0]["ecutwfc"]["verdict"] == "raise"
+    assert rounds[1]["ecutwfc"]["passed"] and rounds[1]["kpoints"]["passed"]
+    assert "least values (raised by the verification" in status_text(config, run=cluster)
+
+
+@pytest.mark.parametrize("floor, chosen, expected", [
+    (None, 70, 70), ({"ecutwfc": 80, "kpoints": [8, 8, 6]}, 70, 80),
+    ({"ecutwfc": 80, "kpoints": [8, 8, 6]}, 90, 90)])
+def test_floor_of_the_cutoff(floor, chosen, expected):
+    assert _with_floor({"floor": floor}, "ecutwfc", chosen) == expected
+
+
+@pytest.mark.parametrize("chosen, expected", [
+    ([6, 6, 4], [8, 8, 6]),         # earlier in the sweep: the floor
+    ([10, 10, 8], [10, 10, 8]),     # later: the chosen grid
+    ([8, 8, 6], [8, 8, 6]),         # the same
+    ([9, 7, 6], [9, 7, 6]),         # not ordered (not expected): kept, with a warning
+])
+def test_floor_of_the_grid(chosen, expected):
+    """Grids are compared by their place in the sweep start + i * step."""
+    state = {"floor": {"ecutwfc": 80, "kpoints": [8, 8, 6]}}
+    assert _with_floor(state, "kpoints", chosen) == expected
 
 
 def test_verification_gives_up(make_yaml, cluster, config_of):
