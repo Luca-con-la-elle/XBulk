@@ -29,6 +29,7 @@ import ast
 import dataclasses
 import importlib
 import io
+import keyword
 import re
 import tokenize
 from pathlib import Path
@@ -83,6 +84,10 @@ def broken(module_name, name, inner):
     """Why the reference module_name.name[.inner] does not exist, or None."""
     module = importlib.import_module(f"XBulk.{module_name}")
     if name in EXTENSIONS or name in YAML_KEYS.get(module_name, ()):
+        return None
+    # a Python keyword is never an attribute: "lock.break" is the folder
+    # <run>/lock.break (lock.Lock), not a name of the module lock
+    if keyword.iskeyword(name):
         return None
     owners = [module] + [getattr(module, cls) for cls in OBJECTS.get(module_name, ())
                          if hasattr(module, cls)]

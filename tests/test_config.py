@@ -163,9 +163,7 @@ BAD = [
     (lambda d: d["convergence"]["kpoints"].pop("step"), "missing step"),
     (lambda d: d.update(typo=1), "unknown"),
     (lambda d: d.update(relax="yes"), "true or false"),
-    # the old names of relax and vc_relax (config.OLD_KEYS)
-    (lambda d: d.update(initial_relax=True), "renamed: initial_relax -> relax"),
-    (lambda d: d.update(initial_vc_relax=True), "renamed: initial_vc_relax -> vc_relax"),
+    (lambda d: d.update(initial_relax=True), "unknown"),
     (lambda d: d.update(cluster=None), "cluster"),
     (lambda d: d.update(starting_magnetization={"Au": 2}), "out of range"),
     (lambda d: d.update(starting_magnetization={"Fe": 0.1}), "Fe"),
@@ -400,9 +398,9 @@ def with_max_seconds(seconds, **changes):
     (cluster_with(pw_command="mpirun -np 4 pw.x -input x.pwi"), "leave out -input"),
     (cluster_with(pw_command="pw.x < x.pwi"), "leave out -input"),
     (cluster_with(pw_command="mpirun -np 4"), "runs pw.x"),
-    (cluster_with(modules=["qe"]), "format has changed"),          # old flat key
+    (cluster_with(modules=["qe"]), "unknown"),
     (cluster_with(python_setup=["source x"]), "unknown or not allowed"),   # python is implicit
-    (lambda d: d.update(cluster={"walltime": "01:00:00"}), "walltime -> sbatch.time"),
+    (lambda d: d.update(cluster={"walltime": "01:00:00"}), "unknown"),
     # the user's max_seconds must leave 300 s before the time limit of every kind
     (with_max_seconds(6300, sbatch_time="01:49:00"), "max_seconds = 6300 s must be at most"),
     (with_max_seconds(6300, sbatch_by_kind={"vc-relax": {"time": "01:00:00"}}),
@@ -439,18 +437,6 @@ def test_verification_defaults_and_values(load):
 def test_verification_mistakes(load, section, message):
     with pytest.raises(ConfigError, match=message):
         load(lambda d: d.update(verification=section))
-
-
-# ------------------------------------------------------------------ watchdog
-
-@pytest.mark.parametrize("watchdog", [False, True, {"partition": "serial"}])
-def test_watchdog_was_removed(load, watchdog):
-    """cluster.watchdog no longer exists (the daemon watches the jobs): any
-    value is refused with the reason; left empty, as in old templates, it
-    counts as not given."""
-    with pytest.raises(ConfigError, match="cluster.watchdog: removed on 2026-12-11"):
-        load(cluster_with(watchdog=watchdog))
-    assert load(cluster_with(watchdog=None)).cluster.missing_for_submit() == []
 
 
 # ------------------------------------------------------------------ notify

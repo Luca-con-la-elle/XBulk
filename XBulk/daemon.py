@@ -25,7 +25,7 @@ is shared by the login nodes, so the daemon is seen from all of them):
                    jobs get the environment of a login shell (PATH, the
                    "module" command, ...) also when the daemon itself was
                    started by crontab, whose environment is almost empty
-    lock/          taken while a daemon starts (orchestrator.Lock): never two
+    lock/          taken while a daemon starts (lock.Lock): never two
 
 Alive: the last beat is younger than 3 intervals + 60 s, and, when it runs on
 this host, its process exists. "XBulk daemon start" is idempotent (a live
@@ -57,9 +57,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from .orchestrator import (BusyError, Lock, advance, load_state, process_alive, read_error,
-                           record_error, registered_runs, registry_path)
+from .lock import BusyError, Lock, process_alive
+from .orchestrator import advance
+from .runs import registered_runs, registry_path, resolve, setup_logging
 from .slurm import SlurmError
+from .state import load_state, read_error, record_error
 
 DAEMON_FILE = "daemon.json"
 LOG_FILE = "daemon.log"
@@ -97,7 +99,7 @@ class TakenOver(Exception):
 spawn = subprocess.Popen
 
 # The daemon's own logger: not "XBulk", whose handlers point to the log of the
-# run being advanced (cli.setup_logging), and not propagated to it
+# run being advanced (runs.setup_logging), and not propagated to it
 dlog = logging.getLogger("xbulk_daemon")
 
 
@@ -295,7 +297,7 @@ def cycle(run=subprocess.run, mail=None, beat=None):
 
     A run whose lock is held (a user command is working on it) is skipped: the
     next cycle looks again. An error of one run is written to its error.json
-    (orchestrator.record_error, shown by "XBulk status") and to the daemon's
+    (state.record_error, shown by "XBulk status") and to the daemon's
     log, and the other runs go on. advance gets resume=False: the daemon never
     resumes a run the user, or XBulk, has stopped.
     mail(address, subject, body): notify, or a fake in the tests; called for
@@ -308,8 +310,6 @@ def cycle(run=subprocess.run, mail=None, beat=None):
     Used by serve and the tests.
     """
     mail = mail or notify
-    # imported here: cli.py imports this module
-    from .cli import resolve, setup_logging
     cached = CachedRun(run, load_environment())
     results = {}
     for name in registered_runs():
@@ -419,7 +419,7 @@ def serve(interval=DEFAULT_INTERVAL, run=subprocess.run, sleep=time.sleep, max_c
     other = claim(interval)
     if other is not None:
         return f"a daemon is already running on {other['host']} (pid {other['pid']})"
-    os.environ["XBULK_DAEMON"] = "1"           # orchestrator.who: "daemon user@host" in the logs
+    os.environ["XBULK_DAEMON"] = "1"           # lock.who: "daemon user@host" in the logs
     info = read_info()
     stopping = []
     previous = {}

@@ -11,7 +11,9 @@ import pytest
 from conftest import Model, converging
 
 from XBulk.lattice import parameters_from_vectors, primitive_vectors
-from XBulk.orchestrator import advance, load_state, status_text
+from XBulk.orchestrator import advance
+from XBulk.state import load_state
+from XBulk.status import status_text
 from XBulk.phases import (_with_floor, calculation_name, compare_fits, config_for, describe, geometry_change,
                           phase_calculations, phase_folder, phase_list, signature,
                           structure_from_dict, structure_to_dict, sweep_calculations)

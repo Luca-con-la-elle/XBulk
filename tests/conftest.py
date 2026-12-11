@@ -26,7 +26,8 @@ from ase.units import GPa, Bohr, Ry
 from XBulk import daemon
 from XBulk.config import load_config
 from XBulk.eos import birch_murnaghan, birch_murnaghan_pressure
-from XBulk.orchestrator import advance, load_state
+from XBulk.orchestrator import advance
+from XBulk.state import load_state
 from XBulk.phases import phase_folder
 from XBulk.structure import build_atoms
 

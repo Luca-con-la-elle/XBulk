@@ -15,7 +15,7 @@
                                         forward (daemon.py); "XBulk run" starts it
 
 Every "run.yaml" may also be the run folder (<run_dir>/<prefix>/), or the copy
-<run folder>/input.yaml that XBulk keeps there (resolve).
+<run folder>/input.yaml that XBulk keeps there (runs.resolve).
 
 Every command returns quickly (CLAUDE.md, "Cluster"): the calculations run in
 SLURM jobs, and the XBulk daemon (daemon.py), the only long-lived process,
@@ -36,72 +36,19 @@ from pathlib import Path
 
 from . import daemon
 from .check import check
-from .config import ConfigError, load_config
-from .orchestrator import (INPUT_FILE, LOG_FILE, STATE_FILE, BusyError, Lock, advance,
-                           load_state, register, registered_runs, run_summary, save_state,
-                           status_text, stop, who)
+from .config import ConfigError
+from .lock import BusyError, Lock
+from .orchestrator import advance, stop
 from .results import results_folder, summary_text, write_results
+from .runs import LOG_FILE, register, registered_runs, resolve, setup_logging
 from .slurm import SlurmError
+from .state import load_state, save_state
+from .status import run_summary, status_text
 
 log = logging.getLogger("XBulk")
 
 # Errors that are not bugs: short message, exit code 1
 USER_ERRORS = (ConfigError, SlurmError, BusyError, FileNotFoundError)
-
-
-def setup_logging(folder, echo):
-    """Send the messages of the logger "XBulk" to <folder>/xbulk.log (always)
-    and, with echo, to the screen. Each line: date, who (user@host or SLURM
-    task), level, message. Called once per command, after the YAML is read,
-    and by daemon.cycle before each run: the old handlers are CLOSED, not only
-    removed, or a daemon that goes from run to run for days would keep every
-    log file open."""
-    for handler in list(log.handlers):
-        log.removeHandler(handler)
-        handler.close()
-    log.setLevel(logging.INFO)
-    log.propagate = False                 # do not print twice through the root logger
-    folder.mkdir(parents=True, exist_ok=True)
-    to_file = logging.FileHandler(folder / LOG_FILE)
-    to_file.setFormatter(logging.Formatter(f"%(asctime)s  {who()}  %(levelname)-7s %(message)s",
-                                           "%Y-%m-%d %H:%M:%S"))
-    log.addHandler(to_file)
-    if echo:
-        to_screen = logging.StreamHandler(sys.stdout)
-        to_screen.setFormatter(logging.Formatter("%(message)s"))
-        log.addHandler(to_screen)
-
-
-def resolve(target):
-    """The Config of a command line argument, which may be:
-    - the user's YAML: read as it is;
-    - a run folder, or <run folder>/input.yaml: the copy kept by the run
-      (orchestrator.copy_input), read with the folder of the user's YAML as
-      the start of relative paths and with the prefix of the run, both from
-      state.json. So "XBulk status Au/" works, and the daemon (daemon.cycle,
-      which reads every run from its folder) does not depend on the user's
-      YAML staying where it was.
-    Raises FileNotFoundError for a folder that is not a run folder, and
-    ConfigError if the folder was moved (its YAML would put the run elsewhere).
-    Used by main and daemon.cycle."""
-    path = Path(target).expanduser().resolve()
-    if path.is_dir():
-        folder = path
-    elif path.name == INPUT_FILE and (path.parent / STATE_FILE).exists():
-        folder = path.parent
-    else:
-        return load_config(path)
-    state = load_state(folder)
-    copy = folder / INPUT_FILE
-    if state is None or not copy.exists():
-        raise FileNotFoundError(f"{folder} is not a run folder (no {STATE_FILE} and "
-                                f"{INPUT_FILE}): give the YAML file")
-    base = state.get("source_dir") or Path(state["yaml"]).parent
-    config = load_config(copy, base=base, default_prefix=state["prefix"])
-    if config.run_folder != folder:
-        raise ConfigError(f"{folder} was moved: its input puts the run in {config.run_folder}. "
-                          "Move it back, or set run_dir in the YAML")
-    return config
 
 
 def parse_arguments(argv):

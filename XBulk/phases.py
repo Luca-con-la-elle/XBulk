@@ -46,7 +46,8 @@ orchestrator.py owns the files (state.json, inputs, outputs, SLURM): it calls
 start() to begin a phase and decide() when every calculation of the current
 phase has ended well. Both only change the state dictionary.
 
-State entries used here (besides "calculations", "phase", "chosen"):
+The state is a plain dict described in state.py (state.RunState). Entries
+used here (besides "calculations", "phase", "chosen"):
     pass          the current pass (1, 2, ...)
     start         the start cell of this pass: None (the YAML's) or a key of structures
     rechecks      one entry per recheck: where, the changes found, the new pass
@@ -72,6 +73,7 @@ from .eos import EosError, fit_eos, pressure_deviation, scaled_parameters, shape
 from .kpoints import spacings
 from .lattice import volume as cell_volume
 from .qe_input import calculation_name, pw_input
+from .state import new_calculation
 from .structure import build_atoms, relaxed_structure
 
 log = logging.getLogger("XBulk")
@@ -117,11 +119,11 @@ def phase_calculations(state, phase):
     """The calculations of a phase in the current pass (and, after the k-points,
     in the current generation), in order (sweep, then index). Used here, by
     orchestrator._step / status_text and by results.py."""
-    current, generation = state.get("pass", 1), state.get("geometry", 1)
+    current, generation = state["pass"], state["geometry"]
     calcs = [c for c in state["calculations"].values()
-             if c["phase"] == phase and c.get("pass", 1) == current
-             and (phase in PASS_PHASES or c.get("generation", 1) == generation)]
-    return sorted(calcs, key=lambda c: (c.get("sweep") or "", c["index"]))
+             if c["phase"] == phase and c["pass"] == current
+             and (phase in PASS_PHASES or c["generation"] == generation)]
+    return sorted(calcs, key=lambda c: (c["sweep"] or "", c["index"]))
 
 
 def describe(calc):
@@ -131,7 +133,7 @@ def describe(calc):
         return f"{calc['ecutwfc']:g} Ry"
     if calc["phase"] == "kpoints":
         return "x".join(str(n) for n in calc["kpoints"])
-    if calc.get("sweep"):
+    if calc["sweep"]:
         return f"V x {calc['volume_factor']:.4f} ({calc['sweep']})"
     return calc["kind"]
 
@@ -177,7 +179,7 @@ def base_key(state):
     for key in ("relax", "vc-relax"):
         if key in state["structures"]:
             return key
-    return state.get("start")
+    return state["start"]
 
 
 def _relaxed(config, state, calc):
@@ -229,27 +231,26 @@ def add_calculation(config, state, phase, index, kind, ecutwfc, kpoints, volume_
     _start_final."""
     name = calculation_name(config_for(config, state, structure), kind, ecutwfc, kpoints,
                             volume_factor)
-    current = state.get("pass", 1)
+    current = state["pass"]
     key = f"{phase}/{name}" if current == 1 else f"p{current}/{phase}/{name}"
     sign = signature(config, state, kind, ecutwfc, kpoints, volume_factor, structure)
     # two different calculations under one key would share their files: a bug
     old = state["calculations"].get(key)
-    if old is not None and old.get("signature") not in (None, sign):
+    if old is not None and old["signature"] != sign:
         raise ValueError(f"two different calculations named {key} (a bug of XBulk: the "
                          "calculation name does not tell them apart)")
-    calc = {
-        "phase": phase, "index": index, "name": name, "kind": kind, "ecutwfc": ecutwfc,
-        "kpoints": list(kpoints), "volume_factor": volume_factor, "structure": structure,
-        "sweep": sweep, "status": "pending", "restarts": 0, "job": None,
-        "energy": None, "pressure": None, "problems": [], "pass": current,
-        "generation": state.get("geometry", 1), "signature": sign, "reused": None}
+    # every key of state.Calculation, results None
+    calc = new_calculation(phase=phase, index=index, name=name, kind=kind, ecutwfc=ecutwfc,
+                           kpoints=kpoints, volume_factor=volume_factor, structure=structure,
+                           sweep=sweep, run_pass=current, generation=state["geometry"],
+                           signature=sign)
     # the source is always a calculation that pw.x really ran (never a copy)
     source = next((k for k, c in state["calculations"].items()
-                   if c.get("signature") == sign and c["status"] == "done"
-                   and not c.get("reused") and k != key), None)
+                   if c["signature"] == sign and c["status"] == "done"
+                   and not c["reused"] and k != key), None)
     if source is not None:
         done = state["calculations"][source]
-        calc.update({k: done.get(k) for k in RESULT_KEYS}, status="done", reused=source)
+        calc.update({k: done[k] for k in RESULT_KEYS}, status="done", reused=source)
         log.info("%s %s: same input as %s, result reused", phase, describe(calc), source)
     state["calculations"][key] = calc
 
@@ -260,7 +261,7 @@ def _sweep_key(state, ecutwfc, kpoints):
     Two sweeps at the same values but from another relaxed structure must not
     share a key: _start_round reuses a sweep by its key."""
     key = f"e{ecutwfc:g}_k{'x'.join(str(n) for n in kpoints)}"
-    generation, current = state.get("geometry", 1), state.get("pass", 1)
+    generation, current = state["geometry"], state["pass"]
     if generation > 1:
         key = f"g{generation}_{key}"
     return key if current == 1 else f"p{current}_{key}"
@@ -280,7 +281,7 @@ def _add_eos_sweep(config, state, phase, ecutwfc, kpoints, factors):
 
 def sweep_calculations(state, key):
     """The points of an E(V) sweep, by volume factor (they may be in two phases)."""
-    calcs = [c for c in state["calculations"].values() if c.get("sweep") == key]
+    calcs = [c for c in state["calculations"].values() if c["sweep"] == key]
     return sorted(calcs, key=lambda c: c["volume_factor"])
 
 
@@ -295,14 +296,14 @@ def start(config, state, phase):
             _add_convergence_point(config, state, phase, index)
     elif phase == "vc-relax":
         add_calculation(config, state, phase, 0, "vc-relax", *current_parameters(state),
-                        structure=state.get("start"))
+                        structure=state["start"])
     elif phase == "relax":
         add_calculation(config, state, phase, 0, "relax", *current_parameters(state),
                         structure=base_key(state))
     elif phase == "eos":
         ecutwfc, kpoints = current_parameters(state)
         key = _add_eos_sweep(config, state, phase, ecutwfc, kpoints, config.volume_factors)
-        if state.get("main"):
+        if state["main"]:
             # back here after the verification raised a value (new generation):
             # keep the round and the raised values, the E(V) is the new main one
             state["main"].update(sweep=key, factors=None, targets=None)
@@ -371,7 +372,7 @@ def geometry_change(config, state, structure):
     convergence sweeps were done: (volume change %, largest change % of the
     k-point spacing along one axis, with the chosen grid). The spacing also
     sees a change of shape (e.g. c/a) at the same volume (kpoints.spacings)."""
-    old = build_atoms(get_structure(config, state, state.get("start"))).cell.array
+    old = build_atoms(get_structure(config, state, state["start"])).cell.array
     new = build_atoms(structure).cell.array
     dv = abs(cell_volume(new) - cell_volume(old)) / cell_volume(old) * 100
     grid = state["chosen"]["kpoints"]
@@ -404,7 +405,7 @@ def _recheck(config, state, where, structure):
         log.info("recheck %s: volume %.2f %%, k-spacing %.2f %% from the cell of the "
                  "convergence sweeps: within the tolerances", where, dv, dk)
         return False
-    current = state.get("pass", 1)
+    current = state["pass"]
     if current >= settings.max_passes:
         return (f"recheck {where}: the geometry still moves (volume {dv:.2f} %, k-spacing "
                 f"{dk:.2f} %) after {current} pass(es) (recheck.max_passes): check the starting "
@@ -412,7 +413,7 @@ def _recheck(config, state, where, structure):
     new = current + 1
     key = f"start.{new}"
     state["structures"][key] = structure_to_dict(structure)
-    state.setdefault("rechecks", []).append(
+    state["rechecks"].append(
         {"pass": current, "where": where, "volume_change_percent": dv,
          "spacing_change_percent": dk, "new_pass": new})
     log.info("recheck %s: volume %.2f %%, k-spacing %.2f %% from the cell of the convergence "
@@ -431,7 +432,7 @@ def _recheck(config, state, where, structure):
 def current_parameters(state):
     """(ecutwfc, kpoints) in use: the converged ones, or those raised by the
     verification (state["main"])."""
-    main = state.get("main")
+    main = state["main"]
     if main:
         return main["ecutwfc"], tuple(main["kpoints"])
     return state["chosen"]["ecutwfc"], tuple(state["chosen"]["kpoints"])
@@ -448,7 +449,7 @@ def _add_convergence_point(config, state, phase, index):
     else:
         ecutwfc, grid = state["chosen"]["ecutwfc"], config.kpoints.grid(index)
     add_calculation(config, state, phase, index, "scf", ecutwfc, grid,
-                    structure=state.get("start"))
+                    structure=state["start"])
 
 
 def _decide_convergence(config, state, phase):
@@ -486,7 +487,7 @@ def _with_floor(state, name, value):
     larger or equal, and it is a grid of the sweep (its symmetry was checked).
     A pair that is not ordered like this (not expected) keeps the chosen
     grid, with a warning. Used by _decide_convergence."""
-    floor = (state.get("floor") or {}).get(name)
+    floor = (state["floor"] or {}).get(name)
     if floor is None:
         return value
     if name == "ecutwfc":
@@ -693,7 +694,7 @@ def _decide_round(config, state):
         # the relaxed structure was found with the old values: a new generation
         # repeats the vc-relax / relax with the raised ones (from the start cell
         # of the pass), then the E(V) and this check
-        state["geometry"] = state.get("geometry", 1) + 1
+        state["geometry"] += 1
         for old in relaxing:
             state["structures"].pop(old, None)
         log.info("verify: %s again with the raised values (generation %d)",

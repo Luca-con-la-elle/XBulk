@@ -11,8 +11,11 @@ from conftest import converging, fake_output, read_input
 from XBulk.config import ConfigError
 from XBulk.slurm import SlurmError
 from XBulk.structure import build_atoms
-from XBulk.orchestrator import (BusyError, Lock, advance, load_state,
-                                phase_calculations, status_text, stop)
+from XBulk.lock import BusyError, Lock
+from XBulk.orchestrator import advance, stop
+from XBulk.phases import phase_calculations
+from XBulk.state import load_state
+from XBulk.status import status_text
 
 
 def start(make_yaml, cluster, config_of, change=lambda d: None):
@@ -506,8 +509,9 @@ def test_task_without_marker_says_why(make_yaml, cluster, config_of):
 def test_two_calculations_with_one_key(make_yaml, config_of):
     """A guard against a bug: the same key for two different calculations."""
     from XBulk import phases
+    from XBulk.state import new_state
     config = config_of(make_yaml())
-    state = {"calculations": {}, "structures": {}}
+    state = new_state(config)
     phases.add_calculation(config, state, "cutoff", 0, "scf", 50, (4, 4, 4))
     next(iter(state["calculations"].values()))["signature"] = "something else"
     with pytest.raises(ValueError, match="two different calculations named cutoff/"):

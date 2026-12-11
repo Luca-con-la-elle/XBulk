@@ -8,7 +8,7 @@ from conftest import converging
 
 from XBulk import daemon
 from XBulk.cli import main
-from XBulk.orchestrator import load_state
+from XBulk.state import load_state
 
 
 @pytest.fixture(autouse=True)

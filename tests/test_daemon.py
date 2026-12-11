@@ -16,8 +16,10 @@ import time
 import pytest
 
 from XBulk import daemon
-from XBulk.cli import main, setup_logging
-from XBulk.orchestrator import ERROR_FILE, advance, load_state, register, stop
+from XBulk.cli import main
+from XBulk.orchestrator import advance, stop
+from XBulk.runs import register, setup_logging
+from XBulk.state import ERROR_FILE, load_state
 
 
 def start_run(make_yaml, cluster, config_of, name="Au.yaml", change=lambda d: None):
@@ -481,7 +483,7 @@ def test_registry_keeps_every_run_and_names_a_broken_file(make_yaml, cluster, co
     assert len(json.loads((daemon.home() / "runs.json").read_text())) == 3
     assert not list(daemon.home().glob("*.tmp"))
     (daemon.home() / "runs.json").write_text("{")
-    from XBulk.orchestrator import registered_runs
+    from XBulk.runs import registered_runs
     with pytest.raises(ValueError, match="runs.json is not valid JSON"):
         registered_runs()
 

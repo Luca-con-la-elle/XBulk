@@ -61,9 +61,9 @@ def build(config, state):
             "written": datetime.now().isoformat(timespec="seconds"),
             "atoms_per_cell": n, "convergence": {}, "eos": None, "sweeps": {},
             "verification": state["verification"], "cell_at_v0": None,
-            "pass": state.get("pass", 1), "rechecks": state.get("rechecks", []),
-            # file and sha256 of each pseudopotential used (orchestrator._new_state)
-            "pseudos": state.get("pseudos", {})}
+            "pass": state["pass"], "rechecks": state["rechecks"],
+            # file and sha256 of each pseudopotential used (state.new_state)
+            "pseudos": state["pseudos"]}
     for phase in ("cutoff", "kpoints"):
         done = [c for c in phase_calculations(state, phase) if c["status"] == "done"]
         if done:
@@ -74,8 +74,8 @@ def build(config, state):
     for key, sweep in state["eos"].items():
         if sweep["fit"]:
             data["sweeps"][key] = sweep["fit"]
-    main = state.get("main")
-    if main and state["eos"].get(main["sweep"], {}).get("fit"):
+    main = state["main"]
+    if main and state["eos"][main["sweep"]]["fit"]:
         fit = state["eos"][main["sweep"]]["fit"]
         ecutwfc, kpoints = current_parameters(state)
         deviation = state["eos"][main["sweep"]]["deviation"] or [0.0]
@@ -115,7 +115,7 @@ def _convergence_table(state, phase, folder):
     last = calcs[-1]["energy"]
     rows = [[c["index"], describe(c), c["ecutwfc"], "x".join(str(k) for k in c["kpoints"]),
              f"{c['energy']:.8f}", f"{(c['energy'] - last) * 1000:.4f}", f"{c['pressure']:.2f}",
-             c["restarts"], c.get("reused") or ""] for c in calcs]
+             c["restarts"], c["reused"] or ""] for c in calcs]
     # reused_from: the calculation whose result was copied (phases.add_calculation)
     return [_write_csv(folder / f"{phase}.csv",
                        ["index", "value", "ecutwfc_Ry", "kpoints", "energy_eV_atom",
@@ -133,7 +133,7 @@ def _eos_table(config, state, key, folder):
     for c in calcs:
         row = [f"{c['volume_factor']:.6f}", f"{c['volume']:.6f}", f"{c['volume'] / n:.6f}",
                f"{c['energy_total']:.8f}", f"{c['energy_total'] / n:.8f}", f"{c['pressure']:.2f}",
-               c.get("reused") or ""]
+               c["reused"] or ""]
         if fit:
             p_fit = float(fit.pressure(c["volume"]))
             row += [f"{p_fit:.2f}", f"{c['pressure'] - p_fit:.2f}",
@@ -165,8 +165,8 @@ def _plots(config, state, folder):
             [(c["energy"] - last) * 1000 for c in calcs], [c["pressure"] for c in calcs],
             chosen, config.energy_tol, config.pressure_tol, xlabel)
 
-    main = state.get("main")
-    if not (main and state["eos"].get(main["sweep"], {}).get("fit")):
+    main = state["main"]
+    if not (main and state["eos"][main["sweep"]]["fit"]):
         return paths
     n = _atoms(config)
     fit, calcs = fit_sweep(state, main["sweep"])
@@ -182,7 +182,7 @@ def _plots(config, state, folder):
     paths += plotting.pressure_plot(folder, volumes / n, pressures, grid / n, pressure,
                                     pressures - fit.pressure(volumes), title)
 
-    if main.get("targets") and all(state["eos"][k]["fit"] for k in main["targets"].values()):
+    if main["targets"] and all(state["eos"][k]["fit"] for k in main["targets"].values()):
         labels = {"main": "main", "ecutwfc": f"cutoff + {config.ecutwfc.step:g} Ry",
                   "kpoints": f"k-points + {config.kpoints.step}"}
         # the changes of V0 and B0 found in this round (phases._decide_round)
@@ -190,11 +190,9 @@ def _plots(config, state, folder):
         for role in ("ecutwfc", "kpoints"):
             if role in last and last["main"] == main["targets"]["main"]:
                 r = last[role]
-                # ± the noise of the difference (phases.compare_fits), if known
-                sv = f" ± {r['sigma_V0_percent']:.3f}" if "sigma_V0_percent" in r else ""
-                sb = f" ± {r['sigma_B0_percent']:.2f}" if "sigma_B0_percent" in r else ""
-                labels[role] += (f": ΔV₀ {r['dV0_percent']:.3f}{sv} %, "
-                                 f"ΔB₀ {r['dB0_percent']:.2f}{sb} %")
+                # ± the noise of the difference (phases.compare_fits)
+                labels[role] += (f": ΔV₀ {r['dV0_percent']:.3f} ± {r['sigma_V0_percent']:.3f} %, "
+                                 f"ΔB₀ {r['dB0_percent']:.2f} ± {r['sigma_B0_percent']:.2f} %")
         curves = []
         for role, key in main["targets"].items():
             f, cs = fit_sweep(state, key)

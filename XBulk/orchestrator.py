@@ -1,9 +1,11 @@
-"""Run the sequence of calculations on SLURM: state, files, jobs.
+"""Run the sequence of calculations on SLURM: inputs, jobs, outputs.
 
 The phases themselves (cutoff, kpoints, vc-relax, relax, eos, verify, final;
-which calculations, what to decide) are in phases.py. This module does
-everything around them: the state file, the lock, writing inputs and job
-scripts, submitting, reading the outputs (restarts, failures), status.
+which calculations, what to decide) are in phases.py; the state file and its
+schema in state.py; the lock in lock.py; the run folder and the registry in
+runs.py; "XBulk status" in status.py. This module moves a run forward:
+writing inputs and job scripts, submitting, reading the outputs (restarts,
+failures).
 
 How the run moves forward (PLAN.md, section 1): each phase is one SLURM job
 array (slurm.job_script). Each task runs pw.x and writes <name>.end. The
@@ -16,101 +18,47 @@ phase) and submits.
 
 Files of a run, in config.run_folder (<run_dir>/<prefix>/):
     input.yaml          a copy of the user's YAML, refreshed by every "XBulk run"
-                        on it; the daemon reads this one (cli.resolve)
-    state.json          everything decided so far (written atomically)
-    xbulk.log           what every command did (cli.py sets up the logging)
+                        on it; the daemon reads this one (runs.resolve)
+    state.json          everything decided so far (state.py)
+    xbulk.log           what every command did (runs.setup_logging)
     1_cutoff/, 2_kpoints/, ...  one folder per phase (phases.phase_folder):
                         <name>.pwi, .pwo, .end (and .pwo.1, ... of restarts)
     jobs/               job scripts and SLURM logs
-    lock/               exists while someone works on the run (owner: token, who, when)
-    lock.break/         exists for a moment while a stale lock is removed (Lock._break)
+    lock/               exists while someone works on the run (lock.Lock)
+    lock.break/         exists for a moment while a stale lock is removed
     error.json          the last failure of an advance of the daemon
-                        (record_error): shown by status, removed by the next
-                        advance that succeeds
+                        (state.record_error): shown by status, removed by the
+                        next advance that succeeds
 pw.x's own files (outdir) go to config.scratch_folder/<phase folder>.
 
-Used by cli.py (advance, stop, status_text, run_summary, register,
-registered_runs) and daemon.py (advance, record_error, registered_runs).
-Calls phases.py, slurm.py, qe_input.py, parser.py.
+Used by cli.py (advance, stop) and daemon.py (advance).
+Calls phases.py, slurm.py, qe_input.py, parser.py, state.py, runs.py.
 """
 
-import getpass
-import json
 import logging
-import os
 import shutil
-import socket
 import subprocess
-import time
-import uuid
-from datetime import datetime
 
 import numpy as np
-from pathlib import Path
 
 from . import phases
 from .config import ConfigError
 from .kpoints import check_sweep
+from .lock import LOCK_WAIT, Lock, now
 from .parser import read_output
 from .phases import describe, phase_calculations
 from .qe_input import pw_input
 from .results import write_results
-from .slurm import (SlurmError, cancel_jobs, find_job, is_finished, job_script, job_states,
-                    submit_job)
+from .runs import LOG_FILE, copy_input
+from .slurm import cancel_jobs, find_job, is_finished, job_script, job_states, submit_job
+from .state import ERROR_FILE, load_state, new_state, save_state
 from .structure import build_atoms
 
-# Messages go to the logger "XBulk"; cli.setup_logging sends them to xbulk.log
+# Messages go to the logger "XBulk"; runs.setup_logging sends them to xbulk.log
 log = logging.getLogger("XBulk")
-
-STATE_FILE = "state.json"
-LOG_FILE = "xbulk.log"
-INPUT_FILE = "input.yaml"     # copy of the user's YAML in the run folder
-ERROR_FILE = "error.json"     # the last failure of an advance of the daemon
-STATE_VERSION = 3
-
-# Lock: how long to wait for another XBulk working on the same run, and after
-# how long a lock is considered left behind by a process that died (an
-# advance takes seconds; writing the inputs of a big sweep, less than a minute)
-LOCK_WAIT = 300          # s
-LOCK_STALE = 900         # s
-# A lock.break (Lock._break) older than this was left by a process that died
-# while removing a stale lock, which takes milliseconds
-BREAK_STALE = 60    # s
-
-
-class BusyError(RuntimeError):
-    """Another XBulk kept the run locked for longer than LOCK_WAIT."""
 
 
 # ------------------------------------------------------------------- helpers
-
-def now():
-    """Date and time as text, for the state file."""
-    return datetime.now().isoformat(timespec="seconds")
-
-
-def who():
-    """Who is acting, for the log: the SLURM task, the daemon (daemon.py sets
-    XBULK_DAEMON in its own environment), or user@host on the login node."""
-    task = os.environ.get("SLURM_ARRAY_TASK_ID")
-    if task is not None:
-        return f"job {os.environ.get('SLURM_ARRAY_JOB_ID', '?')}_{task}"
-    user = f"{getpass.getuser()}@{socket.gethostname()}"
-    return f"daemon {user}" if os.environ.get("XBULK_DAEMON") else user
-
-
-def process_alive(pid):
-    """True if a process with this pid exists on this host. os.kill with
-    signal 0 sends nothing: it only checks (PermissionError: it exists, but
-    belongs to someone else). Used by Lock._abandoned and daemon.is_alive."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
 
 def phase_dir(config, phase):
     """Folder of the inputs and outputs of a phase, e.g. <run>/1_cutoff."""
@@ -122,211 +70,14 @@ def scratch_dir(config, phase):
     return config.scratch_folder / phases.phase_folder(config, phase)
 
 
-class Lock:
-    """Exclusive access to a run folder, as a "with" block.
-
-    The lock is a folder: os.mkdir either creates it or fails if it exists, in
-    one step, also on network file systems (GPFS, Lustre) where file locks
-    (flock) are not always available. Whoever finds it taken waits (polling
-    every second) up to `wait` seconds, then gives up with BusyError (the
-    daemon waits little and tries again at its next cycle, daemon.cycle; a
-    user command waits LOCK_WAIT). A lock is ABANDONED (_abandoned), and
-    removed (_break), when it is older than `stale` seconds, or at once when
-    its owner ran on this host and its process no longer exists (the daemon
-    killed in the middle of an advance, a reboot): a run must not wait
-    `stale` seconds for a process that is gone. lock/owner holds: token, host,
-    pid, who, when.
-
-    Two rules keep two processes from ever holding it together:
-    - Removing a stale lock is done by one process at a time, under a second
-      lock, <run>/lock.break (also a mkdir), and only after checking its age
-      AGAIN (_abandoned) under it. Without this, two processes could both see the same old
-      lock: the first removes it and takes a new one, the second, which had
-      already decided, removes the new one, and both go on.
-    - Each lock holds a random token (uuid4) in lock/owner, and its holder
-      removes it on release only if the token is still its own: a process that
-      held it longer than `stale` (its lock was taken as dead and broken) must
-      not remove the lock of the process that came after.
-    """
-
-    def __init__(self, folder, wait=LOCK_WAIT, stale=LOCK_STALE, sleep=time.sleep):
-        self.path = Path(folder) / "lock"
-        self.breaking = Path(folder) / "lock.break"
-        self.wait, self.stale, self.sleep = wait, stale, sleep
-        self.token = None            # set while this object holds the lock
-
-    def _age(self, path):
-        """Seconds since path (a lock folder) was last modified (the owner
-        file written inside counts), or None if it does not exist."""
-        try:
-            return time.time() - path.stat().st_mtime
-        except FileNotFoundError:
-            return None
-
-    def _owner_fields(self):
-        """The words of lock/owner (token, host, pid, who..., when), or []."""
-        try:
-            return (self.path / "owner").read_text().split()
-        except OSError:
-            return []
-
-    def _owner(self):
-        """The token written in lock/owner, or None (no lock, no file yet)."""
-        fields = self._owner_fields()
-        return fields[0] if fields else None
-
-    def _abandoned(self):
-        """True if the lock was left by a process that is gone: older than
-        `stale`, or written on this host by a process that no longer exists
-        (a pid of another host cannot be checked: only the age counts there;
-        an old lock/owner without host and pid, too). None if there is no
-        lock. Used by __enter__ and _break."""
-        age = self._age(self.path)
-        if age is None:
-            return None
-        if age > self.stale:
-            return True
-        fields = self._owner_fields()
-        return (len(fields) >= 3 and fields[1] == socket.gethostname()
-                and fields[2].isdigit() and not process_alive(int(fields[2])))
-
-    def __enter__(self):
-        waited = 0
-        while True:
-            token = uuid.uuid4().hex
-            try:
-                self.path.mkdir()
-            except FileExistsError:
-                pass
-            else:
-                try:
-                    (self.path / "owner").write_text(
-                        f"{token} {socket.gethostname()} {os.getpid()} {who()} {now()}\n")
-                except FileNotFoundError:    # removed by hand in the meantime: try again
-                    continue
-                self.token = token
-                return self
-            abandoned = self._abandoned()
-            if abandoned is None:            # released in the meantime: try again
-                continue
-            if abandoned:
-                self._break()
-                continue
-            age = self._age(self.path) or 0
-            if waited >= self.wait:
-                raise BusyError(f"{self.path} is held by another XBulk since {age:.0f} s; "
-                                f"if no XBulk is running, remove that folder")
-            self.sleep(1)
-            waited += 1
-
-    def _break(self):
-        """Remove the lock if it is (still) abandoned, as the only process doing it
-        (see the class docstring). If another process is breaking it, wait one
-        second and let the caller look again. A lock.break left by a process
-        that died while breaking (older than BREAK_STALE: breaking takes
-        milliseconds) is removed. Used by __enter__."""
-        try:
-            self.breaking.mkdir()
-        except FileExistsError:
-            age = self._age(self.breaking)
-            if age is not None and age > BREAK_STALE:
-                shutil.rmtree(self.breaking, ignore_errors=True)
-            else:
-                self.sleep(1)
-            return
-        try:
-            # again, now that nobody else can be removing it: if another
-            # process broke the old lock and took a new one, this one is fresh
-            if self._abandoned():
-                log.warning("removing a lock left by a process that is gone (%s)",
-                            " ".join(self._owner_fields()[1:]) or "no owner")
-                shutil.rmtree(self.path, ignore_errors=True)
-        finally:
-            shutil.rmtree(self.breaking, ignore_errors=True)
-
-    def __exit__(self, *exc):
-        if self.token is None:
-            return
-        token, self.token = self.token, None
-        if self._owner() != token:
-            log.warning("the lock of %s was taken by another XBulk (held more than %d s): "
-                        "left in place", self.path.parent, self.stale)
-            return
-        shutil.rmtree(self.path, ignore_errors=True)
-
-
-# --------------------------------------------------------------------- state
-
-def load_state(folder):
-    """The state of the run in this folder, or None if there is none yet."""
-    path = Path(folder) / STATE_FILE
-    if not path.exists():
-        return None
-    state = json.loads(path.read_text())
-    # entries added in version 2 (E(V) phases) and 3 (generations, reuse,
-    # copy of the input): a run started before has none
-    for key, empty in (("structures", {}), ("eos", {}), ("main", None), ("verification", []),
-                       ("pass", 1), ("start", None), ("rechecks", []), ("geometry", 1),
-                       ("source_dir", None), ("pseudos", {}), ("floor", None)):
-        state.setdefault(key, empty)
-    for calc in state["calculations"].values():
-        for key, empty in (("volume_factor", 1.0), ("structure", None), ("sweep", None),
-                           ("pass", 1), ("generation", 1), ("signature", None),
-                           ("reused", None)):
-            calc.setdefault(key, empty)
-    return state
-
-
-def save_state(folder, state):
-    """Write state.json atomically: first a temporary file, then os.replace,
-    which swaps it in one step. A crash while writing cannot leave half a file."""
-    path = Path(folder) / STATE_FILE
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(state, indent=1))
-    os.replace(temporary, path)
-
-
-def _new_state(config):
-    """The state of a new run (its first phase is added by phases.start).
-    yaml, source_dir: the user's YAML and its folder, from which the relative
-    paths of the copy input.yaml start (cli.resolve). pseudos: file and sha256
-    of each pseudopotential, to say which one changed (_changed_pseudos)."""
-    return {"version": STATE_VERSION, "prefix": config.prefix, "yaml": str(config.source),
-            "pseudos": {el: {"file": config.pseudos[el], "sha256": sha}
-                        for el, sha in config.pseudo_hashes.items()},
-            "source_dir": str(Path(config.source).parent), "fingerprint": config.fingerprint,
-            "created": now(), "phase": None,
-            "stop_reason": None, "chosen": {"ecutwfc": None, "kpoints": None},
-            "jobs": [], "calculations": {}, "structures": {}, "eos": {}, "main": None,
-            "verification": [], "pass": 1, "start": None, "rechecks": [], "geometry": 1,
-            # values raised by the verification: the least the sweeps may choose,
-            # also in a later pass (phases._with_floor)
-            "floor": None}
-
-
 def _changed_pseudos(config, state):
     """"; pseudos.Au: Au.upf has changed ..." for every pseudopotential whose
     content differs from the one stored when the run started, or "". Used by
     advance in the message of a changed fingerprint."""
     changed = [f"pseudos.{el}: {config.pseudos[el]} is not the file used so far "
                f"(content changed)" for el, sha in config.pseudo_hashes.items()
-               if el in state.get("pseudos", {}) and state["pseudos"][el]["sha256"] != sha]
+               if el in state["pseudos"] and state["pseudos"][el]["sha256"] != sha]
     return "; " + "; ".join(changed) if changed else ""
-
-
-def is_copy(config):
-    """True if this Config was read from the copy <run folder>/input.yaml."""
-    return Path(config.source) == config.run_folder / INPUT_FILE
-
-
-def copy_input(config):
-    """Copy the user's YAML to <run folder>/input.yaml, as it is (comments
-    included, so the fingerprint is the same). Done by advance on a new run and
-    on every "XBulk run" of the user's YAML: changes of the operational entries
-    (cluster, max_restarts, ...) reach the jobs, which read the copy. Nothing
-    to do when the Config was read from the copy itself."""
-    if not is_copy(config):
-        shutil.copyfile(config.source, config.run_folder / INPUT_FILE)
 
 
 # ------------------------------------------------------------- the main step
@@ -334,9 +85,9 @@ def copy_input(config):
 def advance(config, *, dry_run=False, run=subprocess.run, lock_wait=LOCK_WAIT, resume=True):
     """Move the run forward as far as possible now, and return a one-line summary.
 
-    config:   from config.load_config (through cli.resolve): the user's YAML, or
+    config:   from config.load_config (through runs.resolve): the user's YAML, or
               the copy input.yaml of the run folder. A new run, and every
-              "XBulk run" of the user's YAML, copies it there (copy_input).
+              "XBulk run" of the user's YAML, copies it there (runs.copy_input).
     dry_run:  only for a new run: write the inputs and the job script of the
               first phase, submit nothing, save no state.
     run:      subprocess.run, or a fake SLURM in the tests.
@@ -358,7 +109,7 @@ def advance(config, *, dry_run=False, run=subprocess.run, lock_wait=LOCK_WAIT, r
         if state is None:
             # every grid of the sweep, before anything runs (kpoints.check_sweep)
             check_sweep(build_atoms(config.structure).cell.array, config.kpoints)
-            state = _new_state(config)
+            state = new_state(config)
             copy_input(config)
             log.info("new run %s in %s (phases: %s)", config.prefix, folder,
                      ", ".join(phases.phase_list(config)))
@@ -574,7 +325,7 @@ def _slurm_problems(config, state, calc, had_marker, states):
                         else "the task ended without its marker: time limit, node failure "
                              "or out of memory")
     entry = next((e for e in state["jobs"] if e["id"] == array), None)
-    if entry is None or not entry.get("job_name"):
+    if entry is None:
         return problems
     for suffix in (".err", ".out"):
         path = config.run_folder / "jobs" / f"{entry['job_name']}-{array}_{task}{suffix}"
@@ -742,14 +493,7 @@ def stop(config, run=subprocess.run):
         # a job submitted but not saved must be cancelled too
         _recover(config, state, run)
         submitted = [c for c in state["calculations"].values() if c["status"] == "submitted"]
-        # watchdog jobs of runs started before the daemon (2026-12-11), if any:
-        # they would start when the cancelled arrays end
-        watchdogs = [e["watchdog"] for e in state["jobs"]
-                     if e.get("watchdog") and not e.get("watchdog_done")]
-        cancel_jobs(sorted({c["job"].split("_")[0] for c in submitted}) + watchdogs, run)
-        for entry in state["jobs"]:
-            if entry.get("watchdog"):
-                entry["watchdog_done"] = True
+        cancel_jobs(sorted({c["job"].split("_")[0] for c in submitted}), run)
         for calc in submitted:
             calc.update(status="pending", job=None, restarts=0)
             _marker(config, calc).unlink(missing_ok=True)
@@ -757,204 +501,3 @@ def stop(config, run=subprocess.run):
         log.info("cancelled %d calculation(s)", len(submitted))
         save_state(folder, state)
         return f"cancelled {len(submitted)} calculation(s)"
-
-
-# ------------------------------------------------------------------ errors
-
-def record_error(folder, message):
-    """Write <run>/error.json: when, who, what. Called by daemon.cycle when
-    an advance of the daemon fails: nobody is watching that process, so the
-    failure must be visible in "XBulk status". A file of its own, written
-    atomically without the lock: the failure may be that the lock could not
-    be taken. The next advance that succeeds removes it."""
-    path = Path(folder) / ERROR_FILE
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps({"when": now(), "who": who(), "message": message}, indent=1))
-    os.replace(temporary, path)
-
-
-def read_error(folder):
-    """The content of error.json, or None. Used by status_text and run_summary."""
-    path = Path(folder) / ERROR_FILE
-    try:
-        return json.loads(path.read_text())
-    except (OSError, ValueError):
-        return None
-
-
-# ------------------------------------------------------------------ status
-
-def run_summary(folder):
-    """One line about a run, from its state.json only (fast: no SLURM call).
-    Used by "XBulk status" without arguments."""
-    state = load_state(folder)
-    if state is None:
-        return f"{Path(folder).name:<16} (no state.json)  {folder}"
-    count = {}
-    for calc in state["calculations"].values():
-        count[calc["status"]] = count.get(calc["status"], 0) + 1
-    tasks = " ".join(f"{k} {count[k]}" for k in ("submitted", "pending", "done", "failed")
-                     if k in count)
-    if read_error(folder):
-        where = f"ERROR ({state['phase']})"
-    elif state["stop_reason"]:
-        where = f"STOPPED ({state['phase']})"
-    else:
-        where = state["phase"]
-    return f"{state['prefix']:<16} {where:<20} {tasks:<34} {folder}"
-
-
-def status_text(config, run=subprocess.run, log_lines=10):
-    """The detailed status of one run: phase, chosen values, a table of the
-    calculations (with the live SLURM state of the submitted ones), problems,
-    last lines of the log. Used by "XBulk status run.yaml"."""
-    folder = config.run_folder
-    state = load_state(folder)
-    if state is None:
-        return f"no run yet in {folder} (XBulk run {config.source.name} to start)"
-    lines = [f"run {state['prefix']} in {folder}", f"started {state['created']}, "
-             f"phase {state['phase']}"]
-    # notify section: the daemon writes when the run ends, stops, or has an error
-    mail = config.notify_email
-    lines.append(f"e-mails: to {mail} when the run ends, stops or meets an error (notify)"
-                 if mail else "e-mails: off (notify is empty)")
-    chosen = state["chosen"]
-    if chosen["ecutwfc"] is not None:
-        lines.append(f"chosen ecutwfc: {chosen['ecutwfc']:g} Ry")
-    if chosen["kpoints"] is not None:
-        lines.append(f"chosen k-points: {'x'.join(str(n) for n in chosen['kpoints'])}")
-    if state.get("results_error"):
-        lines.append(f"results.json / plots not written: {state['results_error']} "
-                     f"(XBulk results {config.source.name} to try again)")
-    floor = state.get("floor")
-    if floor:
-        lines.append(f"least values (raised by the verification, kept across passes): "
-                     f"{floor['ecutwfc']:g} Ry, {'x'.join(str(n) for n in floor['kpoints'])}")
-    if state["stop_reason"]:
-        lines.append(f"STOPPED: {state['stop_reason']}")
-    error = read_error(folder)
-    if error:
-        lines.append(f"PROBLEM: the daemon could not move the run on ({error['when']}): "
-                     f"{error['message']} (it tries again at every cycle; fix the cause, "
-                     f"or XBulk run {config.source.name})")
-    for r in state.get("rechecks", []):
-        lines.append(f"recheck {r['where']} (pass {r['pass']}): volume {r['volume_change_percent']:.2f} %, "
-                     f"k-spacing {r['spacing_change_percent']:.2f} % -> pass {r['new_pass']} at the "
-                     "new cell (tables below: current pass)")
-    if state.get("main"):
-        main = state["main"]
-        lines.append(f"E(V) at {main['ecutwfc']:g} Ry, "
-                     f"{'x'.join(str(n) for n in main['kpoints'])} (verification round "
-                     f"{main['round']})")
-    for key, sweep in state["eos"].items():
-        if sweep["fit"]:
-            f = sweep["fit"]
-            lines.append(f"  fit {key}: V0 = {f['v0']:.4f} +- {f['v0_error']:.4f} A^3, "
-                         f"B0 = {f['b0']:.2f} +- {f['b0_error']:.2f} GPa, "
-                         f"B0' = {f['b0_prime']:.3f}, rms {f['rms']:.3f} meV")
-    for result in state["verification"]:
-        for role in ("ecutwfc", "kpoints"):
-            r = result[role]
-            # +- the noise of the difference (phases.compare_fits; absent in
-            # rounds of runs started before 2026-12-11)
-            sv = f" +- {r['sigma_V0_percent']:.4f}" if "sigma_V0_percent" in r else ""
-            sb = f" +- {r['sigma_B0_percent']:.3f}" if "sigma_B0_percent" in r else ""
-            verdict = {"ok": "ok", "raise": "not converged", "noise": "within the noise"}[
-                r.get("verdict", "ok" if r["passed"] else "raise")]
-            if r.get("resolved") is False and verdict == "ok":
-                verdict = "ok, but not resolved: noise of the fits > tolerance"
-            lines.append(f"  verify round {result['round']} {role}: dV0 = "
-                         f"{r['dV0_percent']:.4f}{sv} %, dB0 = {r['dB0_percent']:.3f}{sb} % "
-                         f"({verdict})")
-    if state["phase"] == "done":
-        lines.append(phases.done_message(config, state))
-
-    submitted = [c for c in state["calculations"].values() if c["status"] == "submitted"]
-    arrays = sorted({c["job"].split("_")[0] for c in submitted})
-    # live: the tasks squeue still lists (job_states: a missing one has ended),
-    # or None if SLURM could not be asked: then nothing is said about them
-    try:
-        live = job_states(arrays, run)
-    except Exception as error:                     # squeue missing or slow: still show the rest
-        live, lines = None, lines + [f"(SLURM state not available: {error})"]
-    # Nothing moves the run between two cycles of the daemon (daemon.py, whose
-    # line cli.py prints above): say what it will find at the next one
-    if (submitted and not state["stop_reason"] and live is not None
-            and all(is_finished(live.get(c["job"])) for c in submitted)):
-        lines.insert(2, f"every task of {state['phase']} has ended: the daemon collects them "
-                        "at its next cycle")
-    unsent = [c for c in phase_calculations(state, state["phase"]) if c["status"] == "pending"] \
-        if state["phase"] != "done" else []
-    if unsent and not submitted and not state["stop_reason"]:
-        lines.insert(2, f"{len(unsent)} calculation(s) of {state['phase']} wait to be submitted "
-                        "(the last sbatch failed?): the daemon tries again at its next cycle")
-    for phase in phases.phase_list(config):
-        calcs = phase_calculations(state, phase)
-        if not calcs:
-            continue
-        done = [c for c in calcs if c["status"] == "done"]
-        reference = done[-1]["energy"] if done else None
-        lines += ["", f"{phase}:",
-                  f"  {'value':<28} {'status':<10} {'slurm':<11} {'dE meV/at':>10} "
-                  f"{'P kbar':>9} {'restarts':>8}"]
-        for c in calcs:
-            # a submitted task no longer listed by squeue has ended ("ended":
-            # its marker is read by the next advance)
-            slurm = ("?" if live is None else live.get(c["job"], "ended")) \
-                if c["status"] == "submitted" else "reused" if c.get("reused") else ""
-            de = f"{(c['energy'] - reference) * 1000:10.3f}" if c["energy"] is not None \
-                and reference is not None else " " * 10
-            p = f"{c['pressure']:9.2f}" if c["pressure"] is not None else " " * 9
-            lines.append(f"  {describe(c):<28} {c['status']:<10} {slurm:<11} {de} {p} "
-                         f"{c['restarts']:>8}")
-            for problem in c["problems"]:
-                lines.append(f"      ! {problem}")
-    logfile = folder / LOG_FILE
-    if logfile.exists() and log_lines:
-        lines += ["", f"last lines of {logfile}:"]
-        lines += ["  " + line for line in logfile.read_text().splitlines()[-log_lines:]]
-    return "\n".join(lines)
-
-
-# ---------------------------------------------------------------- registry
-
-def registry_path():
-    """~/.xbulk/runs.json (or $XBULK_HOME/runs.json): the runs started here."""
-    return Path(os.environ.get("XBULK_HOME", "~/.xbulk")).expanduser() / "runs.json"
-
-
-def registered_runs():
-    """{run folder: YAML file} of every run started with "XBulk run".
-    Raises ValueError, naming the file, if it is not valid JSON (it is
-    written under a lock, so this means a hand edit or a full disk)."""
-    path = registry_path()
-    if not path.exists():
-        return {}
-    try:
-        return json.loads(path.read_text())
-    except ValueError as error:
-        raise ValueError(f"{path} is not valid JSON ({error}): fix or remove it, then "
-                         "XBulk run each run again") from None
-
-
-def register(config):
-    """Add this run to the registry, so that "XBulk status" lists it and the
-    daemon moves it on, with the user's YAML (state.json's "yaml" when the
-    Config was read from the copy). Read, change and write under the lock of
-    the registry's folder, with a temporary file of this process only: two
-    "XBulk run" at the same time must not lose a run (the daemon would never
-    see it) or mix their writes. Used by cli.py ("XBulk run")."""
-    source = str(config.source)
-    if is_copy(config):
-        state = load_state(config.run_folder)
-        source = state["yaml"] if state else source
-    path = registry_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with Lock(path.parent):
-        runs = registered_runs()
-        if runs.get(str(config.run_folder)) == source:
-            return
-        runs[str(config.run_folder)] = source
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(runs, indent=1))
-        os.replace(temporary, path)

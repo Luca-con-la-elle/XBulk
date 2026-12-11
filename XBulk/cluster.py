@@ -26,18 +26,6 @@ from .validate import ConfigError, mapping
 # "reserved" ones of data/sbatch_options.yaml (sbatch_keys.RESERVED).
 KINDS = ("scf", "relax", "vc-relax", "vc-relax-shape")
 
-# The old, flat keys of the cluster section (before slurm.py), with where they go now
-OLD_CLUSTER_KEYS = {"partition": "sbatch.partition", "nodes": "sbatch.nodes",
-                    "ntasks": "sbatch.ntasks", "walltime": "sbatch.time",
-                    "modules": "setup (as 'module load ...' lines)"}
-
-# Keys of the cluster section that no longer exist, with the reason
-REMOVED_CLUSTER_KEYS = {
-    "watchdog": "removed on 2026-12-11: the XBulk daemon (XBulk daemon start) watches the "
-                "jobs, no watchdog job is submitted any more; delete this entry",
-}
-
-
 @dataclass(frozen=True)
 class Cluster:
     """How to run pw.x with SLURM. Made by read_cluster, used by slurm.job_script.
@@ -161,14 +149,6 @@ def read_cluster(data):
     if not isinstance(data, dict):
         raise ConfigError("cluster: expected a set of 'key: value' lines")
     data = {k: v for k, v in data.items() if v is not None}
-    old = [k for k in data if k in OLD_CLUSTER_KEYS]
-    if old:
-        moves = "; ".join(f"{k} -> {OLD_CLUSTER_KEYS[k]}" for k in old)
-        raise ConfigError(f"cluster: the format has changed ({moves}); "
-                          "see input_template.yaml")
-    for key in data:
-        if key in REMOVED_CLUSTER_KEYS:
-            raise ConfigError(f"cluster.{key}: {REMOVED_CLUSTER_KEYS[key]}")
     # No python settings: no python runs in the jobs (slurm.job_script)
     data = mapping(data, "cluster",
                     optional=("sbatch", "sbatch_by_kind", "setup", "pw_command"))

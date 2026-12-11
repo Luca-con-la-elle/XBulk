@@ -10,7 +10,8 @@ from conftest import Model, converging
 
 from XBulk import plotting
 from XBulk.cli import main
-from XBulk.orchestrator import advance, load_state
+from XBulk.orchestrator import advance
+from XBulk.state import load_state
 from XBulk.results import results_folder, write_results
 
 HEX = {"bravais": "hex", "a": 2.3, "c": 3.72, "positions_crystal": [["Au", 0, 0, 0]]}   # V = 17.04 A^3

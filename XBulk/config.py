@@ -7,7 +7,7 @@ values by validate.py; both are imported here, so "from XBulk.config import
 Cluster, ConfigError, KINDS" keeps working.
 
 Who uses this module:
-- cli.py (through cli.resolve) and examples/write_test_input.py call load_config
+- cli.py (through runs.resolve) and examples/write_test_input.py call load_config
 - structure.py reads Config.structure; qe_input.py reads most of Config
 - kpoints.py reads KpointSweep; phases.py the sweeps, eos, verification, recheck
 - orchestrator.py and slurm.py read the run settings (run_folder, cluster, ...)
@@ -33,7 +33,7 @@ from ase.data import chemical_symbols
 
 # The cluster and notify sections live in cluster.py; imported here so that
 # "from XBulk.config import Cluster, KINDS, walltime_seconds" keeps working
-from .cluster import (KINDS, OLD_CLUSTER_KEYS, Cluster,  # noqa: F401
+from .cluster import (KINDS, Cluster,  # noqa: F401
                       read_cluster, read_notify, walltime_seconds)
 from .pw_keys import check_entry
 # ConfigError and the checks of single values (validate.py), under the names
@@ -93,12 +93,6 @@ SPIN = {
 # The two ways to write the atoms: crystal coordinates of the primitive cell,
 # or Cartesian coordinates in Angstrom (converted by structure.build_atoms).
 POSITION_KEYS = {"positions_crystal": "crystal", "positions_angstrom": "angstrom"}
-
-# Top-level keys that were renamed, with their new name. load_config refuses
-# the old ones with a message, instead of the generic "unknown key": the
-# relax and vc-relax are not only "initial" (a final one runs at V0, and the
-# verification may repeat them), so the "initial_" was dropped.
-OLD_KEYS = {"initial_relax": "relax", "initial_vc_relax": "vc_relax"}
 
 # pw.x namelists (the "&..." blocks) that qe_overrides may contain.
 # qe_input._settings handles the same five; data/pw_input.yaml lists their keys.
@@ -216,7 +210,7 @@ class Config:
     # Where and how a run is done (orchestrator.py). Defaults, so that a
     # Config made by hand in the tests needs none of them.
     source: Path | None = None     # the YAML file that was read: the user's, or the copy
-                                   # <run folder>/input.yaml (orchestrator.INPUT_FILE)
+                                   # <run folder>/input.yaml (runs.INPUT_FILE)
     fingerprint: str = ""          # hash of the physics of the YAML (load_config, _fingerprint)
     run_dir: Path | None = None    # parent of the run folder (default: the YAML's folder)
     scratch_dir: Path | None = None   # parent of pw.x's outdirs (default: $SCRATCH/XBulk)
@@ -225,7 +219,7 @@ class Config:
     recheck: Recheck = Recheck()   # repeat the convergence sweeps if the geometry moves
     keep_tmp: bool = False         # keep pw.x's files in the scratch after a good run
     # sha256 of the content of each pseudopotential file, {element: hex}: part of
-    # the fingerprint; orchestrator._new_state stores it, results.build writes it.
+    # the fingerprint; state.new_state stores it, results.build writes it.
     # field(default_factory=dict): a new {} for each Config (a dict default would
     # be shared by all of them)
     pseudo_hashes: dict = field(default_factory=dict)
@@ -581,13 +575,13 @@ def load_config(path, base=None, default_prefix=None):
                     that orchestrator.advance keeps in every run folder
     base:           folder from which relative paths (pseudo_dir, run_dir,
                     scratch_dir) start; default: the folder of `path`. For the
-                    copy, cli.resolve gives the folder of the user's YAML (from
+                    copy, runs.resolve gives the folder of the user's YAML (from
                     state.json), so the copy means exactly what the original means.
     default_prefix: prefix when the YAML does not write one; default: the file
                     name without ".yaml". For the copy, the prefix of the run
                     (otherwise every copy would be called "input").
 
-    This is the entry point of the module: cli.py (through cli.resolve) and
+    This is the entry point of the module: cli.py (through runs.resolve) and
     examples/write_test_input.py call it. The k-point symmetry is not checked
     here, because it needs the cell: see kpoints.check_sweep.
     """
@@ -599,12 +593,7 @@ def load_config(path, base=None, default_prefix=None):
     except yaml.YAMLError as error:
         raise ConfigError(f"{path.name} is not valid YAML: {error}") from error
 
-    # 1. The top-level sections. Renamed keys get their own message first.
-    if isinstance(data, dict):
-        old = [k for k in data if k in OLD_KEYS]
-        if old:
-            raise ConfigError("renamed: " + ", ".join(f"{k} -> {OLD_KEYS[k]}" for k in old)
-                              + " (see input_template.yaml)")
+    # 1. The top-level sections.
     # spin and dual are required too, but checked after the pseudopotentials
     # (_required_spin, _dual), so that the message can suggest a value
     data = _mapping(data, "input file",

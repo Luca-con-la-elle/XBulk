@@ -315,7 +315,7 @@ def job_states(job_ids, run=subprocess.run, user=None):
     The jobs of other runs of the user are filtered out here (_queue lists
     them all). user: whose jobs (default: the user running XBulk).
     Used by orchestrator._step (tasks that died without a marker),
-    orchestrator.status_text (SLURM column) and check.py.
+    status.status_text (SLURM column) and check.py.
     """
     if not job_ids:
         return {}
@@ -338,7 +338,7 @@ def find_job(job_name, run=subprocess.run, user=None):
 def is_finished(state):
     """True if a job in this state will not run any more. None (the job is no
     longer listed by squeue, see job_states) means ended. Used by
-    orchestrator._step and orchestrator.status_text."""
+    orchestrator._step and status.status_text."""
     return state is None or state in FINISHED_STATES
 
 
