@@ -113,10 +113,11 @@ def _convergence_table(state, phase, folder):
     last = calcs[-1]["energy"]
     rows = [[c["index"], describe(c), c["ecutwfc"], "x".join(str(k) for k in c["kpoints"]),
              f"{c['energy']:.8f}", f"{(c['energy'] - last) * 1000:.4f}", f"{c['pressure']:.2f}",
-             c["restarts"]] for c in calcs]
+             c["restarts"], c.get("reused") or ""] for c in calcs]
+    # reused_from: the calculation whose result was copied (phases.add_calculation)
     return [_write_csv(folder / f"{phase}.csv",
                        ["index", "value", "ecutwfc_Ry", "kpoints", "energy_eV_atom",
-                        "dE_meV_atom_vs_last", "pressure_kbar", "restarts"], rows)]
+                        "dE_meV_atom_vs_last", "pressure_kbar", "restarts", "reused_from"], rows)]
 
 
 def _eos_table(config, state, key, folder):
@@ -129,14 +130,15 @@ def _eos_table(config, state, key, folder):
     rows = []
     for c in calcs:
         row = [f"{c['volume_factor']:.6f}", f"{c['volume']:.6f}", f"{c['volume'] / n:.6f}",
-               f"{c['energy_total']:.8f}", f"{c['energy_total'] / n:.8f}", f"{c['pressure']:.2f}"]
+               f"{c['energy_total']:.8f}", f"{c['energy_total'] / n:.8f}", f"{c['pressure']:.2f}",
+               c.get("reused") or ""]
         if fit:
             p_fit = float(fit.pressure(c["volume"]))
             row += [f"{p_fit:.2f}", f"{c['pressure'] - p_fit:.2f}",
                     f"{(c['energy_total'] - float(fit.energy(c['volume']))) / n * 1000:.4f}"]
         rows.append(row)
     header = ["volume_factor", "volume_A3", "volume_A3_atom", "energy_eV", "energy_eV_atom",
-              "pressure_kbar"]
+              "pressure_kbar", "reused_from"]
     if fit:
         header += ["pressure_fit_kbar", "pressure_minus_fit_kbar", "residual_meV_atom"]
     return [_write_csv(folder / f"eos_{key}.csv", header, rows)]

@@ -80,3 +80,47 @@ def test_config_error_is_short_and_logged(make_yaml, cluster, capsys, config_of)
     err = capsys.readouterr().err
     assert err.startswith("XBulk: error: cannot submit") and "Traceback" not in err
     assert "cluster.pw_command" in (config_of(path).run_folder / "xbulk.log").read_text()
+
+
+# --------------------------------------------------------- the run folder
+
+def test_run_folder_has_the_input(make_yaml, cluster, config_of, capsys):
+    """The run folder keeps a copy of the YAML (input.yaml); every command
+    also takes the folder; the jobs advance the folder, and the relative
+    pseudo_dir of the copy still points to the user's folder."""
+    path = make_yaml()
+    folder = config_of(path).run_folder
+    assert main(["run", str(path)], run=cluster) == 0
+    assert (folder / "input.yaml").read_text() == path.read_text()
+    assert main(["status", str(folder)], run=cluster) == 0
+    assert f"run Au in {folder}" in capsys.readouterr().out
+    # the tasks end; the last "XBulk advance <run folder>" submits the next point
+    for job_task in cluster.active():
+        cluster.finish(config_of(path), job_task, converging, advance_now=False)
+    assert main(["advance", str(folder)], run=cluster) == 0
+    assert "adding point 4" in (folder / "xbulk.log").read_text()
+    assert main(["status", str(folder / "input.yaml")], run=cluster) == 0
+    # the registry keeps the user's YAML
+    assert main(["status"], run=cluster) == 0
+    assert str(folder) in capsys.readouterr().out
+
+
+def test_run_refreshes_the_copy(make_yaml, cluster, config_of):
+    """An operational change of the user's YAML (here the time limit) reaches
+    the copy, so the next jobs use it; the run goes on."""
+    path = make_yaml()
+    main(["run", str(path)], run=cluster)
+    path = make_yaml(lambda d: d["cluster"]["sbatch"].update(time="03:00:00"))
+    assert main(["run", str(path)], run=cluster) == 0
+    assert '03:00:00' in (config_of(path).run_folder / "input.yaml").read_text()
+
+
+def test_moved_run_folder(make_yaml, cluster, config_of, capsys, tmp_path):
+    path = make_yaml()
+    main(["run", str(path)], run=cluster)
+    moved = tmp_path / "elsewhere"
+    config_of(path).run_folder.rename(moved)
+    assert main(["status", str(moved)], run=cluster) == 1
+    assert "was moved" in capsys.readouterr().err
+    assert main(["status", str(tmp_path)], run=cluster) == 1
+    assert "not a run folder" in capsys.readouterr().err

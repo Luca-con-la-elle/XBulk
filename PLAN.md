@@ -36,7 +36,13 @@ All DFT calculations run on a SLURM cluster.
   always sees every marker.
 - The state lives in `<run>/state.json` (JSON, written atomically), never only in memory, with a hash of the
   YAML: if the physics of the YAML changes, XBulk stops (new prefix needed); `cluster`, `run_dir`,
-  `scratch_dir`, `max_restarts`, `keep_tmp`, `max_extra` may change. Every action goes to `<run>/xbulk.log`.
+  `scratch_dir`, `max_restarts`, `keep_tmp`, `max_extra`, `verification`, `recheck` may change. Every action
+  goes to `<run>/xbulk.log`.
+- **Run folder** (decision of 2026-12-10): each run is `<run_dir>/<prefix>/` and keeps a copy of the YAML,
+  `input.yaml` (`orchestrator.copy_input`: on a new run and on every `XBulk run` of the user's YAML, after
+  the fingerprint check, so operational changes reach the jobs). The jobs run `XBulk advance <run folder>`;
+  every command accepts the YAML, the run folder or its `input.yaml` (`cli.resolve`: relative paths of the
+  copy start from the user's folder, `state.json` → `source_dir`; a moved folder is refused).
 - `sbatch` must work from the compute nodes (to be checked on leonardo).
 - Code is developed locally, pushed to a private git remote, and pulled on the cluster (`git pull`).
 
@@ -50,14 +56,14 @@ All DFT calculations run on a SLURM cluster.
 |---|---|---|---|
 | 1 | cutoff sweep: `scf` | always | starting structure, middle k-grid of the sweep |
 | 2 | k-point sweep: `scf` | always | starting structure, converged cutoff |
-| 3 | `vc-relax`, `cell_dofree = 'all'` (kind `vc-relax`) | `initial_vc_relax` | converged cutoff and grid |
-| 4 | `relax` | `initial_relax` | in the cell of step 3 if present, else the user's |
-| 5 | E(V) sweep: `vc-relax`, `cell_dofree = 'shape'` (kind `vc-relax-shape`) | `initial_vc_relax` | one per volume |
+| 3 | `vc-relax`, `cell_dofree = 'all'` (kind `vc-relax`) | `vc_relax` | converged cutoff and grid |
+| 4 | `relax` | `relax` | in the cell of step 3 if present, else the user's |
+| 5 | E(V) sweep: `vc-relax`, `cell_dofree = 'shape'` (kind `vc-relax-shape`) | `vc_relax` | one per volume |
 | 5 | E(V) sweep: `scf` | otherwise | one per volume |
 | – | Birch–Murnaghan fit (`eos.py`); V₀ outside the volumes → one more volume on that side | always | no pw.x run |
 | 6 | verification (phase C): E(V) at cutoff + step and at k + step | `verification.enabled` (default) | same volumes |
-| 7 | final `vc-relax`, `cell_dofree = 'shape'`, **at V₀** (option B) | `initial_vc_relax` | accepted cutoff and grid |
-| 7 | final `relax` at V₀ (starting structure scaled to V₀) | `initial_relax` without `initial_vc_relax` | accepted cutoff and grid |
+| 7 | final `vc-relax`, `cell_dofree = 'shape'`, **at V₀** (option B) | `vc_relax` | accepted cutoff and grid |
+| 7 | final `relax` at V₀ (starting structure scaled to V₀) | `relax` without `vc_relax` | accepted cutoff and grid |
 | – | results: `results.json`, CSV tables, plots (PNG + PDF) | when the run ends or stops | `results.py`, `plotting.py` |
 
 - Steps 3, 4 and 7 come **after** the k-point sweep, so they use converged parameters (a vc-relax with an
@@ -104,7 +110,7 @@ Each sweep is given as a start, a step size and a number of steps (section 4). `
 
 Take the first point that satisfies this.
 
-**If no point is converged:** **one** point is added to the sweep and submitted (`orchestrator._decide`).
+**If no point is converged:** **one** point is added to the sweep and submitted (`phases._decide_convergence`).
 Repeat until the rule is satisfied. `max_extra` (default 10) stops a sweep that never converges.
 
 Pressure is the more useful test, because the EOS minimum depends on dE/dV.
@@ -123,10 +129,10 @@ On the cutoff data it chooses 80 Ry and stops at 110 Ry.
   crystal coordinates do not change: the starting shape at a new volume. This is the same for every
   lattice, whatever its number of degrees of freedom; what happens to the other degrees of freedom
   depends on the calculation at each point:
-  - `initial_vc_relax: true` → `vc-relax` with `cell_dofree = 'shape'`: pw.x starts from the scaled cell
+  - `vc_relax: true` → `vc-relax` with `cell_dofree = 'shape'`: pw.x starts from the scaled cell
     and relaxes shape (c/a, b/a, angles) and atoms at that fixed volume. The energy is the minimum over
     all other degrees of freedom: E_min(V). Use the energy of pw.x's final scf.
-  - `initial_vc_relax: false` → `scf`: shape and atoms stay as scaled. Exact for cubic crystals
+  - `vc_relax: false` → `scf`: shape and atoms stay as scaled. Exact for cubic crystals
     with atoms fixed by symmetry; for the others see the limit below.
 - Fit the third-order Birch–Murnaghan:
 
@@ -138,7 +144,7 @@ On the cutoff data it chooses 80 Ry and stops at 110 Ry.
   - cross-check: QE's `ev.x`; and P(V) = −dE/dV of the fit against the pressure printed by pw.x at
     each point (for a shape vc-relax this holds by step 1 of the derivation below)
 - Lattice parameters at V₀ (decision of 2026-12-09, "option B"):
-  - scf sweep: the starting ones times (V₀ / V_s)^(1/3) (`eos.scaled_parameters`); with `initial_relax`
+  - scf sweep: the starting ones times (V₀ / V_s)^(1/3) (`eos.scaled_parameters`); with `relax`
     a final relax at V₀ relaxes the atoms;
   - vc-relax-shape sweep: a **final vc-relax 'shape' at V₀** gives them directly. It starts from the cell
     interpolated from the E(V) points ("A", `eos.shape_at_volume`): the shape (b/a, c/a, angles, or the
@@ -160,9 +166,10 @@ On the cutoff data it chooses 80 Ry and stops at 110 Ry.
 ### Atomic positions
 - Input in crystal coordinates of the primitive cell (`positions_crystal`) or Cartesian Angstrom in the axes of
   the cell (`positions_angstrom`); Angstrom are converted to crystal coordinates with the starting cell.
-- `initial_relax: true`: one `relax` (cell fixed, atoms free) after the k-points (and after the vc-relax, in its
-  cell, if present), and one more at the structure of the minimum after the fit.
-- With `initial_vc_relax: true` the atoms also relax in the first vc-relax and at every E(V) point.
+- `relax: true`: one `relax` (cell fixed, atoms free) after the k-points (and after the vc-relax, in its
+  cell, if present; again after a raise of the verification), and one more at the structure of the minimum
+  after the fit (if `vc_relax` is false).
+- With `vc_relax: true` the atoms also relax in the first vc-relax and at every E(V) point.
 - Otherwise the positions are the user's responsibility and keep their crystal coordinates along E(V).
 - Limit (scf sweep only): if symmetry does not fix the positions (e.g. wurtzite), keeping them fixed at every
   volume makes the energies away from the relaxed geometry too high: B₀ too large, V₀ slightly shifted.
@@ -174,6 +181,11 @@ Phase A tests one geometry only, so the final result is tested directly:
 - accept if V₀ changes by less than 0.1 % and B₀ by less than 1 % (`verification.volume_tol`, `bulk_tol`);
 - otherwise raise the parameter that failed: the E(V) at the new values becomes the main one (reused if
   already computed), and repeat, at most `verification.max_rounds` times (`phases._decide_round`);
+- with `vc_relax` or `relax` (decision of 2026-12-10), a raise first repeats the vc-relax / relax with the
+  raised values (from the start cell of the pass), then the E(V) and the check: a new **generation** of the
+  geometry (`state["geometry"]`; calculations of the phases after the k-points and E(V) sweeps `g2_...`
+  belong to one generation; the round count goes on). The relaxed structure is then always the one of the
+  values in use;
 - if V₀ is more than 5 % away from the volume where phase A was done, phase A is repeated at V₀ (the
   recheck above, done right after the fit, before the verification).
 
@@ -316,9 +328,14 @@ essential parameters → cell → `Atoms` → `ase.io.espresso.write_espresso_in
 - **Calculation names** (`qe_input.calculation_name`): `<prefix>_ecut_<ecutwfc>_<cell>_k_<n1>_<n2>_<n3>`, plus
   `_relax` / `_vc-relax` / `_vc-relax-shape`. `<cell>` = lattice parameters at that volume (lengths 4 decimals, angles 3), or
   `V_<volume>_cell_<hash>` for `cell_vectors`. `prefix` is set in the YAML (default: the YAML file name).
-  The name is the pw.x prefix and the file name: the orchestrator will skip a calculation whose output
-  with the same name is already good. Positions, spin, pseudopotentials and `qe_overrides` are not in the name:
-  changing them needs a new prefix (the orchestrator could store a fingerprint of the input to check this).
+  The name is the pw.x prefix and the file name. Positions, spin, pseudopotentials and `qe_overrides` are not
+  in the name: changing them needs a new prefix (the YAML fingerprint checks it).
+- **No calculation is computed twice** (decision of 2026-12-10, `phases.add_calculation`): each calculation
+  has a signature, the sha1 of its pw.x input (`phases.signature`: `pw_input` with a fixed outdir, no
+  restart). If one with the same signature has already ended well, its results are copied (`"reused"` = its
+  key) and nothing is submitted. The name alone is not enough: a relax changes the positions, not the name.
+  Cases: the k-point sweep at the middle grid (= the cutoff sweep at the chosen cutoff), the scf E(V) point
+  at V × 1 (= the k-point sweep at the chosen grid), the verification points at V × 1.
 - **ASE problem (checked with 3.29):** ASE silently replaces `starting_magnetization` with 0.0.
   `qe_input.py` must write the user's value into the generated text, and a test must check it.
 
@@ -352,11 +369,13 @@ XBulk/
 │   ├── conftest.py          # fake cluster (SLURM + a fake pw.x following a Birch–Murnaghan model)
 │   └── data/                # real pw.x outputs used by test_parser.py (origin in its README.md)
 ├── examples/
-│   ├── Au_fcc.yaml          # test input, every option explained
-│   ├── Au_hex.yaml          # fcc gold as a hex cell with 3 atoms
-│   ├── input_template.yaml  # the same entries as Au_fcc.yaml, empty: copy and fill in
+│   ├── Au_fcc.yaml          # filled example: fcc gold, scf E(V)
+│   ├── Au_hex.yaml          # filled example: fcc gold as a hex cell with 3 atoms, vc_relax
 │   ├── write_test_input.py  # any YAML → the whole sequence of .pwi files, one folder per step
 │   └── read_test_output.py  # any .pwo → what the parser reads (options: --help)
+├── input_template.yaml  # every option explained, in four parts (physics, computation, cluster,
+│                        #   qe_overrides with all defaults), empty: copy and fill in
+├── README.md            # for the user: install, quick start, commands, run folder
 ├── install.sh           # venv + "XBulk" command in ~/.local/bin (once per machine)
 ├── CLAUDE.md
 ├── PLAN.md
@@ -392,7 +411,7 @@ convergence:
   ecutwfc: {start: 50, step: 10, nstep: 5}         # Ry: 50, 60, ..., 100
   kpoints: {start: [12, 12, 12], step: 1, nstep: 8}   # 12 12 12, 13 13 13, ..., 20 20 20
 
-cluster:                       # leonardo GPU (values of examples/input_template.yaml)
+cluster:                       # leonardo GPU (values of input_template.yaml)
   sbatch: {account: AIFAC_S07_172, partition: boost_usr_prod, time: "02:00:00", nodes: 1,
            ntasks-per-node: 1, cpus-per-task: 8, gres: "gpu:1"}
   setup: [module purge, module load profile/chem-phys,
@@ -404,8 +423,8 @@ cluster:                       # leonardo GPU (values of examples/input_template
 # spin: noncollinear           # none | collinear | noncollinear (with spin-orbit)
 # dual: 8                      # default from the UPF header: 4 for NC, 8 for US/PAW
 # tolerances: {energy_meV_atom: 1.0, pressure_kbar: 0.5}
-# initial_relax: false         # true: relax the atoms once, before the sweeps
-# initial_vc_relax: false      # true: vc-relax 'all' after the k-points, vc-relax 'shape' at each volume
+# relax: false                 # true: relax the atoms after the k-points (and at V0)
+# vc_relax: false              # true: vc-relax 'all' after the k-points, vc-relax 'shape' at each volume
 # max_extra: 10                # most points that can be added to one sweep
 # run_dir: .                   # the run goes to <run_dir>/<prefix>/ (default: the YAML's folder)
 # scratch_dir: $SCRATCH/XBulk  # pw.x's outdir: <scratch_dir>/<prefix>/<phase> (default if $SCRATCH exists)
@@ -421,7 +440,8 @@ cluster:                       # leonardo GPU (values of examples/input_template
 #   system: {smearing: mv, degauss: 0.02, vdw_corr: dft-d3}
 ```
 
-Every option, with syntax, allowed values and what XBulk does with it: `examples/Au_fcc.yaml`.
+Every option, with syntax, allowed values and what XBulk does with it: `input_template.yaml`
+(filled examples: `examples/Au_fcc.yaml`, `examples/Au_hex.yaml`).
 
 Defaults (`qe_input.DEFAULTS`, every calculation):
 - `&CONTROL`: `restart_mode = 'from_scratch'`, `disk_io = 'low'`, `max_seconds = 6300` (below the walltime),
@@ -460,13 +480,13 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 
 ---
 
-## 9. Status (last update: 2026-12-09)
+## 9. Status (last update: 2026-12-10)
 
 ### Done (committed: 49b4ab0, 2026-12-09)
 | Stage | Files | Notes |
 |---|---|---|
 | 1 | CLAUDE.md, PLAN.md, `.gitignore`, `pyproject.toml`, `.venv` | `pip install -e ".[dev]"` in `.venv` (ASE 3.30 installed there: tests pass) |
-| 2 | `config.py` | all sections, defaults, clear error messages; `prefix`, `spin`, `initial_vc_relax`, positions in crystal or Å; empty entries = not given; `Config.volume_factors` |
+| 2 | `config.py` | all sections, defaults, clear error messages; `prefix`, `spin`, `vc_relax`, positions in crystal or Å; empty entries = not given; `Config.volume_factors` |
 | 3 | `lattice.py`, `structure.py` | 14 lattices; volume scaling; symmetry of cell + atoms; Å → crystal; `parameters_from_vectors` and `relaxed_structure` (cell of a vc-relax → new parameters). Not compared with `pw.x` yet |
 | 4 | `kpoints.py` | symmetry check, suggested grid, k-spacing |
 | 5 | `qe_input.py`, `pw_keys.py`, `data/pw_input.yaml` | kinds scf, relax, vc-relax (`'all'`), vc-relax-shape (`'shape'`), atoms always free; spin settings; magnetization fix; `calculation_name`; defaults of the user's inputs (`DEFAULTS`, `RELAX_DEFAULTS`); every setting checked against the pw.x 7.5 database (name, type, values, range, relations between keys) |
@@ -478,16 +498,19 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 | 7–8 | `convergence.py`, `slurm.py`, `orchestrator.py`, `cli.py`, `__main__.py`, `install.sh`; `cluster` section in `config.py` | committed (3f0c5db), on GitHub. Cutoff and k-point phases only; command `XBulk` (`run`, `status`, `log`, `stop`); jobs advance the run; restarts; log; registry. Tested on a fake cluster (`tests/conftest.py`), not yet on leonardo (postponed: login nodes in maintenance) |
 | 6b | `eos.py` | committed (cf29e63). Birch–Murnaghan E(V) and P(V), fit (parabola guess + `curve_fit`, errors from the covariance), `inside`, pressure deviation from pw.x, `scaled_parameters`, `shape_at_volume` (interpolation "A"). Same result as `ase.eos`; on `Au_Interface/step_1` (100 Ry): a₀ = 7.7567 bohr, B₀ ≈ 166 GPa, B₀′ ≈ 5.8, P_fit − P_pw.x < 0.3 kbar near V₀ |
 | 9 | `phases.py`, `results.py`, `plotting.py`; `verification` section in `config.py`; `XBulk results` | committed (cf29e63). vc-relax, relax, E(V) + fit + extension, verification (phase C), final vc-relax-shape / relax at V₀ (option B); results.json, CSV, plots written when the run ends or stops; `XBulk results` rewrites them (after a change of `plotting.STYLE`). Tested on the fake cluster (`tests/test_phases.py`, `test_results.py`); plots checked by eye, also on the real Au data |
-| 9 (recheck) | `phases.py` (`geometry_change`, `_recheck`, passes), `recheck` section in `config.py` | not committed. After the vc-relax and on V₀: volume or k-spacing changed > 5 % → new pass from the cutoff sweep at the new cell; status and results.json list the rechecks. Tested on the fake cluster (`tests/test_phases.py`) |
+| 9 (recheck) | `phases.py` (`geometry_change`, `_recheck`, passes), `recheck` section in `config.py` | committed (9f05df2). After the vc-relax and on V₀: volume or k-spacing changed > 5 % → new pass from the cutoff sweep at the new cell; status and results.json list the rechecks. Tested on the fake cluster (`tests/test_phases.py`) |
 
-- Tests: 500, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
+| 9 (reuse, generations, run folder) | `phases.py` (`signature`, generations), `orchestrator.py` (`input.yaml`, state v3), `cli.py` (`resolve`), `config.py` (`relax`, `vc_relax`, `OLD_KEYS`, `load_config(base, default_prefix)`); `input_template.yaml` (root, four parts), `README.md`, examples rewritten | not committed (2026-12-10). Identical inputs computed once; verification raise repeats vc-relax / relax; copy of the YAML in the run folder, commands accept the folder; keys renamed. Tested on the fake cluster (`test_phases.py`, `test_cli.py`) |
+
+- Tests: 508, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
   (skipped where that folder does not exist) and check the pressures quoted in section 2.
 - Example inputs: `python examples/write_test_input.py <file.yaml>` writes the whole sequence in
   `<prefix>_inputs/<n>_<step>/<calculation name>.pwi` (git-ignored); `--ecutwfc`, `--kpoints` set the
   "converged" values, `--outdir` the folder. Results of earlier steps are replaced by the starting structure.
 - Outputs: `python examples/read_test_output.py run.pwo [...] [--short] [--calculation KIND]`.
-- Template: `examples/input_template.yaml` (empty entries, cluster section filled for leonardo; a test fills
-  it in and loads it).
+- Template: `input_template.yaml` in the root (four parts: physics, computation, cluster, qe_overrides
+  with every default; empty entries, cluster section filled for leonardo; a test fills it in and loads it).
+  `examples/Au_fcc.yaml`, `Au_hex.yaml` follow the same order, with short comments.
 - The `scf` input matches the hand-written one in `Au_Interface/step_1`, apart from cell format
   (`ibrav = 0`), `prefix`, `outdir`, `pseudo_dir` and `verbosity` (QE default). Since 2026-12-09 the
   defaults are those of the user's inputs (section 7): gauss smearing, D3, local-TF mixing, spin noncollinear.
@@ -513,7 +536,7 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 
 ### Next step
 The first run on leonardo, as soon as the login nodes are back (above), now up to "done": a small Au fcc
-run, then `Au_hex.yaml` with `initial_vc_relax` (c/a must stay √6). Then stage 10 (end-to-end validation
+run, then `Au_hex.yaml` with `vc_relax` (c/a must stay √6). Then stage 10 (end-to-end validation
 against PBE literature values).
 
 ### Known limits (to fix later)
@@ -529,17 +552,22 @@ against PBE literature values).
   symmetries (16 instead of 48 for fcc Au): a magnetic cubic crystal could distort, but XBulk would use `scf`.
 - ASE 3.29 writes empty `&FCP` and `&RISM` namelists: check that the QE version on the cluster accepts them.
 - `parser.py` reads positions in `alat` units with the starting alat (XBulk always writes crystal).
-- Without `initial_vc_relax`, non-cubic lattices: B₀ from the fixed-shape E(V) is an upper bound of the true
+- Without `vc_relax`, non-cubic lattices: B₀ from the fixed-shape E(V) is an upper bound of the true
   (shape-relaxed) bulk modulus (derivation in section 2, Phase B).
 - `write_test_input.py` writes the final calculation at the starting structure (placeholder: the real one
   is at V₀) and only the first round of the verification.
-- When the verification raises the cutoff or the grid, the initial vc-relax and relax are not repeated with
-  the new values (the E(V) points and the final calculation at V₀ relax anyway).
+- A repeated vc-relax (new generation) may trigger the recheck: then a new pass starts and the raised
+  values are forgotten (the convergence sweeps choose again).
 - The fit uses the E(V) points of one sweep; the scatter of vc-relax-shape energies (stopped at
   `press_conv_thr`) shows in the residuals plot.
 - Calculation names do not contain positions, spin or overrides: a new input needs a new prefix.
 
 ### Decisions taken in the discussion (also written in the sections above)
+- 2026-12-10: no calculation computed twice (signature = hash of the pw.x input); a raise of the verification
+  repeats vc-relax / relax and E(V) (generations); each run folder keeps `input.yaml`, commands accept the
+  folder; `initial_relax` / `initial_vc_relax` renamed `relax` / `vc_relax` (old names refused with a
+  message); template in the root, in four parts, with a guide to relax / vc_relax and all pw.x defaults;
+  dipole correction only as a note (no vacuum in a bulk crystal); README.md added.
 - 2026-12-09, recheck: done after the vc-relax AND on V₀; the convergence sweeps are repeated from the
   start, as in the YAML (not from the chosen values); thresholds and pass limit in a `recheck` section.
 - 2026-12-09, E(V) and results: lattice parameters at V₀ from a final vc-relax 'shape' at V₀ (option B),
@@ -560,11 +588,11 @@ against PBE literature values).
 - `starting_magnetization` is always set by the user; `spin` (none / collinear / noncollinear with
   spin-orbit) is an input option.
 - Sequence (2026-12-05, final): cutoff → k-points → [vc-relax 'all'] → [relax] → E(V) sweep → fit →
-  [final relax at V₀]. E(V) points: `vc-relax` 'shape' if `initial_vc_relax`, else `scf`. Volumes by
+  [final relax at V₀]. E(V) points: `vc-relax` 'shape' if `vc_relax`, else `scf`. Volumes by
   isotropic scaling of the primitive vectors. Table in section 2.
-- Each calculation is named `<prefix>_ecut_..._<cell>_k_...`, so finished ones can be skipped.
-  Lengths with 4 decimals (10⁻⁴ Å): two volumes of one E(V) curve differ by far more, so names never clash.
-- An empty YAML entry counts as not given (template `examples/input_template.yaml`).
+- Each calculation is named `<prefix>_ecut_..._<cell>_k_...`; identical inputs are found by their signature
+  (2026-12-10), not by the name. Lengths with 4 decimals (10⁻⁴ Å): two volumes of one E(V) curve differ by far more, so names never clash.
+- An empty YAML entry counts as not given (template `input_template.yaml`).
 - Atoms can be given in crystal coordinates or in Å.
 - Pseudopotentials and their cutoffs are the user's choice: no library (e.g. SSSP) is read.
   The user gives the cutoff sweep; `dual` is still taken from the UPF header if not given.
@@ -580,5 +608,5 @@ against PBE literature values).
 
 ## 10. Open decisions
 
-- Cubic crystals with `initial_vc_relax`: the shape vc-relax at each volume is useless (symmetry fixes the
+- Cubic crystals with `vc_relax`: the shape vc-relax at each volume is useless (symmetry fixes the
   shape); use scf there to save time?

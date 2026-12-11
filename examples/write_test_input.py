@@ -7,14 +7,14 @@ PLAN.md, section 2):
 
     cutoff     scf, one per cutoff, at the starting cell, middle k-grid
     kpoints    scf, one per grid, at the "converged" cutoff
-    vc-relax   only if initial_vc_relax: cell_dofree = 'all' (shape, volume, atoms)
-    relax      only if initial_relax: atoms only
+    vc-relax   only if vc_relax: cell_dofree = 'all' (shape, volume, atoms)
+    relax      only if relax: atoms only
     eos        one per volume, primitive vectors scaled isotropically:
-               vc-relax-shape (cell_dofree = 'shape') if initial_vc_relax, else scf
+               vc-relax-shape (cell_dofree = 'shape') if vc_relax, else scf
                (then the Birch-Murnaghan fit: no pw.x input)
     verify     if verification is enabled: the same E(V) with cutoff + step and
                with k-grid + step
-    final      if initial_vc_relax: vc-relax-shape at V0; else if initial_relax:
+    final      if vc_relax: vc-relax-shape at V0; else if relax:
                relax at V0
 
 The numbers of the folders follow the phases that are present (e.g. 3_relax if
@@ -28,8 +28,14 @@ What this script CANNOT know, because the calculations have not been run:
   lattice parameters;
 - the minimum of the fit: the final calculation is written at the starting
   structure, as a placeholder that shows what the input looks like;
-- whether the verification raises cutoff or grid: only its first round is written.
+- whether the verification raises cutoff or grid: only its first round is written
+  (a real run then repeats vc-relax / relax, E(V) and verification with the
+  raised values).
 The orchestrator takes each of these from the previous results.
+
+Every input of the sequence is written, also those that a real run does not
+compute because an identical one has already run (phases.add_calculation),
+e.g. the k-point sweep at the middle grid: here they show what each step is.
 
 Usage (from any folder, once XBulk is installed in the venv; see pyproject.toml):
 
@@ -90,7 +96,7 @@ def sequence(config, ecutwfc, kpoints):
     eos = eos_kind(config)
     factors = config.volume_factors
     higher_k = tuple(n + config.kpoints.step for n in kpoints)
-    final = "vc-relax-shape" if config.initial_vc_relax else "relax"
+    final = "vc-relax-shape" if config.vc_relax else "relax"
     calculations = {
         "cutoff": [("scf", e, middle, 1.0) for e in config.ecutwfc.values],
         "kpoints": [("scf", ecutwfc, g, 1.0) for g in grids],
@@ -127,9 +133,9 @@ def write_inputs(args):
           f"k {kpoints}, k-spacing "
           + "  ".join(f"{d:.4f}" for d in spacings(atoms.cell.array, kpoints)) + " 1/Angstrom")
     # 3. Without vc-relax the E(V) points keep the starting shape
-    if not shape_is_fixed(atoms) and not config.initial_vc_relax:
+    if not shape_is_fixed(atoms) and not config.vc_relax:
         print(f"{config.prefix}: WARNING the shape of this cell is not fixed by symmetry and "
-              "initial_vc_relax is false: the E(V) points keep your starting shape")
+              "vc_relax is false: the E(V) points keep your starting shape")
 
     # 4. Write every input; pw_input checks each grid again (qe_input.py)
     written, counts = [], {}

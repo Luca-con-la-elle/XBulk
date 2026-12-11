@@ -1,20 +1,30 @@
-"""XBulk: bulk structure optimization with Quantum ESPRESSO.
+"""XBulk: bulk structure optimization with Quantum ESPRESSO on SLURM.
 
-How the modules written so far work together:
+How the modules work together (PLAN.md, section 6; README.md for the user):
 
-    YAML file
-      -> config.py     load_config: reads and checks the file
-      -> structure.py  build_atoms: builds cell and atoms (vectors from lattice.py,
-                       positions in crystal coordinates or Angstrom)
-                       shape_is_fixed: is the shape of the cell fixed by symmetry?
-      -> kpoints.py    check_grid: is the k-point grid compatible with the cell?
-      -> qe_input.py   pw_input: writes the pw.x input (scf, relax, vc-relax, vc-relax-shape)
-                       calculation_name: <prefix>_ecut_..._k_... (pw.x prefix, file name)
-    pw.x output (.pwo)
-      -> parser.py     read_output: energy (eV), pressure (kbar), volume, geometry,
-                       and whether the run went well (PwOutput.ok / problems)
-      -> structure.py  relaxed_structure: after initial_relax / initial_vc_relax, the new
-                       structure (and lattice parameters) for all later calculations
+    XBulk run file.yaml                     (the command: cli.py, __main__.py)
+      -> cli.py         resolve: the user's YAML, or a run folder (its copy input.yaml)
+      -> config.py      load_config: reads and checks the YAML -> Config
+                        (pw.x settings checked by pw_keys.py against data/pw_input.yaml,
+                        through qe_input.check_config)
+      -> orchestrator   advance: lock, state.json, copy of the input, then one step:
+                        collect the ended calculations, decide, submit
+           -> parser.py      read_output: energy (eV), pressure (kbar), volume,
+                             final geometry, and whether pw.x went well (problems)
+           -> phases.py      start / decide of each phase:
+                             cutoff -> kpoints -> [vc-relax] -> [relax] -> eos
+                             -> [verify] -> [final] -> done
+                -> convergence.py  the convergence rule of the sweeps
+                -> eos.py          Birch-Murnaghan fit, shape at V0
+                -> structure.py    relaxed_structure: a relax / vc-relax result
+                                   becomes the structure of the later calculations
+           -> qe_input.py    pw_input: the pw.x input (ASE), calculation_name
+                -> structure.py    build_atoms: cell (lattice.py) + atoms, scaled to a volume
+                -> kpoints.py      check_grid: the grid respects the lattice symmetry
+           -> slurm.py       job_script, sbatch (job array), sacct, scancel
+           -> results.py     results.json, CSV tables; plots by plotting.py
+    each task of a job: pw.x, then "XBulk advance <run folder>" (the same advance)
 
-Planned modules are listed in PLAN.md, section 6.
+examples/write_test_input.py writes the whole sequence of inputs without SLURM;
+examples/read_test_output.py shows what the parser reads from any output.
 """

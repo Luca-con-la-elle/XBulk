@@ -34,7 +34,7 @@ def test_written_when_the_run_ends(make_yaml, cluster, config_of):
     """hex with vc-relax and relax: the last advance writes everything."""
     cluster.model = Model(v0=17.0, gamma=0.5)
     config = finished_run(make_yaml, cluster, config_of, lambda d: d.update(
-        structure=HEX, initial_vc_relax=True, initial_relax=True))
+        structure=HEX, vc_relax=True, relax=True))
     folder = results_folder(config)
     names = {p.name for p in folder.iterdir()}
     for plot in PLOTS:

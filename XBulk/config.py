@@ -4,9 +4,10 @@ Flow: load_config (bottom of the file) reads the YAML, calls one function per
 section, and puts everything in a Config object.
 
 Who uses this module:
-- examples/write_test_input.py and cli.py call load_config
+- cli.py (through cli.resolve) and examples/write_test_input.py call load_config
 - structure.py reads Config.structure; qe_input.py reads most of Config
-- kpoints.py reads KpointSweep
+- kpoints.py reads KpointSweep; phases.py the sweeps, eos, verification, recheck
+- orchestrator.py and slurm.py read the run settings (run_folder, cluster, ...)
 - structure.py, kpoints.py and qe_input.py raise ConfigError for their own checks
   (qe_input: the pw.x settings against data/pw_input.yaml, via pw_keys.py)
 
@@ -14,7 +15,7 @@ Every mistake in the input raises ConfigError with a message saying what to fix.
 
 An entry left empty in the YAML ("spin:" with nothing after it) counts as not
 given: an optional one gets its default, a required one is reported as missing.
-This is what makes examples/input_template.yaml usable (see _mapping).
+This is what makes input_template.yaml usable (see _mapping).
 """
 
 import hashlib
@@ -89,6 +90,12 @@ SBATCH_RESERVED = {"job-name", "output", "error", "array", "parsable", "chdir", 
 OLD_CLUSTER_KEYS = {"partition": "sbatch.partition", "nodes": "sbatch.nodes",
                     "ntasks": "sbatch.ntasks", "walltime": "sbatch.time",
                     "modules": "setup (as 'module load ...' lines)"}
+
+# Top-level keys that were renamed, with their new name. load_config refuses
+# the old ones with a message, instead of the generic "unknown key": the
+# relax and vc-relax are not only "initial" (a final one runs at V0, and the
+# verification may repeat them), so the "initial_" was dropped.
+OLD_KEYS = {"initial_relax": "relax", "initial_vc_relax": "vc_relax"}
 
 # pw.x namelists (the "&..." blocks) that qe_overrides may contain.
 # qe_input._settings handles the same five; data/pw_input.yaml lists their keys.
@@ -233,23 +240,27 @@ class Config:
     spin: str                      # key of SPIN; -> qe_input._settings
     pseudo_dir: Path               # -> qe_input._settings
     pseudos: dict                  # element -> file name; -> qe_input.pw_input
-    ecutwfc: CutoffSweep           # -> write_test_input.py; orchestrator.py
-    kpoints: KpointSweep           # -> kpoints.check_sweep; orchestrator.py
+    ecutwfc: CutoffSweep           # -> phases.py (cutoff sweep, verification); write_test_input.py
+    kpoints: KpointSweep           # -> kpoints.check_sweep; phases.py (k-point sweep, verification)
     cluster: Cluster               # -> slurm.job_script; qe_input.check_config (time)
     dual: float                    # ecutrho / ecutwfc; -> qe_input._settings
-    energy_tol: float              # meV/atom; -> orchestrator._decide (convergence rule)
-    pressure_tol: float            # kbar; -> orchestrator._decide (convergence rule)
+    energy_tol: float              # meV/atom; -> phases._decide_convergence (convergence rule)
+    pressure_tol: float            # kbar; -> phases._decide_convergence (convergence rule)
     eos_points: int                # number of volumes; -> phases.py (E(V) sweep)
     volume_range: float            # 0.05 means +-5 %; -> phases.py (E(V) sweep)
-    initial_relax: bool            # relax before the E(V) sweep and at the minimum; -> phases.phase_list
-    initial_vc_relax: bool         # vc-relax 'all' before the sweep, then vc-relax 'shape'
-                                   # at each volume; -> phases.phase_list, phases.eos_kind
-    max_extra: int                 # -> orchestrator._decide (convergence.next_step)
+    relax: bool                    # relax after the k-points (and again after a raise of
+                                   # the verification) and at V0; -> phases.phase_list
+    vc_relax: bool                 # vc-relax 'all' after the k-points (and again after a
+                                   # raise of the verification), vc-relax 'shape' at each
+                                   # volume and at V0; -> phases.phase_list, phases.eos_kind
+    max_extra: int                 # -> phases._decide_convergence (convergence.next_step),
+                                   #    phases._fit_or_extend (E(V) points added)
     starting_magnetization: dict   # {} if not given; -> qe_input._set_magnetization
     qe_overrides: dict             # -> qe_input._settings
     # Where and how a run is done (orchestrator.py). Defaults, so that a
     # Config made by hand in the tests needs none of them.
-    source: Path | None = None     # the YAML file; given to "XBulk advance" in the job scripts
+    source: Path | None = None     # the YAML file that was read: the user's, or the copy
+                                   # <run folder>/input.yaml (orchestrator.INPUT_FILE)
     fingerprint: str = ""          # hash of the physics of the YAML (load_config, _fingerprint)
     run_dir: Path | None = None    # parent of the run folder (default: the YAML's folder)
     scratch_dir: Path | None = None   # parent of pw.x's outdirs (default: $SCRATCH/XBulk)
@@ -295,7 +306,7 @@ def _mapping(value, name, required=(), optional=()):
 
     Refusing unknown keys catches typos: "nstpe" would otherwise be ignored.
     Empty entries (YAML reads them as None) are removed first, so they count as
-    not given (e.g. the blank fields of examples/input_template.yaml).
+    not given (e.g. the blank fields of input_template.yaml).
     """
     if not isinstance(value, dict):
         raise ConfigError(f"{name}: expected a set of 'key: value' lines")
@@ -344,7 +355,8 @@ def _integer(value, name, low):
 
 
 def _boolean(value, name):
-    """Check true/false. Used for initial_relax."""
+    """Check true/false. Used for relax, vc_relax, keep_tmp, verification.enabled
+    and recheck.enabled."""
     if not isinstance(value, bool):
         raise ConfigError(f"{name}: expected true or false, got {value!r}")
     return value
@@ -543,7 +555,7 @@ def _cluster(data):
     if old:
         moves = "; ".join(f"{k} -> {OLD_CLUSTER_KEYS[k]}" for k in old)
         raise ConfigError(f"cluster: the format has changed ({moves}); "
-                          "see examples/input_template.yaml")
+                          "see input_template.yaml")
     # No python settings: the job scripts call the same python that runs XBulk
     # (slurm.job_script), so the virtual environment is never activated by hand
     data = _mapping(data, "cluster", optional=("sbatch", "setup", "pw_command"))
@@ -697,25 +709,41 @@ def _magnetization(data, elements, spin, system):
 
 # ------------------------------------------------------------------ main function
 
-def load_config(path):
+def load_config(path, base=None, default_prefix=None):
     """Read a YAML file and return a checked Config.
 
-    This is the entry point of the module: examples/write_test_input.py calls it,
-    and cli.py too. The k-point symmetry is not checked here, because
-    it needs the cell: see kpoints.check_sweep.
+    path:           the YAML file: the user's, or the copy <run folder>/input.yaml
+                    that orchestrator.advance keeps in every run folder
+    base:           folder from which relative paths (pseudo_dir, run_dir,
+                    scratch_dir) start; default: the folder of `path`. For the
+                    copy, cli.resolve gives the folder of the user's YAML (from
+                    state.json), so the copy means exactly what the original means.
+    default_prefix: prefix when the YAML does not write one; default: the file
+                    name without ".yaml". For the copy, the prefix of the run
+                    (otherwise every copy would be called "input").
+
+    This is the entry point of the module: cli.py (through cli.resolve) and
+    examples/write_test_input.py call it. The k-point symmetry is not checked
+    here, because it needs the cell: see kpoints.check_sweep.
     """
     path = Path(path).resolve()
+    base = path.parent if base is None else Path(base).resolve()
     try:
         # safe_load only builds plain data: it never runs code from the file
         data = yaml.safe_load(path.read_text())
     except yaml.YAMLError as error:
         raise ConfigError(f"{path.name} is not valid YAML: {error}") from error
 
-    # 1. The top-level sections
+    # 1. The top-level sections. Renamed keys get their own message first.
+    if isinstance(data, dict):
+        old = [k for k in data if k in OLD_KEYS]
+        if old:
+            raise ConfigError("renamed: " + ", ".join(f"{k} -> {OLD_KEYS[k]}" for k in old)
+                              + " (see input_template.yaml)")
     data = _mapping(data, "input file",
              required=("structure", "pseudo_dir", "pseudos", "convergence", "cluster"),
-             optional=("prefix", "spin", "dual", "tolerances", "eos", "initial_relax",
-                       "initial_vc_relax", "max_extra", "starting_magnetization",
+             optional=("prefix", "spin", "dual", "tolerances", "eos", "relax",
+                       "vc_relax", "max_extra", "starting_magnetization",
                        "qe_overrides", "run_dir", "scratch_dir", "max_restarts", "keep_tmp",
                        "verification", "recheck"))
 
@@ -726,9 +754,9 @@ def load_config(path):
 
     if not isinstance(data["pseudo_dir"], str):
         raise ConfigError("pseudo_dir: expected a folder name")
-    # A relative folder starts from the folder of the YAML file, so the result
-    # does not depend on where the program is launched
-    folder = (path.parent / Path(data["pseudo_dir"]).expanduser()).resolve()
+    # A relative folder starts from the folder of the YAML file (base), so the
+    # result does not depend on where the program is launched
+    folder = (base / Path(data["pseudo_dir"]).expanduser()).resolve()
     pseudos = _pseudos(data["pseudos"], folder, elements)
 
     # 3. Sweeps
@@ -754,15 +782,16 @@ def load_config(path):
     eos = _mapping(data.get("eos", {}), "eos", optional=("n_points", "volume_range"))
     overrides = _overrides(data.get("qe_overrides", {}))
     spin = _spin(data.get("spin", DEFAULT_SPIN), [folder / file for file in pseudos.values()])
-    initial_relax = _boolean(data.get("initial_relax", False), "initial_relax")
-    # Both can be true: the vc-relax runs first, then the relax (PLAN.md, section 2)
-    initial_vc_relax = _boolean(data.get("initial_vc_relax", False), "initial_vc_relax")
+    relax = _boolean(data.get("relax", False), "relax")
+    # Both can be true: the vc-relax runs first, then the relax in its cell
+    # (PLAN.md, section 2; template: when to use which)
+    vc_relax = _boolean(data.get("vc_relax", False), "vc_relax")
 
     # 5. Everything together
     config = Config(
         structure=structure,
         # default prefix: the name of the YAML file without ".yaml"
-        prefix=_prefix(data.get("prefix", path.stem)),
+        prefix=_prefix(data.get("prefix", default_prefix or path.stem)),
         spin=spin,
         pseudo_dir=folder,
         pseudos=pseudos,
@@ -775,18 +804,18 @@ def load_config(path):
         # The fit has 4 parameters, so 5 points is the minimum
         eos_points=_integer(eos.get("n_points", 9), "eos.n_points", 5),
         volume_range=_number(eos.get("volume_range", 0.05), "eos.volume_range", 0, 1),
-        initial_relax=initial_relax,
-        initial_vc_relax=initial_vc_relax,
+        relax=relax,
+        vc_relax=vc_relax,
         max_extra=_integer(data.get("max_extra", 10), "max_extra", 0),
         starting_magnetization=_magnetization(
             data.get("starting_magnetization", {}), elements, spin, overrides.get("system", {})),
         qe_overrides=overrides,
         source=path,
         fingerprint=_fingerprint(data),
-        run_dir=_folder(data.get("run_dir", "."), "run_dir", path.parent),
+        run_dir=_folder(data.get("run_dir", "."), "run_dir", base),
         # default: $SCRATCH/XBulk where $SCRATCH exists (leonardo), else None
         # (Config.scratch_folder then uses the run folder)
-        scratch_dir=(_folder(data["scratch_dir"], "scratch_dir", path.parent)
+        scratch_dir=(_folder(data["scratch_dir"], "scratch_dir", base)
                      if "scratch_dir" in data
                      else Path(os.environ["SCRATCH"]) / "XBulk" if os.environ.get("SCRATCH")
                      else None),

@@ -228,16 +228,16 @@ def cluster():
 
 
 def converging(calc):
-    """Offsets of the fake run: the cutoff and k-point sweeps settle from 70 Ry
-    and from grid 6 on (below: 50 meV/atom and 5 kbar away); a small scatter
-    (< 0.3 meV) on the settled points. Nothing on the other phases."""
-    if calc["phase"] == "cutoff":
-        far = calc["ecutwfc"] < 70
-    elif calc["phase"] == "kpoints":
-        far = calc["kpoints"][0] < 6
-    else:
-        return (0.0, 0.0)
-    return (50.0, 5.0) if far else (0.1 * calc["index"] % 0.3, 0.0)
+    """Offsets of the fake run: results settle from 70 Ry and from grid 6 on
+    (below: 50 meV/atom and 5 kbar away); a small scatter (< 0.3 meV) on the
+    settled values. The offsets depend only on the input (cutoff, grid), as
+    the results of pw.x do: two identical inputs give the same result, so a
+    calculation reused by phases.add_calculation gets the same numbers it
+    would have got from the fake pw.x. In one E(V) sweep (one cutoff, one
+    grid) the offset is the same at every volume: V0 and B0 do not change."""
+    if calc["ecutwfc"] < 70 or calc["kpoints"][0] < 6:
+        return (50.0, 5.0)
+    return ((calc["ecutwfc"] / 10 + calc["kpoints"][0]) % 3 * 0.1, 0.0)
 
 
 @pytest.fixture

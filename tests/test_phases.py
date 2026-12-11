@@ -9,7 +9,8 @@ from conftest import Model, converging
 
 from XBulk.lattice import parameters_from_vectors, primitive_vectors
 from XBulk.orchestrator import advance, load_state, status_text
-from XBulk.phases import (describe, geometry_change, phase_folder, phase_list,
+from XBulk.phases import (calculation_name, config_for, describe, geometry_change,
+                          phase_calculations, phase_folder, phase_list, signature,
                           structure_from_dict, structure_to_dict, sweep_calculations)
 
 HEX = {"bravais": "hex", "a": 2.3, "c": 3.72, "positions_crystal": [["Au", 0, 0, 0]]}   # V = 17.04 A^3
@@ -35,7 +36,7 @@ def run(make_yaml, cluster, config_of, change, physics=converging):
 ])
 def test_phase_list(make_yaml, config_of, vc, relax, verify, expected):
     def change(d):
-        d.update(initial_vc_relax=vc, initial_relax=relax, verification={"enabled": verify})
+        d.update(vc_relax=vc, relax=relax, verification={"enabled": verify})
     config = config_of(make_yaml(change))
     assert phase_list(config) == expected
     assert phase_folder(config, "eos") == f"{expected.index('eos') + 1}_eos"
@@ -57,13 +58,13 @@ def test_describe():
 # --------------------------------------------------------- whole sequences
 
 def test_vc_relax_sequence_hex(make_yaml, cluster, config_of):
-    """hex, initial_vc_relax and initial_relax, c/a that follows the volume
+    """hex, vc_relax and relax, c/a that follows the volume
     (gamma = 0.5): every phase runs; the E(V) points are vc-relax 'shape'; the
     fit finds the model's V0 and B0; the final vc-relax-shape starts at V0 from
     the interpolated shape, which is the model's shape at V0 (that of the YAML)."""
     cluster.model = Model(v0=17.0, gamma=0.5)
     config, state = run(make_yaml, cluster, config_of, lambda d: d.update(
-        structure=HEX, initial_vc_relax=True, initial_relax=True))
+        structure=HEX, vc_relax=True, relax=True))
     assert state["phase"] == "done" and state["stop_reason"] is None
     assert set(state["structures"]) == {"vc-relax", "relax", "final_start", "final"}
     # the vc-relax 'all' found the model's volume: V = (sqrt(3)/2) a^2 c
@@ -87,9 +88,9 @@ def test_vc_relax_sequence_hex(make_yaml, cluster, config_of):
 
 
 def test_relax_only(make_yaml, cluster, config_of):
-    """initial_relax only: scf E(V), then a relax of the structure scaled to V0."""
+    """relax only: scf E(V), then a relax of the structure scaled to V0."""
     cluster.model = Model(v0=17.3)
-    config, state = run(make_yaml, cluster, config_of, lambda d: d.update(initial_relax=True))
+    config, state = run(make_yaml, cluster, config_of, lambda d: d.update(relax=True))
     assert state["phase"] == "done"
     eos_points = sweep_calculations(state, state["main"]["sweep"])
     assert {c["kind"] for c in eos_points} == {"scf"}
@@ -158,6 +159,26 @@ def test_verification_raises_the_cutoff(make_yaml, cluster, config_of):
     assert "ecutwfc = 80 Ry" in advance(config, run=cluster)
 
 
+def test_verification_redoes_the_vc_relax(make_yaml, cluster, config_of):
+    """With vc_relax, a raise of the verification repeats the vc-relax with the
+    raised cutoff (generation 2), then the E(V) and the check: the vc-relaxed
+    volume is the model's V0 at 80 Ry, not at 70 Ry, and so is the fit."""
+    cluster.model = Model(v0_shift=shifted)
+    config, state = run(make_yaml, cluster, config_of, lambda d: d.update(
+        vc_relax=True, verification={"volume_tol": 0.01}))
+    assert state["phase"] == "done" and state["geometry"] == 2
+    vc = sorted((c for c in state["calculations"].values() if c["phase"] == "vc-relax"),
+                key=lambda c: c["generation"])
+    assert [(c["ecutwfc"], c["generation"]) for c in vc] == [(70, 1), (80, 2)]
+    assert vc[1]["volume"] == pytest.approx(17.0, rel=1e-8)          # no shift at 80 Ry
+    assert state["main"]["sweep"] == "g2_e80_k6x6x6" and state["main"]["round"] == 1
+    assert state["eos"]["g2_e80_k6x6x6"]["fit"]["v0"] == pytest.approx(17.0, rel=1e-6)
+    assert [r["main"] for r in state["verification"]] == ["e70_k6x6x6", "g2_e80_k6x6x6"]
+    # the phases after the k-points show the current generation only
+    assert [c["ecutwfc"] for c in phase_calculations(state, "vc-relax")] == [80]
+    assert phase_calculations(state, "final")[0]["ecutwfc"] == 80
+
+
 def test_verification_gives_up(make_yaml, cluster, config_of):
     cluster.model = Model(v0_shift=shifted)
     config, state = run(make_yaml, cluster, config_of, lambda d: d.update(
@@ -183,7 +204,7 @@ def test_recheck_after_vc_relax(make_yaml, cluster, config_of):
     the vc-relaxed cell, then a new vc-relax (now within 5 %), and the rest."""
     cluster.model = Model(v0=18.5)
     config, state = run(make_yaml, cluster, config_of, lambda d: d.update(
-        initial_vc_relax=True, verification={"enabled": False}))
+        vc_relax=True, verification={"enabled": False}))
     assert state["phase"] == "done" and state["pass"] == 2
     [recheck] = state["rechecks"]
     assert recheck["where"] == "vc-relax" and recheck["volume_change_percent"] > 8
@@ -220,14 +241,14 @@ def test_recheck_on_v0(make_yaml, cluster, config_of):
 
 def test_recheck_small_change_and_disabled(make_yaml, cluster, config_of):
     cluster.model = Model(v0=17.3)                      # 1.9 %: no new pass
-    config, state = run(make_yaml, cluster, config_of, lambda d: d.update(initial_vc_relax=True))
+    config, state = run(make_yaml, cluster, config_of, lambda d: d.update(vc_relax=True))
     assert state["pass"] == 1 and not state.get("rechecks")
 
 
 def test_recheck_limit(make_yaml, cluster, config_of):
     cluster.model = Model(v0=18.5)
     config, state = run(make_yaml, cluster, config_of, lambda d: d.update(
-        initial_vc_relax=True, recheck={"max_passes": 1}))
+        vc_relax=True, recheck={"max_passes": 1}))
     assert "recheck vc-relax: the geometry still moves" in state["stop_reason"]
 
 
@@ -241,3 +262,44 @@ def test_recheck_sees_a_change_of_shape(make_yaml, cluster, config_of):
         config.structure.positions)
     dv, dk = geometry_change(config, state, stretched)
     assert dv == pytest.approx(0, abs=1e-9) and dk == pytest.approx(100 * (1 - 1.1 ** (-2 / 3)))
+
+
+# ------------------------------------------------- identical calculations
+
+def test_identical_calculations_are_reused(make_yaml, cluster, config_of):
+    """The k-point sweep at the middle grid (8x8x8) and the cutoff sweep at the
+    chosen cutoff are the same input; so are the E(V) point at V x 1 (scf) and
+    the k-point sweep at the chosen grid, and the verification point at V x 1
+    with k + step. Each is computed once: the fake pw.x never sees an input twice."""
+    config, state = run(make_yaml, cluster, config_of, lambda d: None)
+    assert state["phase"] == "done"
+    reused = {c["phase"]: c["reused"] for c in state["calculations"].values() if c["reused"]}
+    assert reused["kpoints"] == "cutoff/Au_ecut_70_a_4.0800_k_8_8_8"
+    assert reused["eos"] == "kpoints/Au_ecut_70_a_4.0800_k_6_6_6"
+    assert reused["verify"] == "cutoff/Au_ecut_70_a_4.0800_k_8_8_8"   # the one pw.x ran
+    seen = [(i["calculation"], i["ecutwfc"], i["kpoints"], np.round(i["cell"], 6).tobytes())
+            for i in cluster.inputs]
+    assert len(seen) == len(set(seen))
+    # a reused calculation has the results of its source, and no input file
+    kp = state["calculations"]["kpoints/Au_ecut_70_a_4.0800_k_8_8_8"]
+    source = state["calculations"][kp["reused"]]
+    assert (kp["energy"], kp["pressure"], kp["status"]) == (source["energy"],
+                                                            source["pressure"], "done")
+    assert not (config.run_folder / "2_kpoints" / f"{kp['name']}.pwi").exists()
+    assert "reused" in status_text(config, run=cluster)
+
+
+def test_signature_sees_the_positions(make_yaml, config_of):
+    """Same cell, other positions: same name, but not the same calculation."""
+    config = config_of(make_yaml(lambda d: d["structure"].update(
+        positions_crystal=[["Au", 0, 0, 0], ["Au", 0.5, 0.5, 0.5]])))
+    moved = structure_to_dict(config.structure)
+    moved["positions"][1][1] = [0.51, 0.5, 0.5]
+    state = {"structures": {"moved": moved}}
+    names = {calculation_name(config_for(config, state, key), "scf", 70, (6, 6, 6))
+             for key in (None, "moved")}
+    assert len(names) == 1
+    assert (signature(config, state, "scf", 70, (6, 6, 6)) !=
+            signature(config, state, "scf", 70, (6, 6, 6), structure="moved"))
+    assert (signature(config, state, "scf", 70, (6, 6, 6)) ==
+            signature(config, state, "scf", 70, [6, 6, 6]))

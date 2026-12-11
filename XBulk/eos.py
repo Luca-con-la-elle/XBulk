@@ -22,7 +22,8 @@ Units: E in eV and V in Angstrom^3, for the same amount of matter (per cell or
 per atom); B0 is computed in eV/Angstrom^3 and given in GPa; pressures in kbar
 (as pw.x prints them). 1 GPa = 10 kbar.
 
-Used by phases.py (E(V) fit, verification, final calculation) and plotting.py (planned).
+Used by phases.py (E(V) fit, verification, final calculation) and results.py
+(tables and plots; plotting.py draws what results.py computes).
 Tests: tests/test_eos.py (synthetic data with noise, ASE's own fit, the real
 Au data of Au_Interface/step_1).
 """
@@ -62,7 +63,7 @@ def birch_murnaghan_pressure(volume, v0, b0, b0_prime):
 class EosFit:
     """The result of fit_eos. Values with their standard errors (sigma, from the
     covariance matrix of the fit). Made by fit_eos; used by phases.py and by
-    plotting.py (planned)."""
+    results.py (energy and pressure of the fit in tables and plots)."""
     e0: float               # eV
     v0: float               # Angstrom^3
     b0: float               # GPa
@@ -149,7 +150,8 @@ def pressure_deviation(fit, volumes, pressures):
     The cross-check of PLAN.md, phase B: if the fit describes the points well,
     P_fit = -dE/dV must agree with the pressure pw.x computes from the stress
     tensor. A large, systematic deviation points to an unconverged cutoff
-    (Pulay stress) or to a bad fit. Used by phases._fit_or_extend and plotting.py (planned).
+    (Pulay stress) or to a bad fit. Used by phases._fit_or_extend (stored in
+    state.json, then in the tables and plots of results.py).
     """
     volumes = np.asarray(volumes, dtype=float)
     return np.asarray(pressures, dtype=float) - fit.pressure(volumes)

@@ -7,7 +7,10 @@
                                         (they are written by the run itself when it
                                         ends; this is for a new plot layout)
     XBulk stop run.yaml                 stop a run: cancel its calculations in SLURM
-    XBulk advance run.yaml              used by the job scripts (slurm.job_script)
+    XBulk advance <run folder>          used by the job scripts (slurm.job_script)
+
+Every "run.yaml" may also be the run folder (<run_dir>/<prefix>/), or the copy
+<run folder>/input.yaml that XBulk keeps there (resolve).
 
 Every command returns quickly (CLAUDE.md, "Cluster"): the calculations run in
 SLURM jobs, and the jobs move the run forward themselves (orchestrator.py).
@@ -26,8 +29,8 @@ import sys
 from pathlib import Path
 
 from .config import ConfigError, load_config
-from .orchestrator import (LOG_FILE, BusyError, advance, load_state, register,
-                           registered_runs, run_summary, status_text, stop, who)
+from .orchestrator import (INPUT_FILE, LOG_FILE, STATE_FILE, BusyError, advance, load_state,
+                           register, registered_runs, run_summary, status_text, stop, who)
 from .results import results_folder, summary_text, write_results
 from .slurm import SlurmError
 
@@ -55,11 +58,43 @@ def setup_logging(folder, echo):
         log.addHandler(to_screen)
 
 
+def resolve(target):
+    """The Config of a command line argument, which may be:
+    - the user's YAML: read as it is;
+    - a run folder, or <run folder>/input.yaml: the copy kept by the run
+      (orchestrator.copy_input), read with the folder of the user's YAML as
+      the start of relative paths and with the prefix of the run, both from
+      state.json. So "XBulk status Au/" works, and the jobs ("XBulk advance
+      <run folder>") do not depend on the user's YAML staying where it was.
+    Raises FileNotFoundError for a folder that is not a run folder, and
+    ConfigError if the folder was moved (its YAML would put the run elsewhere).
+    Used by main."""
+    path = Path(target).expanduser().resolve()
+    if path.is_dir():
+        folder = path
+    elif path.name == INPUT_FILE and (path.parent / STATE_FILE).exists():
+        folder = path.parent
+    else:
+        return load_config(path)
+    state = load_state(folder)
+    copy = folder / INPUT_FILE
+    if state is None or not copy.exists():
+        raise FileNotFoundError(f"{folder} is not a run folder (no {STATE_FILE} and "
+                                f"{INPUT_FILE}): give the YAML file")
+    base = state.get("source_dir") or Path(state["yaml"]).parent
+    config = load_config(copy, base=base, default_prefix=state["prefix"])
+    if config.run_folder != folder:
+        raise ConfigError(f"{folder} was moved: its input puts the run in {config.run_folder}. "
+                          "Move it back, or set run_dir in the YAML")
+    return config
+
+
 def parse_arguments(argv):
     parser = argparse.ArgumentParser(
         prog="XBulk", description="Bulk structure optimization with Quantum ESPRESSO on SLURM.")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
 
+    # "yaml": the user's YAML, or a run folder (see resolve)
     start = commands.add_parser("run", help="start a run, or resume a stopped one")
     start.add_argument("yaml", type=Path)
     start.add_argument("--dry-run", action="store_true",
@@ -104,7 +139,7 @@ def main(argv=None, run=subprocess.run):
         if args.command == "status" and args.yaml is None:
             print(_status_all())
             return 0
-        config = load_config(args.yaml)
+        config = resolve(args.yaml)
         if args.command == "status":
             print(status_text(config, run))
             return 0

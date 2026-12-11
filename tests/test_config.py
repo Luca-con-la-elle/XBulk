@@ -45,7 +45,7 @@ def test_sweeps_and_defaults(load):
     assert len(c.kpoints.grids) == 16
     assert c.kpoints.grids[-1] == (27, 27, 21)
     assert c.dual == 4
-    assert c.initial_relax is False and c.initial_vc_relax is False and c.max_extra == 10
+    assert c.relax is False and c.vc_relax is False and c.max_extra == 10
     assert (c.energy_tol, c.pressure_tol) == (1.0, 0.5)
     assert c.prefix == "in"                       # the YAML file is in.yaml
     assert c.spin == "noncollinear" and c.starting_magnetization == {}
@@ -63,8 +63,8 @@ def test_positions_angstrom(load):
 
 # relax and vc-relax can both be asked
 def test_both_relaxations(load):
-    c = load(lambda d: d.update(initial_relax=True, initial_vc_relax=True))
-    assert c.initial_relax and c.initial_vc_relax
+    c = load(lambda d: d.update(relax=True, vc_relax=True))
+    assert c.relax and c.vc_relax
 
 
 def test_prefix(load):
@@ -131,7 +131,10 @@ BAD = [
     (lambda d: d["convergence"]["kpoints"].update(step=0), "at least 1"),
     (lambda d: d["convergence"]["kpoints"].pop("step"), "missing step"),
     (lambda d: d.update(typo=1), "unknown"),
-    (lambda d: d.update(initial_relax="yes"), "true or false"),
+    (lambda d: d.update(relax="yes"), "true or false"),
+    # the old names of relax and vc_relax (config.OLD_KEYS)
+    (lambda d: d.update(initial_relax=True), "renamed: initial_relax -> relax"),
+    (lambda d: d.update(initial_vc_relax=True), "renamed: initial_vc_relax -> vc_relax"),
     (lambda d: d.update(cluster=None), "cluster"),
     (lambda d: d.update(starting_magnetization={"Au": 2}), "out of range"),
     (lambda d: d.update(starting_magnetization={"Fe": 0.1}), "Fe"),
@@ -185,7 +188,7 @@ def test_volume_factors(load):
 
 
 # The template, as it is, must give a clear error; filled in, it must work
-TEMPLATE = Path(__file__).parents[1] / "examples" / "input_template.yaml"
+TEMPLATE = Path(__file__).parents[1] / "input_template.yaml"
 
 
 def test_template(tmp_path):

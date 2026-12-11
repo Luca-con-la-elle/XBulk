@@ -38,7 +38,7 @@ def steps(config):
 def test_sequence_order(vc_relax, relax, expected):
     config = load_config(EXAMPLES / "Au_fcc.yaml")
     # Config is frozen: dataclasses.replace makes a copy with two fields changed
-    config = replace(config, initial_vc_relax=vc_relax, initial_relax=relax)
+    config = replace(config, vc_relax=vc_relax, relax=relax)
     assert steps(config) == expected
 
 

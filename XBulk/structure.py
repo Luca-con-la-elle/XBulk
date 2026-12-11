@@ -3,7 +3,8 @@
 Who uses this module:
 - qe_input.pw_input and qe_input.calculation_name call build_atoms
 - examples/write_test_input.py calls build_atoms and shape_is_fixed
-- phases.py calls relaxed_structure after the vc-relax, the relax and the final calculation
+- phases.py calls build_atoms (recheck, V0) and relaxed_structure after the
+  vc-relax, the relax and the final calculation
 """
 
 from dataclasses import replace
@@ -138,8 +139,8 @@ def crystal_symmetries(atoms):
 def shape_is_fixed(atoms):
     """True if symmetry fixes the shape of the cell, so only the volume can change.
 
-    Used by examples/write_test_input.py and cli.py (planned) to warn the user:
-    if False and initial_vc_relax is off, the scf E(V) points keep the starting
+    Used by examples/write_test_input.py to warn the user:
+    if False and vc_relax is off, the scf E(V) points keep the starting
     shape (e.g. c/a), and B0 comes out too large (PLAN.md, section 2).
 
     The shape can change only through the stress (a symmetric 3x3 tensor). Each

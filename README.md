@@ -1,0 +1,95 @@
+# XBulk
+
+Equilibrium structure of a bulk crystal with Quantum ESPRESSO (`pw.x`) on a SLURM
+cluster. Starting from a guess of the cell, XBulk
+
+1. converges the plane-wave cutoff and the k-point grid,
+2. optionally relaxes the cell (`vc_relax`) and the atoms (`relax`),
+3. computes E(V) at several volumes and fits the Birch–Murnaghan equation of state
+   (V₀, E₀, B₀, B₀′),
+4. checks the result with a stricter cutoff and grid,
+5. gives the lattice parameters at V₀ (with a last relaxation at V₀ if requested).
+
+Every calculation runs in SLURM jobs; the jobs themselves move the run forward,
+so nothing heavy runs on the login node and no command waits.
+The design and the physics behind each choice are in [PLAN.md](PLAN.md).
+
+## Install (once per machine)
+
+```bash
+./install.sh [python]        # venv in .venv, then the command XBulk in ~/.local/bin
+XBulk --help
+```
+
+## Quick start
+
+```bash
+cp input_template.yaml Si.yaml      # fill in PART 1 (physics) and PART 2 (computation)
+python examples/write_test_input.py Si.yaml   # optional: every pw.x input, no SLURM
+XBulk run Si.yaml --dry-run         # optional: inputs and job script of the first phase
+XBulk run Si.yaml                   # start (or resume) the run
+XBulk status                        # all runs, one line each
+XBulk status Si.yaml                # this run in detail
+```
+
+[input_template.yaml](input_template.yaml) explains every option: meaning, units,
+allowed values, default, and what XBulk does with it. Filled examples:
+[examples/Au_fcc.yaml](examples/Au_fcc.yaml) (cubic, scf E(V)) and
+[examples/Au_hex.yaml](examples/Au_hex.yaml) (fcc gold in a hex cell, `vc_relax`).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `XBulk run file.yaml [--dry-run]` | start a run, or resume a stopped one (failed calculations run again) |
+| `XBulk status [file.yaml]` | all registered runs, or one run in detail (table, SLURM state, last log lines) |
+| `XBulk log file.yaml [-n N]` | the log of the run |
+| `XBulk stop file.yaml` | cancel the jobs of the run (`XBulk run` resumes) |
+| `XBulk results file.yaml` | write results.json, tables and plots again (e.g. after changing `plotting.STYLE`) |
+
+Every command also accepts the run folder instead of the YAML.
+`python -m XBulk ...` is the same command.
+
+## The run folder
+
+Each run has its own folder, `<run_dir>/<prefix>/` (by default next to the YAML,
+named after it):
+
+```
+<prefix>/
+├── input.yaml      copy of your YAML (refreshed by every "XBulk run file.yaml"); the jobs read it
+├── state.json      what has been computed and decided: the memory of the run
+├── xbulk.log       what every command and job did
+├── 1_cutoff/       <name>.pwi, <name>.pwo of each calculation, one folder per phase
+├── 2_kpoints/ ...
+├── jobs/           job scripts and SLURM logs
+└── results/        results.json, CSV tables, plots (PNG and PDF)
+```
+
+pw.x's own files go to `$SCRATCH/XBulk/<prefix>/` on the cluster and are deleted
+after each good run (`keep_tmp`). Changing the physics of the YAML of a started run
+is refused: use a new `prefix`. The cluster settings may change.
+
+## The sequence
+
+```
+cutoff -> k-points -> [vc-relax] -> [relax] -> E(V) + fit -> [verification] -> [final at V0] -> done
+```
+
+- A calculation whose pw.x input is identical to one already done is not run again.
+- If V₀ falls outside the sampled volumes, volumes are added on that side.
+- If the verification raises the cutoff or the grid, the relaxations and the E(V)
+  are repeated with the raised values.
+- If the cell moves by more than 5 % from the one where the cutoff and k-points were
+  converged, everything is repeated at the new cell (`recheck`).
+
+## Development
+
+```bash
+pytest                                          # from this folder
+python examples/read_test_output.py run.pwo     # what the parser reads from an output
+```
+
+The pw.x settings are checked against a hand-maintained database,
+[XBulk/data/pw_input.yaml](XBulk/data/pw_input.yaml) (format in its header).
+Working notes for development with Claude Code: [CLAUDE.md](CLAUDE.md).

@@ -1,19 +1,23 @@
 """Write pw.x input files with ASE, and name each calculation.
 
 The four kinds of calculation (CALCULATIONS) and where they are used
-(PLAN.md, section 2; order: cutoff -> k-points -> [vc-relax] -> [relax] -> E(V) -> fit -> [relax]):
-- "scf":            cutoff and k-point sweeps; E(V) points when initial_vc_relax is false
-- "vc-relax":       initial_vc_relax: once, after the k-points, cell_dofree = 'all':
-                    shape, volume and atoms move. Its cell is the start of the E(V) sweep.
-- "vc-relax-shape": E(V) points when initial_vc_relax is true: pw.x vc-relax with
-                    cell_dofree = 'shape': the volume stays the one of the point,
-                    shape and atoms move
-- "relax":          initial_relax: once before the E(V) sweep, once at the minimum;
-                    the cell is fixed, the atoms move
+(PLAN.md, section 2; order: cutoff -> k-points -> [vc-relax] -> [relax] -> E(V) -> fit
+-> [verification] -> [final at V0]):
+- "scf":            cutoff and k-point sweeps; E(V) points when vc_relax is false
+- "vc-relax":       vc_relax: after the k-points (again if the verification raises
+                    the cutoff or the grid), cell_dofree = 'all': shape, volume
+                    and atoms move. Its cell is the start of the E(V) sweep.
+- "vc-relax-shape": vc_relax: every E(V) point, and the final calculation at V0:
+                    pw.x vc-relax with cell_dofree = 'shape': the volume stays
+                    the one of the point, shape and atoms move
+- "relax":          relax: after the k-points (and the vc-relax; again if the
+                    verification raises a value), and at V0 when vc_relax is
+                    false; the cell is fixed, the atoms move
 
 pw_input writes the text, calculation_name gives the name used as pw.x prefix
-(and, by orchestrator.py, as file and folder name). Used by
-examples/write_test_input.py and orchestrator.py.
+(and, by orchestrator.py, as file name). Used by orchestrator._submit (every
+input), phases.signature (hash of the input: identical calculations are run
+once) and examples/write_test_input.py.
 """
 
 import hashlib

@@ -64,7 +64,8 @@ def job_script(cluster, *, job_name, workdir, names, config_path, log_dir,
     job_name:    e.g. "Au_1_cutoff" (seen in squeue)
     workdir:     folder of the phase, with the <name>.pwi files
     names:       calculation names, in task order: task i runs names[i]
-    config_path: the YAML file, given to "python -m XBulk advance"
+    config_path: what "python -m XBulk advance" gets: the run folder
+                 (orchestrator._submit), where cli.resolve reads input.yaml
     log_dir:     folder of the SLURM logs (%x = job name, %A = array id, %a = task)
 
     python:      the python that runs XBulk now (default: this one). Its

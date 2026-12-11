@@ -3,14 +3,16 @@ when they have all ended (PLAN.md, section 2).
 
     cutoff    scf per cutoff at the middle k-grid -> convergence rule
     kpoints   scf per grid at the chosen cutoff   -> convergence rule
-    vc-relax  (initial_vc_relax) cell_dofree 'all' -> the relaxed structure is the new start
-    relax     (initial_relax) atoms only           -> the relaxed structure is the new start
-    eos       one point per volume (vc-relax-shape if initial_vc_relax, else scf)
+    vc-relax  (vc_relax) cell_dofree 'all' -> the relaxed structure is the new start
+    relax     (relax) atoms only               -> the relaxed structure is the new start
+    eos       one point per volume (vc-relax-shape if vc_relax, else scf)
               -> Birch-Murnaghan fit; V0 outside the volumes -> one more point on that side
     verify    (verification.enabled) E(V) at (ecut + step, k) and (ecut, k + step):
               V0 and B0 within the tolerances -> accepted; else the failing parameter
-              is raised and the check repeated (phase C)
-    final     (initial_vc_relax or initial_relax) one calculation AT V0:
+              is raised and the check repeated (phase C). With vc_relax or relax,
+              the run first goes back to the vc-relax / relax with the raised
+              values (a new "generation" of the geometry, see below)
+    final     (vc_relax or relax) one calculation AT V0:
               vc-relax-shape from the shape interpolated from the E(V) points
               (eos.shape_at_volume, "A"), or relax of the structure scaled to V0
 then "done".
@@ -24,6 +26,22 @@ start cell and everything is repeated from the cutoff sweep: a new pass.
 Calculations and E(V) sweeps belong to one pass; decisions only look at the
 current one (state["pass"]).
 
+Generations (state["geometry"]): the vc-relax and the relax are done with the
+cutoff and grid in use. When the verification raises one of them, the relaxed
+structure is no longer the right one for the new values: the run goes back to
+the vc-relax (or the relax), then E(V) and verification again, with the raised
+values. Each such return starts a new generation (1, 2, ...; back to 1 in a
+new pass). The calculations of the phases after the k-points, and the E(V)
+sweeps ("g2_..." keys), belong to one generation; phase_calculations shows only
+the current one. The convergence sweeps belong to the whole pass.
+
+Calculations computed twice are avoided (add_calculation): each one has a
+signature, the hash of its pw.x input; if a calculation with the same
+signature has already ended well, its results are copied and nothing is
+submitted. This happens e.g. for the k-point sweep at the middle grid (the
+cutoff sweep already has that point) and for the E(V) point at V x 1 of an scf
+sweep (the k-point sweep already has it).
+
 orchestrator.py owns the files (state.json, inputs, outputs, SLURM): it calls
 start() to begin a phase and decide() when every calculation of the current
 phase has ended well. Both only change the state dictionary.
@@ -32,6 +50,7 @@ State entries used here (besides "calculations", "phase", "chosen"):
     pass          the current pass (1, 2, ...)
     start         the start cell of this pass: None (the YAML's) or a key of structures
     rechecks      one entry per recheck: where, the changes found, the new pass
+    geometry      the current generation (1, 2, ...)
     structures    {"vc-relax" | "relax" | "final_start" | "final" | "start.<n>":
                    Structure as dict}
     eos           {sweep key: {"ecutwfc", "kpoints", "fit": {...} or None, "deviation"}}
@@ -39,6 +58,7 @@ State entries used here (besides "calculations", "phase", "chosen"):
     verification  [one entry per round: the comparisons and their result]
 """
 
+import hashlib
 import logging
 from dataclasses import replace
 
@@ -50,7 +70,7 @@ from .convergence import converged_index, next_step
 from .eos import EosError, fit_eos, pressure_deviation, scaled_parameters, shape_at_volume
 from .kpoints import spacings
 from .lattice import volume as cell_volume
-from .qe_input import calculation_name
+from .qe_input import calculation_name, pw_input
 from .structure import build_atoms, relaxed_structure
 
 log = logging.getLogger("XBulk")
@@ -61,14 +81,14 @@ log = logging.getLogger("XBulk")
 def phase_list(config):
     """The phases of this run, in order (they depend on the YAML options)."""
     phases = ["cutoff", "kpoints"]
-    if config.initial_vc_relax:
+    if config.vc_relax:
         phases.append("vc-relax")
-    if config.initial_relax:
+    if config.relax:
         phases.append("relax")
     phases.append("eos")
     if config.verification.enabled:
         phases.append("verify")
-    if config.initial_vc_relax or config.initial_relax:
+    if config.vc_relax or config.relax:
         phases.append("final")
     return phases
 
@@ -80,15 +100,26 @@ def phase_folder(config, phase):
 
 def eos_kind(config):
     """The calculation of an E(V) point: the shape relaxes at fixed volume if
-    initial_vc_relax (PLAN.md, phase B), otherwise a plain scf."""
-    return "vc-relax-shape" if config.initial_vc_relax else "scf"
+    vc_relax (PLAN.md, phase B), otherwise a plain scf."""
+    return "vc-relax-shape" if config.vc_relax else "scf"
+
+
+# Phases whose calculations belong to the whole pass, not to one generation
+# of the geometry (they are not repeated when the verification raises a value)
+PASS_PHASES = ("cutoff", "kpoints")
+
+# Results of a calculation, copied from an identical one (add_calculation)
+RESULT_KEYS = ("energy", "pressure", "energy_total", "volume", "cell", "positions")
 
 
 def phase_calculations(state, phase):
-    """The calculations of a phase in the current pass, in order (sweep, then index)."""
-    current = state.get("pass", 1)
+    """The calculations of a phase in the current pass (and, after the k-points,
+    in the current generation), in order (sweep, then index). Used here, by
+    orchestrator._step / status_text and by results.py."""
+    current, generation = state.get("pass", 1), state.get("geometry", 1)
     calcs = [c for c in state["calculations"].values()
-             if c["phase"] == phase and c.get("pass", 1) == current]
+             if c["phase"] == phase and c.get("pass", 1) == current
+             and (phase in PASS_PHASES or c.get("generation", 1) == generation)]
     return sorted(calcs, key=lambda c: (c.get("sweep") or "", c["index"]))
 
 
@@ -158,26 +189,60 @@ def _relaxed(config, state, calc):
 
 # ------------------------------------------------------- adding calculations
 
+def signature(config, state, kind, ecutwfc, kpoints, volume_factor=1.0, structure=None):
+    """Hash of the pw.x input of a calculation (qe_input.pw_input), with a fixed
+    outdir and no restart: two calculations with the same signature have the
+    same cell, atoms, k-points, cutoff and settings, so the same result. The
+    name alone is not enough: a relax changes the positions, not the name.
+    Used by add_calculation."""
+    text = pw_input(config_for(config, state, structure), ecutwfc, tuple(kpoints), kind,
+                    volume_factor=volume_factor, outdir="OUTDIR")
+    return hashlib.sha1(text.encode()).hexdigest()
+
+
 def add_calculation(config, state, phase, index, kind, ecutwfc, kpoints, volume_factor=1.0,
                     structure=None, sweep=None):
-    """Add one calculation to be submitted. Its name (qe_input.calculation_name)
-    is computed with the structure it will use; the key in the state is
-    "<phase>/<name>", because the same name can appear in two phases."""
+    """Add one calculation. Its name (qe_input.calculation_name) is computed
+    with the structure it will use; the key in the state is "<phase>/<name>",
+    because the same name can appear in two phases ("p<n>/..." from pass 2).
+
+    If a calculation with the same signature has already ended well (in any
+    phase, pass or generation), the new one is born "done" with a copy of its
+    results and "reused" = the key of that one: nothing is submitted
+    (orchestrator._step then decides at once). Otherwise it is "pending".
+    Used by start, _add_convergence_point, _add_eos_sweep, _fit_or_extend,
+    _start_final."""
     name = calculation_name(config_for(config, state, structure), kind, ecutwfc, kpoints,
                             volume_factor)
     current = state.get("pass", 1)
     key = f"{phase}/{name}" if current == 1 else f"p{current}/{phase}/{name}"
-    state["calculations"][key] = {
+    sign = signature(config, state, kind, ecutwfc, kpoints, volume_factor, structure)
+    calc = {
         "phase": phase, "index": index, "name": name, "kind": kind, "ecutwfc": ecutwfc,
         "kpoints": list(kpoints), "volume_factor": volume_factor, "structure": structure,
         "sweep": sweep, "status": "pending", "restarts": 0, "job": None,
-        "energy": None, "pressure": None, "problems": [], "pass": current}
+        "energy": None, "pressure": None, "problems": [], "pass": current,
+        "generation": state.get("geometry", 1), "signature": sign, "reused": None}
+    # the source is always a calculation that pw.x really ran (never a copy)
+    source = next((k for k, c in state["calculations"].items()
+                   if c.get("signature") == sign and c["status"] == "done"
+                   and not c.get("reused") and k != key), None)
+    if source is not None:
+        done = state["calculations"][source]
+        calc.update({k: done.get(k) for k in RESULT_KEYS}, status="done", reused=source)
+        log.info("%s %s: same input as %s, result reused", phase, describe(calc), source)
+    state["calculations"][key] = calc
 
 
 def _sweep_key(state, ecutwfc, kpoints):
-    """Name of an E(V) sweep: "e70_k6x6x6", with "p2_" in front from the second pass."""
+    """Name of an E(V) sweep: "e70_k6x6x6", with "g2_" in front from the second
+    generation of the geometry and "p2_" from the second pass ("p2_g2_e70_...").
+    Two sweeps at the same values but from another relaxed structure must not
+    share a key: _start_round reuses a sweep by its key."""
     key = f"e{ecutwfc:g}_k{'x'.join(str(n) for n in kpoints)}"
-    current = state.get("pass", 1)
+    generation, current = state.get("geometry", 1), state.get("pass", 1)
+    if generation > 1:
+        key = f"g{generation}_{key}"
     return key if current == 1 else f"p{current}_{key}"
 
 
@@ -217,8 +282,13 @@ def start(config, state, phase):
     elif phase == "eos":
         ecutwfc, kpoints = current_parameters(state)
         key = _add_eos_sweep(config, state, phase, ecutwfc, kpoints, config.volume_factors)
-        state["main"] = {"ecutwfc": ecutwfc, "kpoints": list(kpoints), "sweep": key,
-                         "round": 0, "factors": None, "targets": None}
+        if state.get("main"):
+            # back here after the verification raised a value (new generation):
+            # keep the round and the raised values, the E(V) is the new main one
+            state["main"].update(sweep=key, factors=None, targets=None)
+        else:
+            state["main"] = {"ecutwfc": ecutwfc, "kpoints": list(kpoints), "sweep": key,
+                             "round": 0, "factors": None, "targets": None}
     elif phase == "verify":
         _start_round(config, state)
     elif phase == "final":
@@ -328,8 +398,8 @@ def _recheck(config, state, where, structure):
     log.info("recheck %s: volume %.2f %%, k-spacing %.2f %% from the cell of the convergence "
              "sweeps (> %g %%, %g %%): pass %d repeats the cutoff and k-point sweeps at the new "
              "cell", where, dv, dk, settings.volume_tol, settings.spacing_tol, new)
-    # a new pass: new start cell, nothing chosen or relaxed yet
-    state["pass"], state["start"] = new, key
+    # a new pass: new start cell, nothing chosen or relaxed yet, first generation
+    state["pass"], state["start"], state["geometry"] = new, key, 1
     state["chosen"] = {"ecutwfc": None, "kpoints": None}
     state["main"] = None
     for old in ("vc-relax", "relax", "final_start", "final"):
@@ -462,7 +532,10 @@ def _start_round(config, state):
 
 def _decide_round(config, state):
     """All sweeps of the round have ended: fit them (adding points if needed),
-    then compare V0 and B0 with those of the main sweep."""
+    then compare V0 and B0 with those of the main sweep. Passed: next phase.
+    Failed: raise the failing value(s) in state["main"]; with vc_relax / relax
+    go back to that phase (new generation), else start the next round here.
+    Too many rounds: a stop message."""
     main, settings = state["main"], config.verification
     for key in main["targets"].values():
         if state["eos"][key]["fit"] is None:
@@ -500,6 +573,18 @@ def _decide_round(config, state):
         main["kpoints"] = [n + config.kpoints.step for n in main["kpoints"]]
     log.info("verify: raising %s; new main values %s Ry, %s", " and ".join(failed),
              f"{main['ecutwfc']:g}", "x".join(str(n) for n in main["kpoints"]))
+    relaxing = [p for p in ("vc-relax", "relax") if p in phase_list(config)]
+    if relaxing:
+        # the relaxed structure was found with the old values: a new generation
+        # repeats the vc-relax / relax with the raised ones (from the start cell
+        # of the pass), then the E(V) and this check
+        state["geometry"] = state.get("geometry", 1) + 1
+        for old in relaxing:
+            state["structures"].pop(old, None)
+        log.info("verify: %s again with the raised values (generation %d)",
+                 " and ".join(relaxing), state["geometry"])
+        start(config, state, relaxing[0])
+        return None
     _start_round(config, state)
     return None
 
@@ -514,15 +599,15 @@ def main_fit(state):
 
 def _start_final(config, state):
     """One calculation at V0 with the accepted cutoff and grid (option "B"):
-    - initial_vc_relax: vc-relax-shape (volume fixed at V0, shape and atoms
+    - vc_relax: vc-relax-shape (volume fixed at V0, shape and atoms
       free), starting from the cell interpolated from the relaxed cells of the
       E(V) points (eos.shape_at_volume), with the positions of the point
       nearest to V0. Its result gives the lattice parameters at V0;
-    - only initial_relax: relax of the starting structure scaled to V0."""
+    - only relax: relax of the starting structure scaled to V0."""
     fit, calcs = main_fit(state)
     ecutwfc, kpoints = current_parameters(state)
     base = get_structure(config, state, base_key(state))
-    if config.initial_vc_relax:
+    if config.vc_relax:
         cell = shape_at_volume(base.bravais, [np.array(c["cell"]) for c in calcs], fit["v0"])
         nearest = min(calcs, key=lambda c: abs(c["volume"] - fit["v0"]))
         positions = tuple((label, tuple(x)) for label, x in nearest["positions"])

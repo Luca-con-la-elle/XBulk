@@ -1,19 +1,33 @@
-# XBulk test input: fcc gold written as a hexagonal cell with 3 atoms (ABC stacking),
-# as in Au_Interface/bulk_hex. Every option is explained in Au_fcc.yaml; here only
+# =============================================================================
+# XBulk example: fcc gold written as a HEXAGONAL cell with 3 atoms (ABC stacking
+# along [111]), as in Au_Interface/bulk_hex. Every option is explained in
+# ../input_template.yaml (same parts, same order); here only the values and
 # what is special about this case.
 #
-# Why this test: the hex cell cannot see the cubic symmetry, so XBulk does not know
-# that c/a is fixed. With initial_vc_relax the first vc-relax (cell_dofree = 'all')
-# must find c/a = sqrt(6) = 2.449 by itself (start from a wrong c to test it), the
-# E(V) points (vc-relax with cell_dofree = 'shape') must keep it, and the fit must
-# give the same a0 and B0 as the fcc cell (same V0 per atom).
+# Why this test: the hex cell cannot see the cubic symmetry, so XBulk does not
+# know that c/a is fixed. With vc_relax:
+#   - the first vc-relax (cell_dofree = 'all') must find c/a = sqrt(6) = 2.449
+#     by itself. Stronger test: start from a wrong c (e.g. c: 7.0);
+#   - the E(V) points (vc-relax, cell_dofree = 'shape') must keep c/a = sqrt(6),
+#     and give the same energy per atom as the fcc cell at the same volume per atom;
+#   - the fit must give the same V0 per atom and B0 as examples/Au_fcc.yaml.
+#
+#   python examples/write_test_input.py examples/Au_hex.yaml     (every .pwi, no SLURM)
+#   XBulk run examples/Au_hex.yaml [--dry-run]                   (the run on SLURM)
+# The run folder is examples/Au_hex/.
+# =============================================================================
+
+
+# #############################################################################
+#   PART 1. PHYSICS
+# #############################################################################
 
 prefix: Au_hex
 
 structure:
   bravais: hex
-  a: 2.94443                   # Angstrom (old input: celldm(1) = 5.56416 bohr)
-  c: 7.21234                   # Angstrom: c / a = sqrt(6), the ideal fcc value
+  a: 2.88500                   # Angstrom: 4.08 / sqrt(2), the fcc nearest-neighbour distance
+  c: 7.06677                   # Angstrom: a * sqrt(6) = 4.08 * sqrt(3), three (111) layers
   # The atoms in Angstrom, to show this option. Axes of the hex cell (lattice.py):
   # a1 = (a, 0, 0), a2 = (-a/2, a*sqrt(3)/2, 0), a3 = (0, 0, c). The A, B, C layers
   # are at crystal coordinates (0,0,0), (1/3,2/3,1/3), (2/3,1/3,2/3), that is:
@@ -21,31 +35,61 @@ structure:
   # XBulk converts them back to crystal coordinates (structure.build_atoms).
   positions_angstrom:
     - [Au, 0.000000, 0.000000, 0.000000]
-    - [Au, 0.000000, 1.699967, 2.404113]
-    - [Au, 1.472215, 0.849984, 4.808227]
+    - [Au, 0.000000, 1.665656, 2.355590]
+    - [Au, 1.442500, 0.832828, 4.711180]
 
-pseudo_dir: ../../pseudopots
-pseudos: {Au: Au.upf}
+pseudo_dir: ../../pseudopots             # relative to this file
+pseudos: {Au: Au.upf}                    # norm-conserving, fully relativistic
+
+# dual: not given -> 4 (Au.upf is norm-conserving)
+# spin: not given -> noncollinear (spin-orbit; Au.upf is fully relativistic).
+# No starting_magnetization: gold is not magnetic.
+
+# Smearing and vdW: XBulk's defaults (gauss, degauss 0.02 Ry, DFT-D3), see PART 4.
+
+
+# #############################################################################
+#   PART 2. COMPUTATION
+# #############################################################################
+
+# hex: the shape (c/a) is not fixed by symmetry -> vc_relax (template, "which one
+# to use"). The atoms are fixed by symmetry here, so no relax.
+vc_relax: true
+relax: false
 
 convergence:
-  ecutwfc: {start: 50, step: 10, nstep: 5}     # Ry
-  # hex: the first two numbers must be equal (XBulk checks)
+  ecutwfc: {start: 50, step: 10, nstep: 5}           # Ry, as Au_fcc.yaml
+  # hex: the first two numbers must be equal (XBulk checks). 16 16 6 gives
+  # about the same k-spacing along the three axes (|b1| / 16 ~ |b3| / 6).
   kpoints: {start: [16, 16, 6], step: 1, nstep: 8}
 
-cluster:                                   # leonardo GPU, as in Au_fcc.yaml
-  sbatch: {account: AIFAC_S07_172, partition: boost_usr_prod, time: "02:00:00", nodes: 1,
-           ntasks-per-node: 1, cpus-per-task: 8, gres: "gpu:1"}
-  setup: [export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK, module purge, module load profile/chem-phys,
-          module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas]
+# eos, tolerances, max_extra, verification, recheck: the defaults
+# (9 volumes, +-5 %; 1 meV/atom, 0.5 kbar; 10; on; on), as in Au_fcc.yaml.
+
+
+# #############################################################################
+#   PART 3. CLUSTER (leonardo GPU, QE 7.4.1), as Au_fcc.yaml
+# #############################################################################
+
+cluster:
+  sbatch:
+    account: AIFAC_S07_172
+    partition: boost_usr_prod
+    time: "02:00:00"
+    nodes: 1
+    ntasks-per-node: 1
+    cpus-per-task: 8
+    gres: "gpu:1"
+  setup:
+    - export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+    - export OMP_PLACES=cores
+    - export OMP_PROC_BIND=close
+    - module purge
+    - module load profile/chem-phys
+    - module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas
   pw_command: "mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1"
 
-# vc-relax ('all') after the k-points, then vc-relax ('shape') at each volume
-initial_vc_relax: true
 
-# collinear = nspin 2: it needs a starting magnetization
-spin: collinear
-starting_magnetization: {Au: 0.01}
-
-qe_overrides:
-  system: {smearing: mv, degauss: 0.015}
-  electrons: {conv_thr: 1e-9}
+# #############################################################################
+#   PART 4. qe_overrides: none, XBulk's defaults (listed in the template)
+# #############################################################################

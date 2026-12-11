@@ -13,6 +13,7 @@ Who uses this module:
 - qe_input.pw_input calls check_grid, so no input is written with a bad grid
 - structure.crystal_symmetries starts from lattice_symmetries
 - examples/write_test_input.py calls check_sweep and spacings; orchestrator.advance
+  calls check_sweep; phases.geometry_change calls spacings (the recheck)
 """
 
 import itertools
@@ -129,7 +130,8 @@ def spacings(cell, grid):
 
     check_grid cannot see a grid that is symmetric but too coarse along one axis.
     These three numbers help the user: they should be similar.
-    Printed by examples/write_test_input.py.
+    Printed by examples/write_test_input.py; compared before and after a
+    change of the cell by phases.geometry_change (the recheck).
     """
     # axis=1: length of each row, i.e. of each reciprocal vector
     return np.linalg.norm(reciprocal_vectors(cell), axis=1) / np.array(grid)

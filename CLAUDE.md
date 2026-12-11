@@ -33,9 +33,13 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
   PDF, written when the run ends or stops; `XBulk results` redraws them), `verification` section in config.
   The whole sequence is tested on the fake cluster (`tests/conftest.py`: a fake pw.x reads the .pwi and
   follows a Birch-Murnaghan model).
-- Recheck written, not committed (2026-12-09): after the vc-relax and on V0, volume or k-spacing changed
+- Recheck committed (9f05df2) and pushed (2026-12-09): after the vc-relax and on V0, volume or k-spacing changed
   > 5 % -> a new pass from the cutoff sweep at the new cell (`phases._recheck`, `recheck` section).
   Next: the first run on leonardo, up to "done" (PLAN.md section 9).
+- 2026-12-10, not committed: identical inputs computed once (`phases.signature`); a raise of the verification
+  repeats vc-relax / relax and E(V) (generations); `<run>/input.yaml` + `cli.resolve` (commands accept the run
+  folder); keys `relax` / `vc_relax`; `input_template.yaml` moved to the root and rewritten in four parts;
+  `README.md`; examples rewritten. 508 tests pass.
 - VSCode once undid PLAN.md to an old version (an "undo" on an open tab). If PLAN.md looks
   old (e.g. lattice names like cF or the package called qe_eos), stop and tell the user.
 
@@ -60,17 +64,20 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - pw.x defaults = the user's hand-written inputs (`qe_input.DEFAULTS`, `RELAX_DEFAULTS`; list in PLAN.md, section 7).
 - Calculation names: `<prefix>_ecut_<ecut>_<cell>_k_<grid>[_relax|_vc-relax|_vc-relax-shape]` (`qe_input.calculation_name`).
 - Sequence (`phases.phase_list`): cutoff → k-points → [vc-relax 'all'] → [relax] → E(V) → fit → [verification]
-  → [final at V₀: vc-relax-shape if `initial_vc_relax`, else relax if `initial_relax`] (PLAN.md, section 2).
-  E(V) points: `vc-relax-shape` if `initial_vc_relax`, else `scf`; volumes by isotropic scaling of the primitive
+  → [final at V₀: vc-relax-shape if `vc_relax`, else relax if `relax`] (PLAN.md, section 2).
+  E(V) points: `vc-relax-shape` if `vc_relax`, else `scf`; volumes by isotropic scaling of the primitive
   vectors; V₀ outside → points added on that side; geometry moved > 5 % after the vc-relax or at V₀ →
-  new pass from the cutoff sweep. Results in `<run>/results/`.
+  new pass from the cutoff sweep; a raise of the verification repeats vc-relax / relax and E(V) (new
+  generation). A calculation with the same pw.x input as one already done is not run again (signature).
+  Results in `<run>/results/`.
 
 ## Cluster
-- leonardo (CINECA), GPU partition `boost_usr_prod`, QE 7.4.1; values in `examples/input_template.yaml`.
+- leonardo (CINECA), GPU partition `boost_usr_prod`, QE 7.4.1; values in `input_template.yaml`.
 - SLURM. Never run pw.x or any heavy computation on the login node.
 - The commands (`XBulk run / status / log / stop`) must finish quickly; no long polling loops.
 - Each phase is one job array; each task runs `XBulk advance` after pw.x, and the last one moves the run
-  forward (no extra job). State in `<run>/state.json`, log in `<run>/xbulk.log`, lock `<run>/lock`.
+  forward (no extra job). State in `<run>/state.json`, log in `<run>/xbulk.log`, lock `<run>/lock`,
+  copy of the YAML in `<run>/input.yaml` (the jobs run `XBulk advance <run folder>`).
 
 ## Commands
 - Install (once per machine): `./install.sh [python]`: venv, `pip install -e ".[dev]"`, command `XBulk` in
@@ -78,8 +85,9 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - Tests: `pytest` (from the XBulk folder)
 - Example inputs: `python examples/write_test_input.py file.yaml` (whole sequence in `<prefix>_inputs/`; `--help`)
 - Read outputs: `python examples/read_test_output.py run.pwo [...]` (`--short`, `--calculation`)
-- New input: copy `examples/input_template.yaml`
+- New input: copy `input_template.yaml` (root; filled examples in `examples/`). User docs: `README.md`
 - pw.x database: edit `XBulk/data/pw_input.yaml` (format in its header), then run `pytest`
 - Plot layout: `STYLE` in `XBulk/plotting.py`, then `XBulk results file.yaml`
 - Runs: `XBulk run file.yaml [--dry-run]`, `XBulk status [file.yaml]`, `XBulk log file.yaml [-n N]`,
-  `XBulk stop file.yaml` (also `python -m XBulk ...`). --dry-run is an optional check (new run only).
+  `XBulk stop file.yaml` (also `python -m XBulk ...`; every command also takes the run folder).
+  --dry-run is an optional check (new run only).

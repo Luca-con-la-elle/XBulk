@@ -15,6 +15,8 @@ same function by hand (from_job=False): it starts a run, resumes a stopped
 one, and asks SLURM about tasks that died without a marker.
 
 Files of a run, in config.run_folder (<run_dir>/<prefix>/):
+    input.yaml          a copy of the user's YAML, refreshed by every "XBulk run"
+                        on it; the jobs read this one (cli.resolve)
     state.json          everything decided so far (written atomically)
     xbulk.log           what every command did (cli.py sets up the logging)
     1_cutoff/, 2_kpoints/, ...  one folder per phase (phases.phase_folder):
@@ -53,7 +55,8 @@ log = logging.getLogger("XBulk")
 
 STATE_FILE = "state.json"
 LOG_FILE = "xbulk.log"
-STATE_VERSION = 2
+INPUT_FILE = "input.yaml"     # copy of the user's YAML in the run folder
+STATE_VERSION = 3
 
 # Lock: how long to wait for another XBulk working on the same run, and after
 # how long a lock is considered left behind by a process that died (an
@@ -141,13 +144,16 @@ def load_state(folder):
     if not path.exists():
         return None
     state = json.loads(path.read_text())
-    # entries added in version 2 (E(V) phases): a run started before has none
+    # entries added in version 2 (E(V) phases) and 3 (generations, reuse,
+    # copy of the input): a run started before has none
     for key, empty in (("structures", {}), ("eos", {}), ("main", None), ("verification", []),
-                       ("pass", 1), ("start", None), ("rechecks", [])):
+                       ("pass", 1), ("start", None), ("rechecks", []), ("geometry", 1),
+                       ("source_dir", None)):
         state.setdefault(key, empty)
     for calc in state["calculations"].values():
         for key, empty in (("volume_factor", 1.0), ("structure", None), ("sweep", None),
-                           ("pass", 1)):
+                           ("pass", 1), ("generation", 1), ("signature", None),
+                           ("reused", None)):
             calc.setdefault(key, empty)
     return state
 
@@ -162,12 +168,30 @@ def save_state(folder, state):
 
 
 def _new_state(config):
-    """The state of a new run (its first phase is added by phases.start)."""
+    """The state of a new run (its first phase is added by phases.start).
+    yaml, source_dir: the user's YAML and its folder, from which the relative
+    paths of the copy input.yaml start (cli.resolve)."""
     return {"version": STATE_VERSION, "prefix": config.prefix, "yaml": str(config.source),
-            "fingerprint": config.fingerprint, "created": now(), "phase": None,
+            "source_dir": str(Path(config.source).parent), "fingerprint": config.fingerprint,
+            "created": now(), "phase": None,
             "stop_reason": None, "chosen": {"ecutwfc": None, "kpoints": None},
             "jobs": [], "calculations": {}, "structures": {}, "eos": {}, "main": None,
-            "verification": [], "pass": 1, "start": None, "rechecks": []}
+            "verification": [], "pass": 1, "start": None, "rechecks": [], "geometry": 1}
+
+
+def is_copy(config):
+    """True if this Config was read from the copy <run folder>/input.yaml."""
+    return Path(config.source) == config.run_folder / INPUT_FILE
+
+
+def copy_input(config):
+    """Copy the user's YAML to <run folder>/input.yaml, as it is (comments
+    included, so the fingerprint is the same). Done by advance on a new run and
+    on every "XBulk run" of the user's YAML: changes of the operational entries
+    (cluster, max_restarts, ...) reach the jobs, which read the copy. Nothing
+    to do when the Config was read from the copy itself."""
+    if not is_copy(config):
+        shutil.copyfile(config.source, config.run_folder / INPUT_FILE)
 
 
 # ------------------------------------------------------------- the main step
@@ -175,7 +199,9 @@ def _new_state(config):
 def advance(config, *, from_job=False, dry_run=False, run=subprocess.run, lock_wait=LOCK_WAIT):
     """Move the run forward as far as possible now, and return a one-line summary.
 
-    config:   from config.load_config
+    config:   from config.load_config (through cli.resolve): the user's YAML, or
+              the copy input.yaml of the run folder. A new run, and every
+              "XBulk run" of the user's YAML, copies it there (copy_input).
     from_job: True when called by a task at the end of its job ("XBulk advance"):
               then it does nothing until every task of the phase has its
               marker, and never resumes a stopped run.
@@ -195,6 +221,7 @@ def advance(config, *, from_job=False, dry_run=False, run=subprocess.run, lock_w
             # every grid of the sweep, before anything runs (kpoints.check_sweep)
             check_sweep(build_atoms(config.structure).cell.array, config.kpoints)
             state = _new_state(config)
+            copy_input(config)
             log.info("new run %s in %s (phases: %s)", config.prefix, folder,
                      ", ".join(phases.phase_list(config)))
             phases.start(config, state, "cutoff")
@@ -208,7 +235,9 @@ def advance(config, *, from_job=False, dry_run=False, run=subprocess.run, lock_w
                 f"{config.source.name} has changed since this run started ({state['created']}): "
                 "results with different settings must not be mixed. Undo the change, or set a "
                 "new prefix for a new run. (cluster, run_dir, scratch_dir, max_restarts, "
-                "keep_tmp, max_extra and verification may change.)")
+                "keep_tmp, max_extra, verification and recheck may change.)")
+        elif not from_job:
+            copy_input(config)
 
         if state["stop_reason"]:
             if from_job:
@@ -379,9 +408,10 @@ def _submit(config, state, calcs, run, dry_run=False):
         _marker(config, calc).unlink(missing_ok=True)
     number = len(state["jobs"]) + 1
     script = jobs / f"{number:03d}_{phase}.sh"
+    # the jobs call "XBulk advance <run folder>": cli.resolve reads input.yaml there
     script.write_text(job_script(
         config.cluster, job_name=f"{config.prefix}_{phase}", workdir=workdir,
-        names=[c["name"] for c in calcs], config_path=config.source, log_dir=jobs))
+        names=[c["name"] for c in calcs], config_path=config.run_folder, log_dir=jobs))
     if dry_run:
         return f"dry run: {len(calcs)} inputs in {workdir}, job script {script}"
     job_id = submit_job(script, len(calcs), run)
@@ -491,7 +521,8 @@ def status_text(config, run=subprocess.run, log_lines=10):
                   f"  {'value':<28} {'status':<10} {'slurm':<11} {'dE meV/at':>10} "
                   f"{'P kbar':>9} {'restarts':>8}"]
         for c in calcs:
-            slurm = live.get(c["job"], "") if c["status"] == "submitted" else ""
+            slurm = live.get(c["job"], "") if c["status"] == "submitted" else \
+                "reused" if c.get("reused") else ""
             de = f"{(c['energy'] - reference) * 1000:10.3f}" if c["energy"] is not None \
                 and reference is not None else " " * 10
             p = f"{c['pressure']:9.2f}" if c["pressure"] is not None else " " * 9
@@ -520,11 +551,16 @@ def registered_runs():
 
 
 def register(config):
-    """Add this run to the registry, so that "XBulk status" lists it."""
+    """Add this run to the registry, so that "XBulk status" lists it, with the
+    user's YAML (state.json's "yaml" when the Config was read from the copy)."""
     runs = registered_runs()
-    if runs.get(str(config.run_folder)) == str(config.source):
+    source = str(config.source)
+    if is_copy(config):
+        state = load_state(config.run_folder)
+        source = state["yaml"] if state else source
+    if runs.get(str(config.run_folder)) == source:
         return
-    runs[str(config.run_folder)] = str(config.source)
+    runs[str(config.run_folder)] = source
     path = registry_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")

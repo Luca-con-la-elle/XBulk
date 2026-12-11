@@ -21,8 +21,8 @@ def make_config(positions, magnetization, structure=None, spin="collinear", pref
         structure=structure, prefix=prefix, spin=spin, pseudo_dir=Path("/pp"),
         pseudos={"Ni": "Ni.upf", "Au": "Au.upf"}, ecutwfc=CutoffSweep(50, 10, 1),
         kpoints=KpointSweep((8, 8, 4), 1, 1), cluster=Cluster(), dual=4.0, energy_tol=1.0,
-        pressure_tol=0.5, eos_points=9, volume_range=0.05, initial_relax=False,
-        initial_vc_relax=False, max_extra=10, starting_magnetization=magnetization,
+        pressure_tol=0.5, eos_points=9, volume_range=0.05, relax=False,
+        vc_relax=False, max_extra=10, starting_magnetization=magnetization,
         qe_overrides={})
 
 
