@@ -281,6 +281,14 @@ def cluster_with(**changes):
     return lambda d: d.update(cluster=data)
 
 
+def with_max_seconds(seconds, **changes):
+    """cluster_with(**changes), plus max_seconds in qe_overrides.control."""
+    def change(d):
+        cluster_with(**changes)(d)
+        d["qe_overrides"] = {"control": {"max_seconds": seconds}}
+    return change
+
+
 @pytest.mark.parametrize("change, message", [
     (cluster_with(sbatch_time=7200), "between quotes"),           # 02:00:00 without quotes
     (cluster_with(sbatch_time="2 hours"), "not a SLURM time"),
@@ -311,10 +319,13 @@ def cluster_with(**changes):
     (cluster_with(modules=["qe"]), "format has changed"),          # old flat key
     (cluster_with(python_setup=["source x"]), "unknown or not allowed"),   # python is implicit
     (lambda d: d.update(cluster={"walltime": "01:00:00"}), "walltime -> sbatch.time"),
-    # max_seconds (default 6300 s) must leave 300 s before the time limit
-    (cluster_with(sbatch_time="01:49:00"), "max_seconds = 6300 s must be at most"),
-    (cluster_with(sbatch_by_kind={"vc-relax": {"time": "01:00:00"}}),
+    # the user's max_seconds must leave 300 s before the time limit of every kind
+    (with_max_seconds(6300, sbatch_time="01:49:00"), "max_seconds = 6300 s must be at most"),
+    (with_max_seconds(6300, sbatch_by_kind={"vc-relax": {"time": "01:00:00"}}),
      "max_seconds = 6300 s must be at most the time of the vc-relax jobs"),
+    # without it, XBulk needs 900 + 60 s to derive one
+    (cluster_with(sbatch_by_kind={"relax": {"time": "15"}}),
+     "the time of the relax jobs \\(900 s\\) is too short"),
 ])
 def test_cluster_mistakes(load, change, message):
     with pytest.raises(ConfigError, match=message):
@@ -322,13 +333,12 @@ def test_cluster_mistakes(load, change, message):
 
 
 def test_max_seconds_fits_time(load):
-    # 1:49:00 = 6540 s leaves 6240 s: too short for the default 6300 s, fine
-    # with 6000 s; 1:50:00 = 6600 s is exactly enough for 6300 s
-    def change(d):
-        cluster_with(sbatch_time="01:49:00")(d)
-        d["qe_overrides"] = {"control": {"max_seconds": 6000}}
-    assert load(change).cluster.time_seconds() == 6540
-    assert load(cluster_with(sbatch_time="01:50:00")).cluster.time_seconds() == 6600
+    # the user's max_seconds: 1:49:00 = 6540 s leaves 6240 s, enough for 6000 s;
+    # 1:50:00 = 6600 s is exactly enough for 6300 s
+    assert load(with_max_seconds(6000, sbatch_time="01:49:00")).cluster.time_seconds() == 6540
+    assert load(with_max_seconds(6300, sbatch_time="01:50:00")).cluster.time_seconds() == 6600
+    # without it, XBulk derives time - 900 s, which always fits (16 min: 60 s)
+    assert load(cluster_with(sbatch_time="16")).cluster.time_seconds() == 960
 
 
 # ------------------------------------------------------------ verification

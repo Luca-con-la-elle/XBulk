@@ -49,13 +49,25 @@ CALCULATIONS = tuple(PW_CALCULATION)
 # files, which together may take a few minutes for a large system.
 TIME_MARGIN = 300
 
+# Seconds between the SLURM time limit of a kind and the max_seconds XBulk
+# writes when the user does not give one (_settings): 2 hours -> 6300 s, the
+# value of the user's hand-written inputs. More than TIME_MARGIN, so that a
+# large system has time to stop and write its files.
+MAX_SECONDS_MARGIN = 900
+
+# Shortest max_seconds XBulk derives (s): a shorter time limit is refused
+# (_settings), unless the user gives max_seconds (e.g. 60 to test the restarts).
+MIN_MAX_SECONDS = 60
+
 # Settings used in EVERY calculation when the user says nothing.
 # config.qe_overrides can change any of them (see _settings).
 # - control: tstress and tprnfor print pressure and forces: parser.py needs the
 #   pressure (PwOutput.problems flags it if missing). disk_io = 'low' saves the
 #   wavefunctions only at the end of the run. max_seconds (s) makes pw.x stop
-#   cleanly before the SLURM walltime kills it: keep it below the walltime of
-#   the cluster section (parser.py flags the time limit as a problem).
+#   cleanly before the SLURM walltime kills it (parser.py flags the time limit,
+#   orchestrator.py restarts the run). 6300 s is used only without a time
+#   limit in the cluster section: with one, _settings writes time - 900 s for
+#   each kind (MAX_SECONDS_MARGIN).
 # - system: smearing for metals (degauss in Ry; changing it means repeating the
 #   k-point sweep, PLAN.md section 2) and the D3 van der Waals correction with
 #   Becke-Johnson damping (dftd3_version = 4) and the three-body term. A crystal
@@ -102,8 +114,10 @@ def _settings(config, ecutwfc, calculation, prefix, outdir="./tmp", restart=Fals
              restart_mode = 'restart', so pw.x goes on from its files in outdir
 
     Later steps win: DEFAULTS, then RELAX_DEFAULTS of this calculation (if
-    any), then the user's overrides, then XBulk's own keys (which
-    config._overrides has already forbidden to the user).
+    any), then max_seconds from the time limit of this kind of jobs (time -
+    MAX_SECONDS_MARGIN; Cluster.time_seconds, if given), then the user's
+    overrides, then XBulk's own keys (which config._overrides has already
+    forbidden to the user).
     The result is checked against the pw.x database (pw_keys.check_settings):
     every entry, and the relations between keys, which may involve a key of
     the user and one of XBulk (e.g. ion_dynamics and cell_dynamics). A problem
@@ -115,6 +129,19 @@ def _settings(config, ecutwfc, calculation, prefix, outdir="./tmp", restart=Fals
     # .get(..., {}) gives nothing to add for scf
     for namelist, values in RELAX_DEFAULTS.get(pw_calculation, {}).items():
         settings[namelist].update(values)
+    # pw.x stops MAX_SECONDS_MARGIN s before SLURM would kill the job, so that
+    # the orchestrator can restart it; each kind has its own time limit
+    # (cluster.sbatch_by_kind). The user's max_seconds, if any, wins below.
+    limit = config.cluster.time_seconds(calculation)
+    user = "max_seconds" in config.qe_overrides.get("control", {})
+    if limit is not None and not user:
+        if limit - MAX_SECONDS_MARGIN < MIN_MAX_SECONDS:
+            raise ConfigError(
+                f"the time of the {calculation} jobs ({limit} s) is too short: XBulk keeps "
+                f"{MAX_SECONDS_MARGIN} s for pw.x to stop and write its files (max_seconds). "
+                f"Give at least {MAX_SECONDS_MARGIN + MIN_MAX_SECONDS} s, or set max_seconds "
+                "in qe_overrides.control")
+        settings["control"]["max_seconds"] = limit - MAX_SECONDS_MARGIN
     for namelist, values in config.qe_overrides.items():
         settings[namelist].update(values)
     settings["control"].update(calculation=pw_calculation, prefix=prefix, outdir=str(outdir),
@@ -141,8 +168,8 @@ def check_config(config):
     Called by config.load_config. The cutoff is the first of the sweep: no
     relation depends on its value (ecutrho / ecutwfc = dual is the same for all).
 
-    Also checks max_seconds against the time limit of the SLURM jobs of each
-    kind (cluster.sbatch.time, or the one of cluster.sbatch_by_kind, if
+    Also checks max_seconds (the user's: the one XBulk derives always fits)
+    against the time limit of the SLURM jobs of each kind (cluster.sbatch.time, or the one of cluster.sbatch_by_kind, if
     given: Cluster.time_seconds): pw.x must stop by itself, and write its
     restart files, before SLURM kills the job; otherwise the orchestrator
     cannot restart it (PLAN.md, section 1). TIME_MARGIN seconds are kept free.

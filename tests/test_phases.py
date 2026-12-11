@@ -303,3 +303,17 @@ def test_signature_sees_the_positions(make_yaml, config_of):
             signature(config, state, "scf", 70, (6, 6, 6), structure="moved"))
     assert (signature(config, state, "scf", 70, (6, 6, 6)) ==
             signature(config, state, "scf", 70, [6, 6, 6]))
+
+
+def test_signature_ignores_max_seconds(config_of, make_yaml):
+    """A longer time limit (an operational change during a run) changes
+    max_seconds in the inputs, but not the signature: done calculations are
+    still reused."""
+    from dataclasses import replace
+    from XBulk.config import Cluster
+    from XBulk.phases import signature
+    config = config_of(make_yaml())
+    longer = replace(config, cluster=Cluster(sbatch={"time": "10:00:00"},
+                                             pw_command=config.cluster.pw_command))
+    args = ({}, "scf", 50, (6, 6, 6))
+    assert signature(config, *args) == signature(longer, *args)

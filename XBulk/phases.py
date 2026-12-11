@@ -60,6 +60,7 @@ State entries used here (besides "calculations", "phase", "chosen"):
 
 import hashlib
 import logging
+import re
 from dataclasses import replace
 
 import numpy as np
@@ -192,11 +193,15 @@ def _relaxed(config, state, calc):
 def signature(config, state, kind, ecutwfc, kpoints, volume_factor=1.0, structure=None):
     """Hash of the pw.x input of a calculation (qe_input.pw_input), with a fixed
     outdir and no restart: two calculations with the same signature have the
-    same cell, atoms, k-points, cutoff and settings, so the same result. The
+    same cell, atoms, k-points, cutoff and settings, so the same result
+    (max_seconds is left out: it only says when pw.x stops). The
     name alone is not enough: a relax changes the positions, not the name.
     Used by add_calculation."""
     text = pw_input(config_for(config, state, structure), ecutwfc, tuple(kpoints), kind,
                     volume_factor=volume_factor, outdir="OUTDIR")
+    # max_seconds follows the time limit of the cluster section, which may
+    # change during a run: it does not change the result, so it is left out
+    text = re.sub(r"^\s*max_seconds\s*=.*\n", "", text, flags=re.M)
     return hashlib.sha1(text.encode()).hexdigest()
 
 

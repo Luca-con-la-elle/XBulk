@@ -248,3 +248,33 @@ def test_prefix_in_input_is_the_name():
     config = make_config(HCP, {"Ni": 0.5})
     text = pw_input(config, 50, (8, 8, 4), "relax")
     assert f"prefix           = '{calculation_name(config, 'relax', 50, (8, 8, 4))}'" in text
+
+
+# ---------------------------------------------------- max_seconds from the time
+
+# Each kind gets time - 900 s (qe_input.MAX_SECONDS_MARGIN) of its own jobs:
+# cluster.sbatch, or cluster.sbatch_by_kind for that kind
+TIMES = Cluster(sbatch={"time": "02:00:00"},
+                by_kind={"vc-relax": {"time": "06:00:00"}, "relax": {"time": "1-00:00:00"}})
+
+
+@pytest.mark.parametrize("kind, seconds", [
+    ("scf", 6300), ("vc-relax-shape", 6300), ("vc-relax", 20700), ("relax", 85500)])
+def test_max_seconds_from_time(kind, seconds):
+    config = replace(make_config(HCP, {"Ni": 0.5}), cluster=TIMES)
+    assert f"max_seconds      = {seconds}\n" in pw_input(config, 50, (8, 8, 4), kind)
+
+
+def test_max_seconds_of_the_user_wins():
+    config = replace(make_config(HCP, {"Ni": 0.5}), cluster=TIMES,
+                     qe_overrides={"control": {"max_seconds": 3000}})
+    for kind in ("scf", "vc-relax"):
+        assert "max_seconds      = 3000\n" in pw_input(config, 50, (8, 8, 4), kind)
+
+
+def test_max_seconds_without_time():
+    """No time limit (e.g. write_test_input.py on a YAML without cluster):
+    the 6300 s of DEFAULTS."""
+    assert DEFAULTS["control"]["max_seconds"] == 6300
+    assert "max_seconds      = 6300\n" in pw_input(make_config(HCP, {"Ni": 0.5}), 50,
+                                                     (8, 8, 4), "relax")
