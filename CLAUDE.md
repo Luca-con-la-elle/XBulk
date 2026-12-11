@@ -36,10 +36,14 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - Recheck committed (9f05df2) and pushed (2026-12-09): after the vc-relax and on V0, volume or k-spacing changed
   > 5 % -> a new pass from the cutoff sweep at the new cell (`phases._recheck`, `recheck` section).
   Next: the first run on leonardo, up to "done" (PLAN.md section 9).
-- 2026-12-10, not committed: identical inputs computed once (`phases.signature`); a raise of the verification
+- 2026-12-10, committed (c7a140f): identical inputs computed once (`phases.signature`); a raise of the verification
   repeats vc-relax / relax and E(V) (generations); `<run>/input.yaml` + `cli.resolve` (commands accept the run
   folder); keys `relax` / `vc_relax`; `input_template.yaml` moved to the root and rewritten in four parts;
-  `README.md`; examples rewritten. 508 tests pass.
+  `README.md`; examples rewritten.
+- 2026-12-11, SLURM options (steps 1-5 committed, step 6 = docs/examples to commit): `rules.py` (relation
+  engine shared by pw_keys and sbatch_keys), `sbatch_keys.py` + `data/sbatch_options.yaml` (every sbatch
+  option of Slurm 26.11, reserved ones, relations, `check_launch` against pw_command), `cluster.sbatch_by_kind`,
+  `max_seconds` = time of the kind - 900 s, job scripts in `write_test_input.py`. 694 tests pass.
 - VSCode once undid PLAN.md to an old version (an "undo" on an open tab). If PLAN.md looks
   old (e.g. lattice names like cF or the package called qe_eos), stop and tell the user.
 
@@ -60,6 +64,10 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
   Atoms are free in every relax / vc-relax; in an scf E(V) sweep they keep their crystal coordinates.
 - pw.x settings are checked against `XBulk/data/pw_input.yaml` (`pw_keys.py`): name, type, values, ranges,
   relations between keys. The database is maintained by hand: each value/range/relation says its source.
+- sbatch options are checked the same way against `XBulk/data/sbatch_options.yaml` (`sbatch_keys.py`, man page
+  of Slurm 26.11), plus their agreement with `pw_command` (`check_launch`); relations of both databases are
+  evaluated by `rules.py`. `cluster.sbatch_by_kind` changes options per kind (scf, relax, vc-relax,
+  vc-relax-shape); pw.x's `max_seconds` = time of the kind - 900 s unless set in `qe_overrides`.
 - `starting_magnetization` is always set by the user; `spin: none | collinear | noncollinear` (noncollinear = with spin-orbit; the default).
 - pw.x defaults = the user's hand-written inputs (`qe_input.DEFAULTS`, `RELAX_DEFAULTS`; list in PLAN.md, section 7).
 - Calculation names: `<prefix>_ecut_<ecut>_<cell>_k_<grid>[_relax|_vc-relax|_vc-relax-shape]` (`qe_input.calculation_name`).
@@ -83,10 +91,12 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - Install (once per machine): `./install.sh [python]`: venv, `pip install -e ".[dev]"`, command `XBulk` in
   `~/.local/bin` (no activation needed). By hand: `python -m venv .venv`, `.venv/bin/pip install -e ".[dev]"`.
 - Tests: `pytest` (from the XBulk folder)
-- Example inputs: `python examples/write_test_input.py file.yaml` (whole sequence in `<prefix>_inputs/`; `--help`)
+- Example inputs: `python examples/write_test_input.py file.yaml` (whole sequence in `<prefix>_inputs/`, job
+  scripts in `<prefix>_inputs/jobs/`; `--help`)
 - Read outputs: `python examples/read_test_output.py run.pwo [...]` (`--short`, `--calculation`)
 - New input: copy `input_template.yaml` (root; filled examples in `examples/`). User docs: `README.md`
-- pw.x database: edit `XBulk/data/pw_input.yaml` (format in its header), then run `pytest`
+- pw.x / sbatch databases: edit `XBulk/data/pw_input.yaml` or `sbatch_options.yaml` (format in their headers),
+  then run `pytest` (a new sbatch option also needs its line in `input_template.yaml`, PART 3)
 - Plot layout: `STYLE` in `XBulk/plotting.py`, then `XBulk results file.yaml`
 - Runs: `XBulk run file.yaml [--dry-run]`, `XBulk status [file.yaml]`, `XBulk log file.yaml [-n N]`,
   `XBulk stop file.yaml` (also `python -m XBulk ...`; every command also takes the run folder).

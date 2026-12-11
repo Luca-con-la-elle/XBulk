@@ -44,6 +44,21 @@ All DFT calculations run on a SLURM cluster.
   every command accepts the YAML, the run folder or its `input.yaml` (`cli.resolve`: relative paths of the
   copy start from the user's folder, `state.json` → `source_dir`; a moved folder is refused).
 - `sbatch` must work from the compute nodes (to be checked on leonardo).
+- **SLURM options** (decision of 2026-12-11; `sbatch_keys.py`, `data/sbatch_options.yaml`): every option of
+  `sbatch` (man page of Slurm 26.11) can be given in `cluster.sbatch`, and is checked when the YAML is read,
+  like the pw.x keys (section 5): name (typos with a hint, short forms refused), type and value (time,
+  memory, node ranges, gres, lists of values, flags: `exclusive: true` → `#SBATCH --exclusive`), and 27
+  relations from the man page (e.g. `mem` / `mem-per-cpu` / `mem-per-gpu` exclusive; `hint` refused with
+  the options that would silently override it; `time-min ≤ time`). 22 options are reserved, each with the
+  reason: those XBulk writes (`job-name`, `output`, `error`, `array`, `parsable`) and those that would break
+  the jobs (`dependency`, `hold`, `wait`, `quiet`, `clusters`, ...). The relation engine (`rules.py`) is
+  shared with `pw_keys.py`.
+  - **Per kind of calculation**: `cluster.sbatch_by_kind` (`scf`, `relax`, `vc-relax`, `vc-relax-shape`)
+    replaces single options for the jobs of one kind (e.g. more time for a vc-relax); each job array has
+    one kind (`orchestrator._submit` checks it) and gets `Cluster.options(kind)`.
+  - **Agreement with pw.x** (`sbatch_keys.check_launch`, per kind, only numbers written as such):
+    `-np` / `-n` = tasks of the job; `-ni`, `-nk`, `-nb` divide the processes; `-nd` a square;
+    `OMP_NUM_THREADS` and `PE=` = `cpus-per-task`; tasks per node ≥ GPUs per node.
 - Code is developed locally, pushed to a private git remote, and pulled on the cluster (`git pull`).
 
 ---
@@ -336,6 +351,11 @@ essential parameters → cell → `Atoms` → `ase.io.espresso.write_espresso_in
   key) and nothing is submitted. The name alone is not enough: a relax changes the positions, not the name.
   Cases: the k-point sweep at the middle grid (= the cutoff sweep at the chosen cutoff), the scf E(V) point
   at V × 1 (= the k-point sweep at the chosen grid), the verification points at V × 1.
+- **`max_seconds` follows the time limit** (decision of 2026-12-11, `qe_input._settings`): without a
+  `max_seconds` in `qe_overrides`, each kind gets `time(kind) − 900 s` (`MAX_SECONDS_MARGIN`; 2 h → 6300 s, the
+  value of the user's inputs); without a time, 6300 s. A user's value is used for every kind and must be
+  ≤ `time(kind) − 300 s` (`TIME_MARGIN`, `check_config`). `max_seconds` is left out of the signature: a longer
+  time during a run does not prevent reuse.
 - **ASE problem (checked with 3.29):** ASE silently replaces `starting_magnetization` with 0.0.
   `qe_input.py` must write the user's value into the generated text, and a test must check it.
 
@@ -355,8 +375,11 @@ XBulk/
 │   ├── kpoints.py       # symmetry check of the grids, k-spacing
 │   ├── qe_input.py      # thin layer over ASE that writes the pw.x input (scf, relax, vc-relax, vc-relax-shape)
 │   ├── pw_keys.py       # checks pw.x settings against data/pw_input.yaml (entries and relations)
+│   ├── sbatch_keys.py   # checks sbatch options against data/sbatch_options.yaml, and against pw_command
+│   ├── rules.py         # relation engine (when/then) shared by pw_keys.py and sbatch_keys.py
 │   ├── data/
-│   │   └── pw_input.yaml  # pw.x database: keys, types, defaults, values, ranges, relations (QE 7.5)
+│   │   ├── pw_input.yaml       # pw.x database: keys, types, defaults, values, ranges, relations (QE 7.5)
+│   │   └── sbatch_options.yaml # sbatch database: options, types, syntax, reserved, relations (Slurm 26.11)
 │   ├── slurm.py         # job-array script, sbatch, sacct, scancel
 │   ├── orchestrator.py  # state.json, lock, inputs, submission, outputs, restarts, status, registry
 │   ├── phases.py        # the phases: which calculations, what to decide (convergence, fit, verify, final)
@@ -371,7 +394,8 @@ XBulk/
 ├── examples/
 │   ├── Au_fcc.yaml          # filled example: fcc gold, scf E(V)
 │   ├── Au_hex.yaml          # filled example: fcc gold as a hex cell with 3 atoms, vc_relax
-│   ├── write_test_input.py  # any YAML → the whole sequence of .pwi files, one folder per step
+│   ├── write_test_input.py  # any YAML → the whole sequence of .pwi files, one folder per step,
+│   │                        #   and the job script of each step (jobs/)
 │   └── read_test_output.py  # any .pwo → what the parser reads (options: --help)
 ├── input_template.yaml  # every option explained, in four parts (physics, computation, cluster,
 │                        #   qe_overrides with all defaults), empty: copy and fill in
@@ -417,6 +441,7 @@ cluster:                       # leonardo GPU (values of input_template.yaml)
   setup: [module purge, module load profile/chem-phys,
           module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas]
   pw_command: "mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1"
+  # sbatch_by_kind: {vc-relax: {time: "06:00:00"}}   # optional, per kind of calculation
 
 # Optional, with defaults:
 # prefix: Au                   # default: the YAML file name
@@ -444,7 +469,8 @@ Every option, with syntax, allowed values and what XBulk does with it: `input_te
 (filled examples: `examples/Au_fcc.yaml`, `examples/Au_hex.yaml`).
 
 Defaults (`qe_input.DEFAULTS`, every calculation):
-- `&CONTROL`: `restart_mode = 'from_scratch'`, `disk_io = 'low'`, `max_seconds = 6300` (below the walltime),
+- `&CONTROL`: `restart_mode = 'from_scratch'`, `disk_io = 'low'`, `max_seconds` = time of the kind − 900 s (6300 s
+  with 2 h, or without a time; section 5),
   `tstress` and `tprnfor` on;
 - `&SYSTEM`: `occupations = 'smearing'`, `smearing = 'gauss'`, `degauss = 0.02` Ry, `vdw_corr = 'dft-d3'`,
   `dftd3_version = 4`, `dftd3_threebody = .true.`; `noncolin` + `lspinorb` from the default `spin: noncollinear`;
@@ -480,7 +506,7 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 
 ---
 
-## 9. Status (last update: 2026-12-10)
+## 9. Status (last update: 2026-12-11)
 
 ### Done (committed: 49b4ab0, 2026-12-09)
 | Stage | Files | Notes |
@@ -500,12 +526,15 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
 | 9 | `phases.py`, `results.py`, `plotting.py`; `verification` section in `config.py`; `XBulk results` | committed (cf29e63). vc-relax, relax, E(V) + fit + extension, verification (phase C), final vc-relax-shape / relax at V₀ (option B); results.json, CSV, plots written when the run ends or stops; `XBulk results` rewrites them (after a change of `plotting.STYLE`). Tested on the fake cluster (`tests/test_phases.py`, `test_results.py`); plots checked by eye, also on the real Au data |
 | 9 (recheck) | `phases.py` (`geometry_change`, `_recheck`, passes), `recheck` section in `config.py` | committed (9f05df2). After the vc-relax and on V₀: volume or k-spacing changed > 5 % → new pass from the cutoff sweep at the new cell; status and results.json list the rechecks. Tested on the fake cluster (`tests/test_phases.py`) |
 
-| 9 (reuse, generations, run folder) | `phases.py` (`signature`, generations), `orchestrator.py` (`input.yaml`, state v3), `cli.py` (`resolve`), `config.py` (`relax`, `vc_relax`, `OLD_KEYS`, `load_config(base, default_prefix)`); `input_template.yaml` (root, four parts), `README.md`, examples rewritten | not committed (2026-12-10). Identical inputs computed once; verification raise repeats vc-relax / relax; copy of the YAML in the run folder, commands accept the folder; keys renamed. Tested on the fake cluster (`test_phases.py`, `test_cli.py`) |
+| 9 (reuse, generations, run folder) | `phases.py` (`signature`, generations), `orchestrator.py` (`input.yaml`, state v3), `cli.py` (`resolve`), `config.py` (`relax`, `vc_relax`, `OLD_KEYS`, `load_config(base, default_prefix)`); `input_template.yaml` (root, four parts), `README.md`, examples rewritten | committed (c7a140f, 2026-12-10). Identical inputs computed once; verification raise repeats vc-relax / relax; copy of the YAML in the run folder, commands accept the folder; keys renamed. Tested on the fake cluster (`test_phases.py`, `test_cli.py`) |
 
-- Tests: 508, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
+| SLURM options | `rules.py`, `sbatch_keys.py`, `data/sbatch_options.yaml`; `config.py` (`_cluster`, `Cluster.options`, `time_seconds(kind)`, `KINDS`), `qe_input.py` (`max_seconds` per kind), `slurm.py`, `orchestrator.py`; template PART 3, `Au_hex.yaml`, `write_test_input.py` (job scripts) | 2026-12-11, committed step by step (steps 1-5; step 6, docs and examples, to commit). Every sbatch option checked against the man page (Slurm 26.11), relations, agreement with pw_command; `sbatch_by_kind`; `max_seconds` from the time of each kind. Tested on the fake cluster (`test_sbatch_keys.py`, `test_rules.py`, `test_phases.py`) |
+
+- Tests: 694, all passing (`pytest`). Two parser tests read all of `Au_Interface/step_1` and `step_2`
   (skipped where that folder does not exist) and check the pressures quoted in section 2.
 - Example inputs: `python examples/write_test_input.py <file.yaml>` writes the whole sequence in
-  `<prefix>_inputs/<n>_<step>/<calculation name>.pwi` (git-ignored); `--ecutwfc`, `--kpoints` set the
+  `<prefix>_inputs/<n>_<step>/<calculation name>.pwi` and the job script of each step in
+  `<prefix>_inputs/jobs/<n>_<step>.sh` (git-ignored); `--ecutwfc`, `--kpoints` set the
   "converged" values, `--outdir` the folder. Results of earlier steps are replaced by the starting structure.
 - Outputs: `python examples/read_test_output.py run.pwo [...] [--short] [--calculation KIND]`.
 - Template: `input_template.yaml` in the root (four parts: physics, computation, cluster, qe_overrides
@@ -516,6 +545,12 @@ Each stage is tested before moving on. Section 9 says which stages are done. Sta
   defaults are those of the user's inputs (section 7): gauss smearing, D3, local-TF mixing, spin noncollinear.
 
 ### To check with pw.x (on the cluster)
+- `sbatch --version` on leonardo: the database is for Slurm 26.11. Then `sbatch --test-only
+  <prefix>_inputs/jobs/1_cutoff.sh` (written by `examples/write_test_input.py` on the cluster): SLURM checks
+  the options without submitting.
+- The pw.x rules of `sbatch_keys.check_launch` were written from memory, not from the QE source: check
+  in QE 7.4.1 (`Modules/mp_images.f90`, `mp_pools.f90`, `mp_bands.f90`, `mp_diag.f90`) that pw.x stops when
+  `-ni`, `-nk`, `-nb` do not divide the processes, and what it does with a non-square `-nd`.
 - **First run of XBulk on leonardo** (stages 7–8): `./install.sh` with a python module (>= 3.10) and
   `XBulk --help` in a new shell; a tiny Au run (cutoff 30–60 Ry, k 6–12, short time): `XBulk run --dry-run`,
   then `XBulk run`, `XBulk status` until "done". Check: the last task of the cutoff submits the k-point phase
@@ -545,7 +580,14 @@ against PBE literature values).
   pseudopotentials (e.g. `nbnd`, number of electrons) are left to pw.x.
 - The ranges marked "physical meaning" in the database are stricter than pw.x (e.g. `mixing_beta > 0`):
   change the database if a legitimate value is refused.
-- `cluster` is read but not checked: `slurm.py` will do it.
+- The sbatch database is for Slurm 26.11 (man page read on 2026-12-11); leonardo may run an older one: an
+  option new in 26.11 passes the check and sbatch refuses it. Fix if it happens: edit
+  `XBulk/data/sbatch_options.yaml`. Options that depend on the configuration of the cluster (plugins,
+  partitions, limits) are checked only in their syntax.
+- `check_launch` compares only numbers written as such (`$SLURM_NTASKS` always agrees), and reads only
+  mpirun / mpiexec / srun; a node range (`nodes: "1-2"`) makes the number of tasks unknown (not compared).
+- `sbatch_by_kind` cannot remove an option of `cluster.sbatch` for one kind, only change its value (or
+  switch a flag off).
 - `pseudo_dir` is written as an absolute path of the machine that writes the input:
   inputs for the cluster must be written on the cluster.
 - `shape_is_fixed` ignores the magnetization. With `noncolin` and a magnetization, pw.x uses fewer
@@ -563,6 +605,11 @@ against PBE literature values).
 - Calculation names do not contain positions, spin or overrides: a new input needs a new prefix.
 
 ### Decisions taken in the discussion (also written in the sections above)
+- 2026-12-11, SLURM options: a database of every sbatch option (Slurm 26.11, all of them, reserved ones
+  with their reason) on the model of `pw_input.yaml`, with a shared relation engine (`rules.py`); options per
+  kind of calculation (`sbatch_by_kind`); checks of sbatch against pw_command (processes, pools, threads,
+  GPUs), not against the limits of leonardo; no limit of tasks running together; template with every
+  option, by groups; `max_seconds` = time of the kind − 900 s unless the user sets it.
 - 2026-12-10: no calculation computed twice (signature = hash of the pw.x input); a raise of the verification
   repeats vc-relax / relax and E(V) (generations); each run folder keeps `input.yaml`, commands accept the
   folder; `initial_relax` / `initial_vc_relax` renamed `relax` / `vc_relax` (old names refused with a

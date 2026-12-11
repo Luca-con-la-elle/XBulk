@@ -68,18 +68,25 @@ convergence:
 
 
 # #############################################################################
-#   PART 3. CLUSTER (leonardo GPU, QE 7.4.1), as Au_fcc.yaml
+#   PART 3. CLUSTER (leonardo GPU, QE 7.4.1), as Au_fcc.yaml, plus more time
+#   for the relaxations
 # #############################################################################
 
 cluster:
   sbatch:
     account: AIFAC_S07_172
     partition: boost_usr_prod
-    time: "02:00:00"
+    time: "02:00:00"                       # scf jobs (cutoff and k-point sweeps)
     nodes: 1
     ntasks-per-node: 1
     cpus-per-task: 8
     gres: "gpu:1"
+  # A vc-relax takes many scf cycles: more time for its jobs, the other
+  # options as in sbatch. pw.x's max_seconds follows: time - 900 s
+  # (6 h -> 20700 s, 4 h -> 13500 s). Kinds: scf, relax, vc-relax, vc-relax-shape.
+  sbatch_by_kind:
+    vc-relax: {time: "06:00:00"}           # the vc-relax 'all' after the k-points
+    vc-relax-shape: {time: "04:00:00"}     # E(V) points, verification, final at V0
   setup:
     - export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
     - export OMP_PLACES=cores

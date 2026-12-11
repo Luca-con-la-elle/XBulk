@@ -25,7 +25,7 @@ XBulk --help
 
 ```bash
 cp input_template.yaml Si.yaml      # fill in PART 1 (physics) and PART 2 (computation)
-python examples/write_test_input.py Si.yaml   # optional: every pw.x input, no SLURM
+python examples/write_test_input.py Si.yaml   # optional: every pw.x input and job script, no SLURM
 XBulk run Si.yaml --dry-run         # optional: inputs and job script of the first phase
 XBulk run Si.yaml                   # start (or resume) the run
 XBulk status                        # all runs, one line each
@@ -33,7 +33,10 @@ XBulk status Si.yaml                # this run in detail
 ```
 
 [input_template.yaml](input_template.yaml) explains every option: meaning, units,
-allowed values, default, and what XBulk does with it. Filled examples:
+allowed values, default, and what XBulk does with it. Every `sbatch` option can be
+given in the `cluster` section, also per kind of calculation (`sbatch_by_kind`, e.g.
+more time for a vc-relax); XBulk checks them, and their agreement with
+`pw_command`, when it reads the YAML. Filled examples:
 [examples/Au_fcc.yaml](examples/Au_fcc.yaml) (cubic, scf E(V)) and
 [examples/Au_hex.yaml](examples/Au_hex.yaml) (fcc gold in a hex cell, `vc_relax`).
 
@@ -90,6 +93,7 @@ pytest                                          # from this folder
 python examples/read_test_output.py run.pwo     # what the parser reads from an output
 ```
 
-The pw.x settings are checked against a hand-maintained database,
-[XBulk/data/pw_input.yaml](XBulk/data/pw_input.yaml) (format in its header).
+The pw.x settings and the sbatch options are checked against hand-maintained
+databases, [XBulk/data/pw_input.yaml](XBulk/data/pw_input.yaml) and
+[XBulk/data/sbatch_options.yaml](XBulk/data/sbatch_options.yaml) (format in their headers).
 Working notes for development with Claude Code: [CLAUDE.md](CLAUDE.md).

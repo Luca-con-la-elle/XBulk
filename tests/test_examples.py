@@ -59,3 +59,23 @@ def test_sequence_values():
     assert {(c[2], c[3]) for c in verify} == {(90 + step, (14, 14, 14)),
                                              (90, (14 + kstep,) * 3)}
     assert [c[4] for c in verify] == config.volume_factors * 2
+
+
+def test_job_scripts(tmp_path):
+    """write_test_input.py writes one job script per step, as "XBulk run" would:
+    one task per input of the step, the sbatch options of its kind
+    (Au_hex.yaml: more time for the vc-relax kinds in sbatch_by_kind)."""
+    from examples.write_test_input import parse_arguments, write_inputs
+    written = write_inputs(parse_arguments([str(EXAMPLES / "Au_hex.yaml"),
+                                            "--outdir", str(tmp_path)]))
+    scripts = sorted(p.name for p in written if p.suffix == ".sh")
+    assert scripts == ["1_cutoff.sh", "2_kpoints.sh", "3_vc-relax.sh", "4_eos.sh",
+                       "5_verify.sh", "6_final.sh"]
+    jobs = tmp_path / "jobs"
+    assert "#SBATCH --time=02:00:00" in (jobs / "1_cutoff.sh").read_text()
+    assert "#SBATCH --time=06:00:00" in (jobs / "3_vc-relax.sh").read_text()
+    eos = (jobs / "4_eos.sh").read_text()
+    assert "#SBATCH --time=04:00:00" in eos and f"cd {tmp_path / '4_eos'}" in eos
+    # one task per input: the names array has as many entries as .pwi files
+    names = next(line for line in eos.splitlines() if line.startswith("names=("))
+    assert len(names[len("names=("):-1].split()) == len(list((tmp_path / "4_eos").glob("*.pwi")))

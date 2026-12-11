@@ -217,3 +217,17 @@ def test_launch_fine(options, setup, command):
 ])
 def test_format_option(name, value, line):
     assert format_option(name, value) == line
+
+
+# ------------------------------------------------------------------ template
+
+def test_template_lists_every_option():
+    """input_template.yaml (PART 3) explains every option of the database, and
+    names the reserved ones: a new option in the database needs its line there."""
+    from pathlib import Path
+    import re
+    text = (Path(__file__).parents[1] / "input_template.yaml").read_text()
+    missing = [name for name in OPTIONS if not re.search(rf"^#     {re.escape(name)}: ", text, re.M)]
+    assert missing == []
+    reserved = text.split("# NOT ALLOWED")[1].split("cluster:")[0]
+    assert all(name in reserved for name in RESERVED)

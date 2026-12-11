@@ -517,22 +517,271 @@ recheck:
 #   4. runs  XBulk advance <run folder>: the last task to finish reads the
 #      results and submits the next phase. It uses the same python (virtual
 #      environment) as the "XBulk run" that started the run: nothing to set.
+# To see the job scripts before submitting anything:
+#   python examples/write_test_input.py my.yaml   (<prefix>_inputs/jobs/, one per phase)
 #
-#   sbatch        SLURM options, one per line, written as "#SBATCH --<key>=<value>".
-#                 Use the LONG names without "--" (account, not A; partition,
-#                 not p). Values: text or integer. Write time between quotes:
-#                 YAML reads 02:00:00 without quotes as the number 7200.
-#                 XBulk sets job-name, output, error and array itself.
-#                 time: "hours:minutes:seconds" (or "days-hours:minutes:seconds"),
-#                 per calculation. max_seconds of pw.x (default 6300 s,
-#                 qe_overrides.control) must be at least 300 s shorter, so that
-#                 pw.x stops by itself and can be restarted: XBulk checks it.
-#   setup         list of shell lines before pw.x: exports, module load, ...
-#   pw_command    how to launch pw.x, WITHOUT -input and without < >.
-#                 -nk: number of pools (groups of k-points); with one GPU per
-#                 task (one MPI process) it is 1.
-# Submitting needs at least sbatch.time and pw_command. To only write inputs on
-# another machine (examples/write_test_input.py) the section may stay as it is.
+#   sbatch          SLURM options of every job, one per line. Each becomes a line
+#                   "#SBATCH --<option>=<value>" of the job script. Every option of
+#                   sbatch can be given (full list below); XBulk checks each one
+#                   against XBulk/data/sbatch_options.yaml (the sbatch man page of
+#                   Slurm 26.11): name, type, value, and the options that exclude
+#                   each other (e.g. mem and mem-per-cpu). Rules:
+#                   - LONG names without "--", with "-" between words (account, not A;
+#                     ntasks-per-node, not ntasks_per_node);
+#                   - options without a value (exclusive, contiguous, ...): write
+#                     true; false or empty leaves them out;
+#                   - time between quotes: YAML reads 02:00:00 without quotes as the
+#                     number 7200. It is the limit of EACH calculation.
+#   sbatch_by_kind  OPTIONAL. Options that replace those of sbatch for the jobs of
+#                   one kind of calculation, the others keep sbatch:
+#                     scf             cutoff and k-point sweeps; E(V) without vc_relax
+#                     relax           relax (relax: true)
+#                     vc-relax        the vc-relax 'all' (vc_relax: true)
+#                     vc-relax-shape  E(V) points and final calculation with vc_relax
+#                   e.g. a vc-relax needs more time than an scf:
+#                     sbatch_by_kind:
+#                       vc-relax:       {time: "06:00:00"}
+#                       vc-relax-shape: {time: "04:00:00"}
+#                   An override can change a value or switch a flag off (false); it
+#                   cannot remove an option of sbatch.
+#   setup           list of shell lines before pw.x: exports, module load, ...
+#   pw_command      how to launch pw.x, WITHOUT -input and without < >.
+#                   -nk: number of pools (groups of k-points); with one GPU per
+#                   task (one MPI process) it is 1.
+#
+# What XBulk checks across sbatch, setup and pw_command (for every kind), when the
+# numbers are written as such ($SLURM_NTASKS, $SLURM_CPUS_PER_TASK always pass):
+#   - mpirun -np / srun -n = the tasks of the job (ntasks, or nodes x ntasks-per-node);
+#   - pw.x -ni, -nk, -nb divide the MPI processes; -nd is a square (1, 4, 9, ...);
+#   - OMP_NUM_THREADS=<n> in setup, and PE=<n> of mpirun --map-by = cpus-per-task;
+#   - at least as many tasks per node as GPUs per node (pw.x: one GPU per process).
+#
+# max_seconds of pw.x: XBulk writes time - 900 s for each kind (2 hours -> 6300 s),
+# so pw.x stops by itself before SLURM kills it and the run restarts it. If you set
+# max_seconds in qe_overrides.control, yours is used for every kind, and it must be
+# at least 300 s below the time of every kind (XBulk checks it).
+#
+# Submitting needs a time (in sbatch, or for every kind in sbatch_by_kind) and
+# pw_command. To only write inputs on another machine
+# (examples/write_test_input.py) the section may stay as it is.
+#
+# ALL THE OPTIONS OF sbatch (option: value; meaning). Many work only if the cluster
+# is configured for them: XBulk checks the syntax, sbatch the rest.
+#   ---- account, queue and priority
+#     account: <text>
+#         project (budget) to charge
+#     partition: <text>
+#         partition(s), comma separated
+#     qos: <text>
+#         quality of service, comma list = order of preference
+#     reservation: <text>
+#         named reservation(s) to use
+#     priority: an integer or TOP
+#         job priority (Slurm operators and administrators only)
+#     nice: true | <n>
+#         lower the priority by this amount (true: 100; negative needs privileges)
+#     wckey: <text>
+#         workload characterization key (ignored unless TrackWCKey)
+#     comment: <text>
+#         free comment, shown by sacct
+#     extra: <text>
+#         free string; node filter if the cluster enables extra_constraints
+#     kv: a JSON object, e.g. '{"run": "Au"}'
+#         metadata document (JSON object, at most 1 MiB)
+#     mcs-label: <text>
+#         MCS group or label (only with an MCS plugin)
+#     licenses: <text>
+#         licenses or other resources required
+#     resources: <text>
+#         hierarchical resources, e.g. flat:2,natural:1
+#     runtime: <text>
+#         runtime plugin of the job
+#   ---- time
+#     time: "[d-]h:mm:ss"
+#         time limit of each calculation
+#     time-min: "[d-]h:mm:ss"
+#         smallest acceptable time limit (backfill may lower time down to it)
+#     begin: <text>
+#         do not start before this time (e.g. 16:00, now+1hour, 2026-12-24T08:00:00)
+#     deadline: <text>
+#         remove the job if it cannot end before this time
+#     delay-boot: <n>
+#         minutes to wait before rebooting nodes for the requested features
+#     switches: <count>[@<max wait time>]
+#         most leaf switches, and how long to wait for them
+#     mem-update: <margin %>@<delay>
+#         once, after <delay>, lower the memory limit to usage + margin %
+#   ---- nodes and tasks
+#     nodes: <n> | "<min>-<max>"
+#         number of nodes (or <min>-<max>)
+#     ntasks: <n>
+#         number of tasks (MPI processes) in total
+#     ntasks-per-node: <n>
+#         tasks per node (a maximum if ntasks is also given)
+#     ntasks-per-socket: <n>
+#         tasks per socket
+#     ntasks-per-core: <n>
+#         tasks per core
+#     ntasks-per-gpu: <n>
+#         tasks per allocated GPU
+#     mincpus: <n>
+#         at least this many logical CPUs per node
+#     sockets-per-node: <n>
+#         nodes with at least this many sockets
+#     cores-per-socket: <n>
+#         nodes with at least this many cores per socket
+#     threads-per-core: <n>
+#         nodes with at least this many threads per core
+#     extra-node-info: <sockets>[:<cores>[:<threads>]]
+#         nodes with at least these sockets, cores, threads
+#     overcommit: true
+#         allow more than one task per CPU
+#     oversubscribe: true
+#         share the nodes with other jobs
+#     exclusive: true | user | mcs | topo
+#         do not share the nodes (true), or share only with the same user, MCS or topology segment
+#     core-spec: <n>
+#         cores per node reserved for the system (implies exclusive)
+#     thread-spec: <n>
+#         threads per node reserved for the system (implies exclusive)
+#     use-min-nodes: true
+#         with a range of nodes, prefer the smaller count
+#     spread-job: true
+#         spread the job over as many nodes as possible
+#   ---- which nodes
+#     constraint: <text>
+#         required node features (& and, | or)
+#     prefer: <text>
+#         preferred node features (tried first)
+#     batch: <text>
+#         features of the node that runs the script (subset of constraint)
+#     nodelist: <text>
+#         these nodes
+#     nodefile: <text>
+#         the nodes listed in this file
+#     exclude: <text>
+#         not these nodes
+#     contiguous: true
+#         contiguous nodes (depends on the topology plugin)
+#     segment: <n>
+#         segment size for block/ring/torus3d topology
+#     consolidate-segments: true
+#         put the segments in one block (topology/block only)
+#     spread-segments: true
+#         keep base-block nodes out of separate segments (topology/block only)
+#     reboot: true
+#         reboot the nodes before the job (if the cluster allows it)
+#     network: <text>
+#         network resources (HPE Slingshot; system dependent)
+#   ---- CPUs
+#     cpus-per-task: <n>
+#         CPUs per task (OpenMP threads of each MPI process)
+#     cpus-per-gpu: <n>
+#         CPUs per allocated GPU
+#     hint: compute_bound | memory_bound | multithread | nomultithread
+#         binding hint for the application
+#     cpu-freq: <p1>[-<p2>][:<governor>]
+#         CPU frequency or governor of the job steps
+#   ---- memory
+#     mem: <n>[K|M|G|T]
+#         memory per node (0: all of it)
+#     mem-per-cpu: <n>[K|M|G|T]
+#         memory per CPU (0: all the memory of the node)
+#     mem-per-gpu: <n>[K|M|G|T]
+#         memory per GPU
+#     mem-bind: <text>
+#         memory binding of the tasks (NUMA; only none or local are recommended)
+#     tmp: <n>[K|M|G|T]
+#         temporary disk space per node
+#   ---- GPUs and other generic resources
+#     gres: "gpu[:type][:n],..."
+#         generic resources per node, e.g. gpu:1
+#     gres-flags: multiple-tasks-per-sharing | disable-binding | enforce-binding | enforce-links |
+#           ignore-links | one-task-per-sharing
+#         binding of the generic resources
+#     gpus: [type:]<n>
+#         GPUs of the whole job ([type:]count)
+#     gpus-per-node: [type:]<n>
+#         GPUs per node ([type:]count)
+#     gpus-per-socket: [type:]<n>
+#         GPUs per socket ([type:]count)
+#     gpus-per-task: [type:]<n>
+#         GPUs per task ([type:]count)
+#     gpu-bind: <text>
+#         binding of tasks to GPUs (same as tres-bind=gres/gpu:...)
+#     gpu-freq: <text>
+#         GPU (memory) frequency of the job steps
+#     tres-bind: <text>
+#         binding of tasks to generic resources, e.g. gres/gpu:closest
+#     tres-per-task: <text>
+#         resources per task, e.g. cpu=4,gres/gpu=1
+#   ---- task placement
+#     distribution: <text>
+#         how tasks are placed on nodes, sockets and cores
+#   ---- failures and restarts
+#     requeue: true | expedite
+#         the job may be requeued (e.g. after a node failure)
+#     no-requeue: true
+#         the job is never requeued
+#     no-kill: true | off
+#         keep the allocation if a node fails
+#     oom-kill-step: true | 0 | 1
+#         kill the whole step when one task runs out of memory
+#     signal: <text>
+#         send a signal before the time limit
+#     wait-all-nodes: 0 | 1
+#         1: start only when all nodes are ready
+#     max-pids: a positive integer or max
+#         most processes/threads per step and node (cgroup v2)
+#   ---- notifications
+#     mail-type: <value>[,<value>...]
+#         events that send an e-mail, comma separated (ARRAY_TASKS: one mail per task). Values:
+#         NONE, BEGIN, END, FAIL, REQUEUE, ALL, INVALID_DEPEND, STAGE_OUT, TIME_LIMIT,
+#         TIME_LIMIT_90, TIME_LIMIT_80, TIME_LIMIT_50, ARRAY_TASKS
+#     mail-user: <text>
+#         who receives the e-mails (default: you)
+#   ---- input/output and environment
+#     open-mode: append | truncate
+#         append to the SLURM logs or overwrite them
+#     export: <text>
+#         environment variables passed to the job (default ALL)
+#     export-file: <text>
+#         read NAME=value variables from this file
+#     get-user-env: true
+#         load your login environment
+#     propagate: true | <value>[,<value>...]
+#         resource limits (ulimit) passed to the nodes. Values: ALL, NONE, AS, CORE, CPU, DATA,
+#         FSIZE, MEMLOCK, NOFILE, NPROC, RSS, STACK
+#     container: <text>
+#         absolute path of an OCI container bundle
+#     container-id: <text>
+#         name of the OCI container
+#     bb: <text>
+#         burst buffer specification
+#     bbf: <text>
+#         file with the burst buffer specification
+#     layout: <text>
+#         opaque key=value layout for plugins and prologs (at most 1024 bytes)
+#     relay-io: yes | no
+#         relay output to an aggregate location (RelayIOPlugin)
+#     acctg-freq: <text>
+#         accounting sampling intervals
+#     profile: <value>[,<value>...]
+#         detailed profiling data to collect. Values: all, none, Energy, Task, Lustre, Network
+#     ignore-pbs: true
+#         ignore #PBS and #BSUB lines of the script
+#     verbose: true
+#         more messages from sbatch
+#     stepmgr: true
+#         per-job step management (needs PrologFlags=contain)
+#     resv-ports: true | <n>
+#         reserve communication ports (Cray PMI only)
+#
+# NOT ALLOWED (XBulk writes them itself, or they would break the run; the reason
+# is in the error message):
+#     job-name, output, error, array, parsable, chdir, wrap, input, dependency,
+#     kill-on-invalid-dep, hold, wait, test-only, quiet, help, usage, version, clusters,
+#     cluster-constraint, uid, gid, user
 cluster:
   sbatch:
     account: AIFAC_S07_172                 # project to charge (CINECA budget)
@@ -542,6 +791,7 @@ cluster:
     ntasks-per-node: 1                     # MPI processes
     cpus-per-task: 8                       # OpenMP threads per process
     gres: "gpu:1"                          # one GPU per calculation
+  sbatch_by_kind:                          # e.g. vc-relax: {time: "06:00:00"}
   setup:
     - export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
     - export OMP_PLACES=cores
@@ -608,7 +858,8 @@ keep_tmp:
 #   every calculation:
 #     control:   restart_mode = 'from_scratch'
 #                disk_io = 'low'            wavefunctions written only at the end
-#                max_seconds = 6300         s; keep it 300 s below cluster.sbatch.time
+#                max_seconds = time - 900 s of each kind (PART 3, cluster); 6300 s
+#                                           without a time. Yours: 300 s below every time
 #                tstress = .true.           keep it: XBulk needs the pressure
 #                tprnfor = .true.           forces printed
 #     system:    occupations = 'smearing'
@@ -664,7 +915,7 @@ qe_overrides:
   # default listed above or to add a pw.x key, e.g.
   #   control:
   #     disk_io: nowf
-  #     max_seconds: 20000           # keep it below the walltime
+  #     max_seconds: 20000           # yours: at least 300 s below the time of every kind
   #   system:
   #     smearing: mv
   #     vdw_corr: none

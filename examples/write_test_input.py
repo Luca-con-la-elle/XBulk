@@ -47,11 +47,19 @@ Options (all optional):
     --outdir DIR         where to write (default: <prefix>_inputs next to the YAML)
 
 Files: DIR/<step>/<calculation name>.pwi, where the name is made by
-qe_input.calculation_name, e.g. 1_cutoff/Au_ecut_50_a_4.0800_k_16_16_16.pwi.
+qe_input.calculation_name, e.g. 1_cutoff/Au_ecut_50_a_4.0800_k_16_16_16.pwi,
+and DIR/jobs/<step>.sh: the job-array script of each step, as "XBulk run" would
+submit it (slurm.job_script, with the sbatch options of the kind of that step,
+cluster.sbatch_by_kind). Differences from a real run: each script works in
+DIR/<step> instead of the run folder, and lists every input of the step (a
+real job only those still to compute). Its last line, "XBulk advance <run
+folder>", does nothing without a run (no state.json there). The scripts are
+written only if the cluster section has what submitting needs (time, pw_command).
 
-Uses: config.load_config (and Config.volume_factors), phases.phase_list and
-eos_kind, structure.build_atoms and shape_is_fixed, kpoints.check_sweep and
-spacings, qe_input.pw_input and calculation_name. Nothing else uses this script.
+Uses: config.load_config (and Config.volume_factors, Cluster.missing_for_submit),
+phases.phase_list and eos_kind, structure.build_atoms and shape_is_fixed,
+kpoints.check_sweep and spacings, qe_input.pw_input and calculation_name,
+slurm.job_script. Used by tests/test_examples.py.
 """
 
 import argparse
@@ -62,6 +70,7 @@ from XBulk.config import ConfigError, load_config
 from XBulk.kpoints import check_sweep, spacings
 from XBulk.phases import eos_kind, phase_list
 from XBulk.qe_input import calculation_name, pw_input
+from XBulk.slurm import job_script
 from XBulk.structure import build_atoms, shape_is_fixed
 
 
@@ -138,19 +147,41 @@ def write_inputs(args):
               "vc_relax is false: the E(V) points keep your starting shape")
 
     # 4. Write every input; pw_input checks each grid again (qe_input.py)
-    written, counts = [], {}
+    written, counts, names = [], {}, {}
     for step, kind, ecut, grid, factor in sequence(config, ecutwfc, kpoints):
         folder = outdir / step
         folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"{calculation_name(config, kind, ecut, grid, factor)}.pwi"
+        name = calculation_name(config, kind, ecut, grid, factor)
+        path = folder / f"{name}.pwi"
         path.write_text(pw_input(config, ecut, grid, kind, volume_factor=factor))
         written.append(path)
         counts.setdefault(step, []).append(kind)
+        names.setdefault(step, []).append(name)
 
-    # 5. Summary, one line per step
+    # 5. One job script per step, as the orchestrator writes it
+    #    (orchestrator._submit): one task per input, sbatch options of its kind
+    missing = config.cluster.missing_for_submit()
+    if not missing:
+        jobs = outdir / "jobs"
+        jobs.mkdir(parents=True, exist_ok=True)
+        for step, kinds in counts.items():
+            phase = step.split("_", 1)[1]               # "3_vc-relax" -> "vc-relax"
+            path = jobs / f"{step}.sh"
+            path.write_text(job_script(
+                config.cluster, job_name=f"{config.prefix}_{phase}", workdir=outdir / step,
+                names=names[step], config_path=config.run_folder, log_dir=jobs,
+                kind=kinds[0]))
+            written.append(path)
+
+    # 6. Summary, one line per step
     print(f"Written in {outdir}:")
     for step, kinds in counts.items():
         print(f"  {step:<16} {len(kinds):>3} x {kinds[0]}")
+    if missing:
+        print(f"  (no job scripts: the cluster section needs {', '.join(missing)})")
+    else:
+        print(f"  jobs/            {len(counts):>3} job scripts, one per step "
+              "(sbatch options of its kind)")
     print("  (the Birch-Murnaghan fit follows eos; the phases after the k-points use the "
           "starting structure as a placeholder, and verify only its first round)")
     return written
