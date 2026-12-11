@@ -29,6 +29,7 @@ import yaml
 from ase.data import chemical_symbols
 
 from .pw_keys import check_entry
+from .sbatch_keys import parse_time
 
 # ------------------------------------------------------------------- constants
 
@@ -497,38 +498,14 @@ def _prefix(value):
 
 
 def walltime_seconds(text):
-    """Seconds of a SLURM time limit, written in one of the SLURM formats:
-    "minutes", "minutes:seconds", "hours:minutes:seconds", "days-hours",
-    "days-hours:minutes", "days-hours:minutes:seconds".
-
-    Only text is accepted: YAML reads 02:00:00 WITHOUT quotes as the number 7200
-    (base-60 notation of YAML 1.1), and SLURM would read 7200 as minutes.
-    Used by _cluster (check) and Cluster.time_seconds.
-    """
-    if not isinstance(text, str):
-        raise ConfigError(f"cluster.sbatch.time: write it between quotes, e.g. \"02:00:00\" "
-                          f"(got {text!r})")
-    # (?:(\d+)-)? : optional "days-"; then 1 to 3 numbers separated by ":"
-    match = re.fullmatch(r"(?:(\d+)-)?(\d+)(?::(\d+))?(?::(\d+))?", text.strip())
-    if match is None:
-        raise ConfigError(f"cluster.sbatch.time: {text!r} is not a SLURM time "
-                          "(e.g. \"02:00:00\" or \"1-12:00:00\")")
-    days, *parts = match.groups()
-    numbers = [int(x) for x in parts if x is not None]
-    if days is not None:
-        # days-hours[:minutes[:seconds]]
-        numbers += [0] * (3 - len(numbers))
-        hours, minutes, seconds = numbers
-        hours += 24 * int(days)
-    elif len(numbers) == 3:
-        hours, minutes, seconds = numbers
-    else:
-        # minutes or minutes:seconds
-        hours, (minutes, seconds) = 0, (numbers + [0])[:2]
-    total = 3600 * hours + 60 * minutes + seconds
-    if total <= 0:
-        raise ConfigError(f"cluster.sbatch.time: {text!r} is zero")
-    return total
+    """Seconds of a SLURM time limit ("02:00:00", "1-12:00:00", "90" minutes, ...),
+    or ConfigError. The formats and their checks are in sbatch_keys.parse_time
+    (text only: YAML reads 02:00:00 without quotes as the number 7200; zero is
+    refused). Used by _cluster (check) and Cluster.time_seconds."""
+    try:
+        return parse_time(text)
+    except ValueError as error:
+        raise ConfigError(f"cluster.sbatch.time: {error}") from None
 
 
 def _lines(value, name):

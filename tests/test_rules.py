@@ -25,6 +25,11 @@ def value_of(key, values):
     ("mode", ["b", "c"], {"mode": "c"}, True),      # list: one of
     ("size", {"set": True}, {}, False),             # "set" ignores the default
     ("size", {"set": False}, {}, True),
+    ("limit", {"set": False}, {}, True),            # no value at all: still decided
+    ("limit", {"set": True}, {}, False),
+    ("mode", {"match": "^b"}, {"mode": "bc"}, True),   # regex (re.search)
+    ("mode", {"match": "^b"}, {"mode": "cb"}, False),
+    ("size", {"match": "1"}, {}, False),            # not a text
     ("size", {"ge": 1, "lt": 3}, {"size": 2}, True),  # all tests in {} must hold
     ("size", {"ge": 1, "lt": 3}, {"size": 3}, False),
     ("size", {"le": "limit"}, {"size": 5, "limit": 4}, False),   # compared with another key

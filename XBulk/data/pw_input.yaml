@@ -276,11 +276,13 @@ keys:
 #                              another key (ecutfock: {le: ecutrho})
 #   {set: true / false}        given (or not) in the input; defaults do not count
 #   {integer: true}            a whole number (2.0 counts)
+#   {match: 'regex'}           a text containing the regular expression
 # Several tests in one {...} must all hold.
 # The value of a key is the one in the input or, if missing, its "default"
 # above. A key with no value at all: in "when" the condition is false; in
 # "then" the condition is skipped (pw.x picks its own default), except
-# {set: true}, which fails.
+# {set: true / false} alone, which is always decided.
+# (The engine is XBulk/rules.py, shared with data/sbatch_options.yaml.)
 relations:
   # ---- calculation and minimization algorithm (input.f90, iosys)
   - when: {calculation: relax}
