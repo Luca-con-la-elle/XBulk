@@ -148,7 +148,7 @@ def load_state(folder):
     # copy of the input): a run started before has none
     for key, empty in (("structures", {}), ("eos", {}), ("main", None), ("verification", []),
                        ("pass", 1), ("start", None), ("rechecks", []), ("geometry", 1),
-                       ("source_dir", None)):
+                       ("source_dir", None), ("pseudos", {})):
         state.setdefault(key, empty)
     for calc in state["calculations"].values():
         for key, empty in (("volume_factor", 1.0), ("structure", None), ("sweep", None),
@@ -170,13 +170,26 @@ def save_state(folder, state):
 def _new_state(config):
     """The state of a new run (its first phase is added by phases.start).
     yaml, source_dir: the user's YAML and its folder, from which the relative
-    paths of the copy input.yaml start (cli.resolve)."""
+    paths of the copy input.yaml start (cli.resolve). pseudos: file and sha256
+    of each pseudopotential, to say which one changed (_changed_pseudos)."""
     return {"version": STATE_VERSION, "prefix": config.prefix, "yaml": str(config.source),
+            "pseudos": {el: {"file": config.pseudos[el], "sha256": sha}
+                        for el, sha in config.pseudo_hashes.items()},
             "source_dir": str(Path(config.source).parent), "fingerprint": config.fingerprint,
             "created": now(), "phase": None,
             "stop_reason": None, "chosen": {"ecutwfc": None, "kpoints": None},
             "jobs": [], "calculations": {}, "structures": {}, "eos": {}, "main": None,
             "verification": [], "pass": 1, "start": None, "rechecks": [], "geometry": 1}
+
+
+def _changed_pseudos(config, state):
+    """"; pseudos.Au: Au.upf has changed ..." for every pseudopotential whose
+    content differs from the one stored when the run started, or "". Used by
+    advance in the message of a changed fingerprint."""
+    changed = [f"pseudos.{el}: {config.pseudos[el]} is not the file used so far "
+               f"(content changed)" for el, sha in config.pseudo_hashes.items()
+               if el in state.get("pseudos", {}) and state["pseudos"][el]["sha256"] != sha]
+    return "; " + "; ".join(changed) if changed else ""
 
 
 def is_copy(config):
@@ -232,7 +245,8 @@ def advance(config, *, from_job=False, dry_run=False, run=subprocess.run, lock_w
             return "--dry-run only works for a new run (this one has already started)"
         elif state["fingerprint"] != config.fingerprint:
             raise ConfigError(
-                f"{config.source.name} has changed since this run started ({state['created']}): "
+                f"{config.source.name} has changed since this run started ({state['created']})"
+                f"{_changed_pseudos(config, state)}: "
                 "results with different settings must not be mixed. Undo the change, or set a "
                 "new prefix for a new run. (cluster, run_dir, scratch_dir, max_restarts, "
                 "keep_tmp, max_extra, verification and recheck may change.)")

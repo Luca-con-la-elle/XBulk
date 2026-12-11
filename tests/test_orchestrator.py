@@ -232,3 +232,18 @@ def test_one_kind_per_job(make_yaml, config_of):
     calcs = [{"phase": "eos", "kind": "scf"}, {"phase": "eos", "kind": "vc-relax-shape"}]
     with pytest.raises(ValueError, match="different kinds"):
         _submit(config, {"jobs": []}, calcs, run=None)
+
+
+def test_changed_pseudopotential_is_named(make_yaml, cluster, config_of):
+    """The content of the pseudopotentials is in the fingerprint: a run whose
+    Au.upf is edited after the start is refused, and the message says which
+    file changed. state.json and results.json keep file and sha256."""
+    path = make_yaml()
+    config = config_of(path)
+    advance(config, run=cluster)
+    state = load_state(config.run_folder)
+    assert state["pseudos"]["Au"] == {"file": "Au.upf", "sha256": config.pseudo_hashes["Au"]}
+    upf = path.parent / "Au.upf"
+    upf.write_text(upf.read_text() + "\n<!-- another version -->\n")
+    with pytest.raises(ConfigError, match="pseudos.Au: Au.upf is not the file used so far"):
+        advance(config_of(path), run=cluster)

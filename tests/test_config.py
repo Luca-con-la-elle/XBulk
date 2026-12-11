@@ -1,6 +1,7 @@
 """Tests of XBulk/config.py: good inputs are read, bad ones are refused."""
 
 import copy
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ BASE = {
     "structure": {"bravais": "fcc", "a": 4.08, "positions_crystal": [["Au", 0, 0, 0]]},
     "pseudo_dir": ".",
     "pseudos": {"Au": "Au.upf"},
+    "dual": 4, "spin": "noncollinear",
     "convergence": {"ecutwfc": {"start": 50, "step": 10, "nstep": 5},
                     "kpoints": {"start": [12, 12, 6], "step": 1, "nstep": 15}},
     "cluster": {"sbatch": {"ntasks": 4}},
@@ -28,7 +30,7 @@ BASE = {
 def load(tmp_path):
     # change: function that edits the input; kind: pseudopotential type in the
     # fake file; relativistic: "scalar" or "full" (spin-orbit) in the fake file.
-    # "full" by default, because the default spin (noncollinear) needs it
+    # "full" by default, because the spin of BASE (noncollinear) needs it
     def run(change=lambda d: None, kind="NC", relativistic="full"):
         (tmp_path / "Au.upf").write_text(
             f'<PP_HEADER pseudo_type="{kind}" relativistic="{relativistic}"/>')
@@ -72,7 +74,7 @@ def test_prefix(load):
     assert load(lambda d: d.update(prefix="Au_bulk-1.0")).prefix == "Au_bulk-1.0"
 
 
-# The three spin choices; noncollinear (the default) needs a fully relativistic
+# The three spin choices; noncollinear needs a fully relativistic
 # pseudopotential, so with a scalar one the user must choose none or collinear
 def test_spin(load):
     assert load(lambda d: d.update(spin="collinear", starting_magnetization={"Au": 0.1})).spin \
@@ -81,8 +83,11 @@ def test_spin(load):
     assert load(lambda d: d.update(spin="noncollinear")).spin == "noncollinear"
     with pytest.raises(ConfigError, match="fully relativistic"):
         load(lambda d: d.update(spin="noncollinear"), relativistic="scalar")
-    with pytest.raises(ConfigError, match="the default"):
-        load(relativistic="scalar")                 # spin not given
+    # spin is required (no default): the message says what the files allow
+    with pytest.raises(ConfigError, match="spin: required.*none or collinear"):
+        load(lambda d: d.pop("spin"), relativistic="scalar")
+    with pytest.raises(ConfigError, match="spin: required.*noncollinear .with spin-orbit. is possible"):
+        load(lambda d: d.pop("spin"))
 
 
 # The k-point step is added to all three numbers; grid(i) goes past nstep
@@ -93,10 +98,34 @@ def test_kpoint_step(load):
     assert c.kpoints.grid(16) == (44, 44, 38)
 
 
-# dual is read from the pseudopotential, unless the user gives it
+# dual is required (no default); a missing one gets a suggestion from the files.
+# pw.x stops with dual <= 1 and only warns below 4: the same limits here
 def test_dual(load):
-    assert load(kind="PAW").dual == 8
     assert load(lambda d: d.update(dual=10)).dual == 10
+    assert load(lambda d: d.update(dual=3)).dual == 3
+    with pytest.raises(ConfigError, match="dual: required.*all norm-conserving: usually 4"):
+        load(lambda d: d.pop("dual"))
+    with pytest.raises(ConfigError, match="dual: required.*ultrasoft or PAW: usually 8"):
+        load(lambda d: d.pop("dual"), kind="PAW")
+    with pytest.raises(ConfigError, match="dual"):
+        load(lambda d: d.update(dual=1))
+
+
+# The fingerprint (the "signature" of a run) contains the CONTENT of the
+# pseudopotentials: editing a file changes it, moving or renaming it does not
+def test_fingerprint_follows_the_pseudopotentials(tmp_path):
+    def fingerprint(folder, name, text):
+        (tmp_path / folder).mkdir(exist_ok=True)
+        (tmp_path / folder / name).write_text(text)
+        data = copy.deepcopy(BASE)
+        data.update(pseudo_dir=folder, pseudos={"Au": name})
+        (tmp_path / "in.yaml").write_text(yaml.safe_dump(data))
+        return load_config(tmp_path / "in.yaml")
+    header = '<PP_HEADER pseudo_type="NC" relativistic="full"/>'
+    first = fingerprint("pp", "Au.upf", header)
+    assert first.pseudo_hashes["Au"] == hashlib.sha256(header.encode()).hexdigest()
+    assert fingerprint("other", "Au_renamed.upf", header).fingerprint == first.fingerprint
+    assert fingerprint("pp", "Au.upf", header + "\n<!-- v2 -->").fingerprint != first.fingerprint
 
 
 # parametrize repeats the test once per lattice name
@@ -176,9 +205,9 @@ def test_mistakes(load, change, message):
 
 # Empty entries count as not given: optional ones get the default
 def test_empty_entries_are_defaults(load):
-    c = load(lambda d: d.update(spin=None, prefix=None, eos={"n_points": None},
+    c = load(lambda d: d.update(prefix=None, eos={"n_points": None},
                                 qe_overrides={"system": None, "control": {"disk_io": None}}))
-    assert c.spin == "noncollinear" and c.prefix == "in" and c.eos_points == 9
+    assert c.prefix == "in" and c.eos_points == 9
     assert c.qe_overrides == {"control": {}}
 
 
@@ -201,7 +230,7 @@ def test_template(tmp_path):
     (tmp_path / "Au.upf").write_text('<PP_HEADER pseudo_type="NC" relativistic="full"/>')
     data = yaml.safe_load(TEMPLATE.read_text())
     data["structure"].update(bravais="hex", a=2.9, c=4.7, positions_crystal=[["Au", 0, 0, 0]])
-    data.update(pseudo_dir=".", pseudos={"Au": "Au.upf"})
+    data.update(pseudo_dir=".", pseudos={"Au": "Au.upf"}, dual=4, spin="noncollinear")
     data["convergence"]["ecutwfc"].update(start=40, step=10, nstep=3)
     data["convergence"]["kpoints"].update(start=[8, 8, 6], step=1, nstep=3)
     copy_.write_text(yaml.safe_dump(data))

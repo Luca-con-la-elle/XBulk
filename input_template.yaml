@@ -185,8 +185,12 @@ structure:
 # is launched). "~" means your home folder.
 #
 # What XBulk does: checks that every file exists; reads from each file
-#   - its type (pseudo_type): NC -> default dual 4, US/PAW -> default dual 8;
+#   - its type (pseudo_type): NC -> usual dual 4, US/PAW -> usual dual 8
+#     (suggested in the message if dual is missing, never chosen for you);
 #   - whether it is fully relativistic (needed by spin: noncollinear).
+# The CONTENT of each file (its sha256) is part of the fingerprint of the run:
+# editing or replacing a pseudopotential of a started run is refused (new
+# prefix needed), moving or renaming it is not (e.g. a copy on another cluster).
 # The exchange-correlation functional is the one of the pseudopotentials.
 # The pseudopotentials and their cutoffs are your choice: XBulk does not use any
 # pseudopotential library, and finds the cutoff with the sweep (PART 2).
@@ -197,21 +201,24 @@ pseudos:                                 # one line per element, e.g.  Au: Au.up
 
 
 # =============================================================================
-# dual                                                       OPTIONAL
+# dual                                                       REQUIRED
 # =============================================================================
 # Syntax:   dual: <number > 1>
-# Default:  4 if all pseudopotentials are norm-conserving, 8 otherwise (read from the files)
+# Usual:    4 for norm-conserving pseudopotentials, 8 (or more) for ultrasoft
+#           and PAW. No default: it is a physical choice, like the structure.
+#           pw.x stops with dual <= 1 and warns below 4 ("ecutrho < 4*ecutwfc,
+#           are you sure?"); XBulk accepts what pw.x accepts.
 # What XBulk does: ecutrho = dual * ecutwfc in every calculation (charge-density
 # cutoff; ultrasoft and PAW pseudopotentials need the larger value).
 dual:
 
 
 # =============================================================================
-# spin                                                       OPTIONAL
+# spin                                                       REQUIRED
 # =============================================================================
 # Syntax:   spin: none | collinear | noncollinear
-# Default:  noncollinear (so a crystal with only scalar-relativistic
-#           pseudopotentials must say none or collinear)
+# No default: if missing, the message says what your pseudopotentials allow
+# (noncollinear needs a fully relativistic one).
 #
 #   none          no spin polarization (pw.x nspin = 1). starting_magnetization
 #                 must NOT be given.

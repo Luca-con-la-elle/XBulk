@@ -22,7 +22,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -68,15 +68,13 @@ RESERVED_KEYS = {
 
 # Values of the "spin" option -> what qe_input._settings writes in &SYSTEM.
 # "noncollinear" always includes spin-orbit, so it needs at least one fully
-# relativistic pseudopotential (checked by _spin). It is the default
-# (DEFAULT_SPIN): a crystal with only scalar-relativistic pseudopotentials must
-# say spin: none or collinear.
+# relativistic pseudopotential (checked by _spin). "spin" is required: there
+# is no default (decision of 2026-12-11), as for the structure.
 SPIN = {
     "none": {},                                         # nspin = 1, pw.x default
     "collinear": {"nspin": 2},
     "noncollinear": {"noncolin": True, "lspinorb": True},
 }
-DEFAULT_SPIN = "noncollinear"       # used by load_config when "spin" is not given
 
 # The two ways to write the atoms: crystal coordinates of the primitive cell,
 # or Cartesian coordinates in Angstrom (converted by structure.build_atoms).
@@ -287,6 +285,11 @@ class Config:
     verification: Verification = Verification()   # phase C settings
     recheck: Recheck = Recheck()   # repeat the convergence sweeps if the geometry moves
     keep_tmp: bool = False         # keep pw.x's files in the scratch after a good run
+    # sha256 of the content of each pseudopotential file, {element: hex}: part of
+    # the fingerprint; orchestrator._new_state stores it, results.build writes it.
+    # field(default_factory=dict): a new {} for each Config (a dict default would
+    # be shared by all of them)
+    pseudo_hashes: dict = field(default_factory=dict)
 
     @property
     def run_folder(self):
@@ -460,9 +463,19 @@ def _pseudos(data, folder, elements):
     return dict(data)
 
 
+def pseudo_hashes(folder, pseudos):
+    """{element: sha256 of the file's content}. The content, not the name or
+    the folder: a pseudopotential copied elsewhere (another cluster) is the
+    same, one edited or replaced under the same name is not. Used by
+    load_config (Config.pseudo_hashes, _fingerprint)."""
+    return {element: hashlib.sha256((folder / name).read_bytes()).hexdigest()
+            for element, name in pseudos.items()}
+
+
 def default_dual(files):
-    """Choose ecutrho / ecutwfc from the pseudopotentials. Used by load_config
-    when the user does not give dual.
+    """The usual ecutrho / ecutwfc for these pseudopotentials: 4 if all are
+    norm-conserving, 8 otherwise. Only a SUGGESTION in the message of a missing
+    dual (_dual): dual is required, XBulk does not choose it.
 
     Norm-conserving (NC, or SL = semilocal) pseudopotentials need 4. Ultrasoft
     and PAW need more, so 8 is returned if at least one file is of that kind.
@@ -501,10 +514,40 @@ def _spin(value, files):
     if value not in SPIN:
         raise ConfigError(f"spin: choose one of {', '.join(SPIN)}; got {value!r}")
     if value == "noncollinear" and not any(fully_relativistic(f) for f in files):
-        raise ConfigError("spin: noncollinear (the default) switches on spin-orbit, which "
+        raise ConfigError("spin: noncollinear switches on spin-orbit, which "
                           "needs at least one fully relativistic pseudopotential; "
                           "set spin: collinear or none")
     return value
+
+
+def _dual(data, files):
+    """Check the required "dual" (ecutrho = dual * ecutwfc): a number > 1.
+    pw.x stops with dual <= 1 and only warns below 4 ('ecutrho < 4*ecutwfc, are
+    you sure?', PW/src/input.f90, set_cutoff, QE 7.4.1): the same limits here.
+    A missing dual gets a suggestion read from the files (default_dual).
+    Used by load_config; the result goes to qe_input._settings."""
+    if "dual" not in data:
+        try:
+            usual = default_dual(files)
+            kind = "all norm-conserving" if usual == 4 else "ultrasoft or PAW"
+            hint = f" Your pseudopotentials are {kind}: usually {usual:g}."
+        except ConfigError:
+            hint = ""
+        raise ConfigError("dual: required (ecutrho = dual x ecutwfc; no default)." + hint)
+    return _number(data["dual"], "dual", 1)
+
+
+def _required_spin(data, files):
+    """The required "spin", checked by _spin. A missing spin gets a hint read
+    from the files (fully_relativistic). Used by load_config."""
+    if "spin" not in data:
+        if any(fully_relativistic(f) for f in files):
+            hint = ("at least one pseudopotential is fully relativistic: noncollinear "
+                    "(with spin-orbit) is possible")
+        else:
+            hint = "no pseudopotential is fully relativistic: none or collinear"
+        raise ConfigError(f"spin: required (none, collinear or noncollinear; no default); {hint}")
+    return _spin(data["spin"], files)
 
 
 def _prefix(value):
@@ -652,13 +695,17 @@ OPERATIONAL = ("cluster", "run_dir", "scratch_dir", "max_restarts", "keep_tmp", 
                "verification", "recheck")
 
 
-def _fingerprint(data):
-    """Short hash of the YAML without OPERATIONAL entries. orchestrator.py
-    stores it when a run starts and stops if it changes: results computed
-    with other settings must not be mixed (PLAN.md, section 5: a new input
-    needs a new prefix). json.dumps with sort_keys gives the same text for
-    the same content, whatever the order of the lines in the YAML."""
-    physics = {k: v for k, v in data.items() if k not in OPERATIONAL}
+def _fingerprint(data, hashes):
+    """Short hash of the YAML without OPERATIONAL entries, with the CONTENT of
+    the pseudopotentials (hashes, from pseudo_hashes) in place of pseudo_dir
+    and the file names: moving or renaming the files changes nothing, editing
+    or replacing one does. orchestrator.py stores it when a run starts and
+    stops if it changes: results computed with other settings must not be
+    mixed (PLAN.md, section 5: a new input needs a new prefix). json.dumps
+    with sort_keys gives the same text for the same content, whatever the
+    order of the lines in the YAML."""
+    physics = {k: v for k, v in data.items() if k not in OPERATIONAL + ("pseudo_dir",)}
+    physics["pseudos"] = hashes
     text = json.dumps(physics, sort_keys=True, default=str)
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
@@ -758,6 +805,8 @@ def load_config(path, base=None, default_prefix=None):
         if old:
             raise ConfigError("renamed: " + ", ".join(f"{k} -> {OLD_KEYS[k]}" for k in old)
                               + " (see input_template.yaml)")
+    # spin and dual are required too, but checked after the pseudopotentials
+    # (_required_spin, _dual), so that the message can suggest a value
     data = _mapping(data, "input file",
              required=("structure", "pseudo_dir", "pseudos", "convergence", "cluster"),
              optional=("prefix", "spin", "dual", "tolerances", "eos", "relax",
@@ -790,16 +839,16 @@ def load_config(path, base=None, default_prefix=None):
                           _integer(kpts["step"], "kpoints.step", 1),
                           _integer(kpts["nstep"], "kpoints.nstep", 0))
 
-    # 4. Optional sections: data.get(key, {}) gives {} if the section is absent
-    if "dual" in data:
-        dual = _number(data["dual"], "dual", 1)
-    else:
-        dual = default_dual([folder / file for file in pseudos.values()])
+    # 4. dual and spin: required, with a hint from the pseudopotentials if missing.
+    #    Optional sections: data.get(key, {}) gives {} if the section is absent
+    files = [folder / file for file in pseudos.values()]
+    dual = _dual(data, files)
     tol = _mapping(data.get("tolerances", {}), "tolerances",
                    optional=("energy_meV_atom", "pressure_kbar"))
     eos = _mapping(data.get("eos", {}), "eos", optional=("n_points", "volume_range"))
     overrides = _overrides(data.get("qe_overrides", {}))
-    spin = _spin(data.get("spin", DEFAULT_SPIN), [folder / file for file in pseudos.values()])
+    spin = _required_spin(data, files)
+    hashes = pseudo_hashes(folder, pseudos)
     relax = _boolean(data.get("relax", False), "relax")
     # Both can be true: the vc-relax runs first, then the relax in its cell
     # (PLAN.md, section 2; template: when to use which)
@@ -829,7 +878,8 @@ def load_config(path, base=None, default_prefix=None):
             data.get("starting_magnetization", {}), elements, spin, overrides.get("system", {})),
         qe_overrides=overrides,
         source=path,
-        fingerprint=_fingerprint(data),
+        fingerprint=_fingerprint(data, hashes),
+        pseudo_hashes=hashes,
         run_dir=_folder(data.get("run_dir", "."), "run_dir", base),
         # default: $SCRATCH/XBulk where $SCRATCH exists (leonardo), else None
         # (Config.scratch_folder then uses the run folder)

@@ -61,7 +61,9 @@ def build(config, state):
             "written": datetime.now().isoformat(timespec="seconds"),
             "atoms_per_cell": n, "convergence": {}, "eos": None, "sweeps": {},
             "verification": state["verification"], "cell_at_v0": None,
-            "pass": state.get("pass", 1), "rechecks": state.get("rechecks", [])}
+            "pass": state.get("pass", 1), "rechecks": state.get("rechecks", []),
+            # file and sha256 of each pseudopotential used (orchestrator._new_state)
+            "pseudos": state.get("pseudos", {})}
     for phase in ("cutoff", "kpoints"):
         done = [c for c in phase_calculations(state, phase) if c["status"] == "done"]
         if done:

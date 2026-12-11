@@ -41,8 +41,8 @@ structure:
 pseudo_dir: ../../pseudopots             # relative to this file
 pseudos: {Au: Au.upf}                    # norm-conserving, fully relativistic
 
-# dual: not given -> 4 (Au.upf is norm-conserving)
-# spin: not given -> noncollinear (spin-orbit; Au.upf is fully relativistic).
+dual: 4                                  # Au.upf is norm-conserving (4 is the usual value)
+spin: noncollinear                       # spin-orbit (Au.upf is fully relativistic)
 # No starting_magnetization: gold is not magnetic.
 
 # Smearing and vdW: XBulk's defaults (gauss, degauss 0.02 Ry, DFT-D3), see PART 4.

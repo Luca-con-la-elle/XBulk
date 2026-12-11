@@ -26,7 +26,7 @@ structure:
 pseudo_dir: ../../pseudopots             # relative to this file
 pseudos: {Au: Au.upf}                    # norm-conserving, fully relativistic
 
-# dual: not given -> 4 (Au.upf is norm-conserving)
+dual: 4                                  # Au.upf is norm-conserving (4 is the usual value)
 
 spin: noncollinear                       # spin-orbit (Au.upf is fully relativistic)
 starting_magnetization: {Au: 0.1}        # as in the hand-written inputs; gold ends non-magnetic

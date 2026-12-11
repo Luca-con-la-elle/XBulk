@@ -32,7 +32,7 @@ DATA = Path(__file__).parent / "data"
 RUN_YAML = {
     "prefix": "Au",
     "structure": {"bravais": "fcc", "a": 4.08, "positions_crystal": [["Au", 0, 0, 0]]},
-    "pseudo_dir": ".", "pseudos": {"Au": "Au.upf"},
+    "pseudo_dir": ".", "pseudos": {"Au": "Au.upf"}, "dual": 4, "spin": "noncollinear",
     "convergence": {"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
                     "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3}},
     "cluster": {"sbatch": {"account": "ABC", "time": "02:00:00"},

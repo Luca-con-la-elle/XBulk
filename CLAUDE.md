@@ -68,7 +68,8 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
   of Slurm 26.11), plus their agreement with `pw_command` (`check_launch`); relations of both databases are
   evaluated by `rules.py`. `cluster.sbatch_by_kind` changes options per kind (scf, relax, vc-relax,
   vc-relax-shape); pw.x's `max_seconds` = time of the kind - 900 s unless set in `qe_overrides`.
-- `starting_magnetization` is always set by the user; `spin: none | collinear | noncollinear` (noncollinear = with spin-orbit; the default).
+- `starting_magnetization` is always set by the user; `spin: none | collinear | noncollinear` (noncollinear = with spin-orbit) and `dual` are REQUIRED (no default,
+  decision of 2026-12-11); the content of the UPF files (sha256) is part of the run fingerprint.
 - pw.x defaults = the user's hand-written inputs (`qe_input.DEFAULTS`, `RELAX_DEFAULTS`; list in PLAN.md, section 7).
 - Calculation names: `<prefix>_ecut_<ecut>_<cell>_k_<grid>[_relax|_vc-relax|_vc-relax-shape]` (`qe_input.calculation_name`).
 - Sequence (`phases.phase_list`): cutoff → k-points → [vc-relax 'all'] → [relax] → E(V) → fit → [verification]

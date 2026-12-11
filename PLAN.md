@@ -334,7 +334,7 @@ essential parameters → cell → `Atoms` → `ase.io.espresso.write_espresso_in
   - Not checked: keys of the cards (ATOMIC_SPECIES, ...), written by ASE, and rules that need the atoms
     or the pseudopotentials (number of electrons, `nbnd`, ...).
 - Lengths are written in Å. `ecutwfc`, `ecutrho` and `degauss` stay in Ry, as QE wants them.
-- **Spin** (`spin` option, default `noncollinear`): `none` → nothing (nspin = 1); `collinear` → `nspin = 2`;
+- **Spin** (`spin` option, required): `none` → nothing (nspin = 1); `collinear` → `nspin = 2`;
   `noncollinear` → `noncolin = .true.` + `lspinorb = .true.`, and XBulk stops if no pseudopotential is fully
   relativistic (`relativistic="full"` / `has_so` in the UPF header). These keys cannot be set in `qe_overrides`.
 - **`starting_magnetization` is always the user's choice**, one value per species, from −1 to 1. XBulk never invents one.
@@ -430,6 +430,8 @@ structure:
     - [Au, 0.0, 0.0, 0.0]
 pseudo_dir: ./pseudo
 pseudos: {Au: Au.upf}
+dual: 4                        # required: 4 for NC, 8 for US/PAW (suggested in the message if missing)
+spin: noncollinear             # required: none | collinear | noncollinear (with spin-orbit)
 
 convergence:
   ecutwfc: {start: 50, step: 10, nstep: 5}         # Ry: 50, 60, ..., 100
@@ -445,8 +447,6 @@ cluster:                       # leonardo GPU (values of input_template.yaml)
 
 # Optional, with defaults:
 # prefix: Au                   # default: the YAML file name
-# spin: noncollinear           # none | collinear | noncollinear (with spin-orbit)
-# dual: 8                      # default from the UPF header: 4 for NC, 8 for US/PAW
 # tolerances: {energy_meV_atom: 1.0, pressure_kbar: 0.5}
 # relax: false                 # true: relax the atoms after the k-points (and at V0)
 # vc_relax: false              # true: vc-relax 'all' after the k-points, vc-relax 'shape' at each volume
@@ -473,7 +473,7 @@ Defaults (`qe_input.DEFAULTS`, every calculation):
   with 2 h, or without a time; section 5),
   `tstress` and `tprnfor` on;
 - `&SYSTEM`: `occupations = 'smearing'`, `smearing = 'gauss'`, `degauss = 0.02` Ry, `vdw_corr = 'dft-d3'`,
-  `dftd3_version = 4`, `dftd3_threebody = .true.`; `noncolin` + `lspinorb` from the default `spin: noncollinear`;
+  `dftd3_version = 4`, `dftd3_threebody = .true.`; `noncolin` + `lspinorb` with `spin: noncollinear`;
 - `&ELECTRONS`: `diagonalization = 'david'`, `electron_maxstep = 200`, `mixing_mode = 'local-TF'`,
   `mixing_beta = 0.33`, `conv_thr = 1e-10`.
 
