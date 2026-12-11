@@ -217,9 +217,9 @@ def test_cancel():
 def test_watchdog_script_and_submission():
     """The watchdog: its own options (no pw.x, no setup), "XBulk advance
     --watchdog <array>", the exit code of advance; submitted with afterany."""
-    cluster = Cluster(sbatch={"account": "ABC", "time": "02:00:00", "gres": "gpu:1",
-                              "mail-type": "FAIL"}, setup=("module purge",),
-                      pw_command="pw.x", watchdog={})
+    cluster = Cluster(sbatch={"account": "ABC", "time": "02:00:00", "gres": "gpu:1"},
+                      setup=("module purge",), pw_command="pw.x", watchdog={},
+                      mail={"mail-type": "FAIL", "mail-user": "me@uni.it"})
     text = watchdog_script(cluster, job_name="Au_watchdog", array_id="77", config_path="/run",
                            log_dir="/run/jobs", python="/venv/python", library_path="")
     lines = text.splitlines()

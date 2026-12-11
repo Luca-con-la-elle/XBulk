@@ -22,7 +22,7 @@ import hashlib
 import json
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -93,8 +93,15 @@ KINDS = ("scf", "relax", "vc-relax", "vc-relax-shape")
 # no task did (PLAN.md, section 1). It inherits these groups of options of
 # cluster.sbatch (data/sbatch_options.yaml, "group"): where to run and whom to
 # mail, not the resources of pw.x. Then WATCHDOG_DEFAULTS, then cluster.watchdog.
-WATCHDOG_GROUPS = ("queue", "notify")
+WATCHDOG_GROUPS = ("queue",)
 WATCHDOG_DEFAULTS = {"time": "00:10:00", "ntasks": 1, "cpus-per-task": 1}
+
+# E-mails come only from the "notify" section (_notify): with an address, every
+# job and watchdog gets these options, and SLURM's controller sends a mail when
+# a task FAILS, i.e. when XBulk needs the user (its advance failed: exit code 1,
+# or it stopped the run: exit code 3; cli.py). Written by hand in the cluster
+# section they are refused, so that notifications have one place only.
+NOTIFY_OPTIONS = ("mail-type", "mail-user")
 
 # The old, flat keys of the cluster section (before slurm.py), with where they go now
 OLD_CLUSTER_KEYS = {"partition": "sbatch.partition", "nodes": "sbatch.nodes",
@@ -218,13 +225,15 @@ class Cluster:
     by_kind: dict = None           # kind (KINDS) -> options that replace those of sbatch
     watchdog: dict | None = None   # options of the watchdog job on top of the inherited
                                    # ones (watchdog_options); None: no watchdog job
+    mail: dict = None              # {"mail-type": "FAIL", "mail-user": address} from the
+                                   # notify section (load_config), or {}: no e-mails
                                    # for that kind, e.g. {"vc-relax": {"time": "06:00:00"}}
 
     def __post_init__(self):
         # a dict cannot be a default value of a dataclass field (it would be
         # shared by every Cluster): None becomes a new empty dict here.
         # object.__setattr__ is needed because the dataclass is frozen.
-        for name in ("sbatch", "by_kind"):
+        for name in ("sbatch", "by_kind", "mail"):
             if getattr(self, name) is None:
                 object.__setattr__(self, name, {})
 
@@ -232,20 +241,22 @@ class Cluster:
         """The sbatch options of a job of this kind: sbatch, with the entries
         of by_kind[kind] in place of the same ones (kind None: sbatch alone).
         {**a, **b} is a new dict with a's entries, then b's (b wins).
+        The mail options of the notify section come last (mail).
         Used by _cluster (checks), time_seconds, slurm.job_script."""
-        return {**self.sbatch, **self.by_kind.get(kind, {})}
+        return {**self.sbatch, **self.by_kind.get(kind, {}), **self.mail}
 
     def watchdog_options(self):
         """The sbatch options of the watchdog job: the WATCHDOG_GROUPS options of
         sbatch (account, partition, qos, mail-type, ...), then
         WATCHDOG_DEFAULTS (10 minutes, one task, one CPU: the watchdog only runs
-        "XBulk advance"), then cluster.watchdog. None if disabled
+        "XBulk advance"), then cluster.watchdog, then the mail options of
+        notify (a failed watchdog needs the user too). None if disabled
         (watchdog: false). Used by _cluster (checks), slurm.watchdog_script."""
         if self.watchdog is None:
             return None
         inherited = {key: value for key, value in self.sbatch.items()
                      if SBATCH_OPTIONS[key]["group"] in WATCHDOG_GROUPS}
-        return {**inherited, **WATCHDOG_DEFAULTS, **self.watchdog}
+        return {**inherited, **WATCHDOG_DEFAULTS, **self.watchdog, **self.mail}
 
     def time_seconds(self, kind=None):
         """The time limit (sbatch "time") of a job of this kind, in seconds, or
@@ -609,10 +620,30 @@ def _sbatch_options(value, name):
     options = _mapping(value if value is not None else {}, name,
                        optional=tuple(value or ()))
     for key, entry in options.items():
+        if key in NOTIFY_OPTIONS:
+            raise ConfigError(f"{name}.{key}: e-mails are set in the notify section "
+                              "(notify: {email: <address>}), not here")
         problem = check_option(key, entry)
         if problem:
             raise ConfigError(f"{name}.{key}: {problem}")
     return dict(options)
+
+
+def _notify(data):
+    """Check the "notify" section and return the mail options for every job, or
+    {}. Empty or missing (also an empty email): no notifications, the user's
+    choice. With an address: mail-type FAIL and mail-user, sent by SLURM.
+    The address may also be a user name of the cluster (SLURM adds its mail
+    domain). Used by load_config; the result goes to Cluster.mail."""
+    data = _mapping(data if data is not None else {}, "notify", optional=("email",))
+    if "email" not in data:
+        return {}
+    email = data["email"]
+    if (not isinstance(email, str) or re.search(r"\s", email)
+            or ("@" in email and not re.fullmatch(r"[^@]+@[^@]+\.[^@]+", email))):
+        raise ConfigError(f"notify.email: expected an e-mail address (or a user name of "
+                          f"the cluster), got {email!r}")
+    return {"mail-type": "FAIL", "mail-user": email}
 
 
 def _cluster(data):
@@ -731,7 +762,7 @@ def _folder(value, name, base):
 # Top-level entries that only say WHERE and HOW the run is done: they may
 # change while a run is going on (e.g. more time), the others may not.
 OPERATIONAL = ("cluster", "run_dir", "scratch_dir", "max_restarts", "keep_tmp", "max_extra",
-               "verification", "recheck")
+               "verification", "recheck", "notify")
 
 
 def _fingerprint(data, hashes):
@@ -851,7 +882,7 @@ def load_config(path, base=None, default_prefix=None):
              optional=("prefix", "spin", "dual", "tolerances", "eos", "relax",
                        "vc_relax", "max_extra", "starting_magnetization",
                        "qe_overrides", "run_dir", "scratch_dir", "max_restarts", "keep_tmp",
-                       "verification", "recheck"))
+                       "verification", "recheck", "notify"))
 
     # 2. Crystal and pseudopotentials
     structure = _structure(data["structure"])
@@ -903,7 +934,8 @@ def load_config(path, base=None, default_prefix=None):
         pseudos=pseudos,
         ecutwfc=cutoff,
         kpoints=kpoints,
-        cluster=_cluster(data["cluster"]),
+        # the mail options of notify go into every job (Cluster.mail)
+        cluster=replace(_cluster(data["cluster"]), mail=_notify(data.get("notify"))),
         dual=dual,
         energy_tol=_number(tol.get("energy_meV_atom", 1.0), "energy_meV_atom", 0),
         pressure_tol=_number(tol.get("pressure_kbar", 0.5), "pressure_kbar", 0),

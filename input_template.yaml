@@ -531,7 +531,7 @@ recheck:
 # before it starts, so it costs nothing.
 #   The task ends with the exit code of step 4: not 0 if XBulk failed (e.g. sbatch
 #   refused) or stopped the run (e.g. a failed calculation). SLURM then marks the
-#   task FAILED: with mail-type: FAIL (below, recommended) you get an e-mail, and
+#   task FAILED: with an address in notify (below) you get an e-mail, and
 #   "XBulk status" shows PROBLEM (the error) or STALLED (every task ended but the
 #   run did not move on). "XBulk run" moves it forward again.
 # To see the job scripts before submitting anything:
@@ -564,7 +564,7 @@ recheck:
 #   setup           list of shell lines before pw.x: exports, module load, ...
 #   watchdog        OPTIONAL. Options of the watchdog job. It inherits from sbatch the
 #                   options of the groups "account, queue and priority" and
-#                   "notifications" (account, partition, qos, mail-type, ...), not the
+#                   (account, partition, qos, ...) and the e-mail of notify, not the
 #                   resources of pw.x; then time "00:10:00", ntasks 1, cpus-per-task 1;
 #                   then what you write here, e.g. a partition for small serial jobs:
 #                     watchdog: {partition: lrd_all_serial}    (leonardo: to be checked)
@@ -758,7 +758,7 @@ recheck:
 #         1: start only when all nodes are ready
 #     max-pids: a positive integer or max
 #         most processes/threads per step and node (cgroup v2)
-#   ---- notifications
+#   ---- notifications: NOT here, set by the notify section (below)
 #     mail-type: <value>[,<value>...]
 #         events that send an e-mail, comma separated (ARRAY_TASKS: one mail per task). Values:
 #         NONE, BEGIN, END, FAIL, REQUEUE, ALL, INVALID_DEPEND, STAGE_OUT, TIME_LIMIT,
@@ -816,7 +816,6 @@ cluster:
     ntasks-per-node: 1                     # MPI processes
     cpus-per-task: 8                       # OpenMP threads per process
     gres: "gpu:1"                          # one GPU per calculation
-    mail-type: FAIL                        # an e-mail if a task fails (XBulk or the run stopped)
   sbatch_by_kind:                          # e.g. vc-relax: {time: "06:00:00"}
   watchdog:                                # empty: on, with the inherited options
   setup:
@@ -827,6 +826,31 @@ cluster:
     - module load profile/chem-phys
     - module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas
   pw_command: "mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1"
+
+
+# =============================================================================
+# notify                                                     OPTIONAL
+# =============================================================================
+# Syntax:   notify:
+#             email: <address>         (or your user name on the cluster)
+# Empty or missing (also an empty email): NO e-mails. Everything is in the log
+# of the run anyway (XBulk log my.yaml, <run folder>/xbulk.log).
+#
+# What XBulk does: writes  mail-type=FAIL  and  mail-user=<address>  in every job
+# and watchdog. The e-mail is sent by SLURM itself (its controller), so it works
+# on any cluster where SLURM mail is configured, from any node. A task of XBulk
+# FAILS only when the run needs you:
+#   exit code 1   XBulk could not move the run on (e.g. sbatch refused, a bug);
+#                 the error is in <run folder>/error.json, shown by XBulk status
+#   exit code 3   the run has stopped (a calculation failed, a sweep does not
+#                 converge, ...); the reason is shown by XBulk status
+# A pw.x run that XBulk can restart by itself (stopped by max_seconds) sends
+# nothing. SLURM's e-mail says only which task failed and its exit code: the
+# reason is in "XBulk status my.yaml" and in the log.
+# mail-type and mail-user cannot be written in the cluster section: this is the
+# one place for notifications. May change while a run is going on.
+notify:
+  email:                                 # e.g. name.surname@university.it
 
 
 # =============================================================================

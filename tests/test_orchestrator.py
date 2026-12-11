@@ -323,3 +323,20 @@ def test_watchdog_that_cannot_be_submitted(make_yaml, cluster, config_of):
     advance(config, run=refuse_watchdogs)
     entry = load_state(config.run_folder)["jobs"][-1]
     assert entry["watchdog"] is None and "Invalid qos" in entry["watchdog_error"]
+
+
+def test_notify_reaches_every_job(make_yaml, cluster, config_of):
+    """notify.email: the job scripts and their watchdogs ask SLURM for an
+    e-mail when a task fails; status says so. Without it, no mail lines."""
+    config = start(make_yaml, cluster, config_of, lambda d: d.update(notify={"email": "me@uni.it"}))
+    jobs = config.run_folder / "jobs"
+    for name in ("001_cutoff.sh", "001_cutoff_watchdog.sh"):
+        text = (jobs / name).read_text()
+        assert "#SBATCH --mail-type=FAIL" in text and "#SBATCH --mail-user=me@uni.it" in text
+    assert "e-mails: to me@uni.it when the run needs you" in status_text(config, run=cluster)
+
+
+def test_no_notify_no_mail_lines(make_yaml, cluster, config_of):
+    config = start(make_yaml, cluster, config_of)
+    assert "--mail-" not in (config.run_folder / "jobs" / "001_cutoff.sh").read_text()
+    assert "e-mails: off" in status_text(config, run=cluster)

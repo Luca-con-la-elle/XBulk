@@ -633,6 +633,10 @@ def status_text(config, run=subprocess.run, log_lines=10):
         return f"no run yet in {folder} (XBulk run {config.source.name} to start)"
     lines = [f"run {state['prefix']} in {folder}", f"started {state['created']}, "
              f"phase {state['phase']}"]
+    # notify section: SLURM e-mails when a task fails (the run needs the user)
+    mail = config.cluster.mail.get("mail-user")
+    lines.append(f"e-mails: to {mail} when the run needs you (notify)" if mail
+                 else "e-mails: off (notify is empty)")
     chosen = state["chosen"]
     if chosen["ecutwfc"] is not None:
         lines.append(f"chosen ecutwfc: {chosen['ecutwfc']:g} Ry")
