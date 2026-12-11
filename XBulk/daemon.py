@@ -40,10 +40,21 @@ an error different from the last one (notify, with the mail command of the
 login node: mail / mailx, else sendmail). One mail per event: a run stuck on
 the same error does not write at every cycle.
 
+New code (review of 2026-12-11): XBulk is installed with "pip install -e", so
+a "git pull" changes the files at once, but a running daemon keeps the
+modules it imported when it started: the commands would use the new code
+and the daemon the old one, on the same state.json. So at the start of each
+cycle the daemon compares code_stamp with the one it started with; when the
+files have changed it checks that the new code imports (_new_code_works) and
+replaces itself with a fresh process of the same pid (os.execv), between two
+cycles. Code that does not import is not loaded: the old daemon goes on and
+says why in its log.
+
 Used by cli.py ("XBulk daemon start | stop | status"; "XBulk run" starts it if
 it is not alive; "XBulk status" shows status_line, and find_mailer).
 """
 
+import hashlib
 import json
 import logging
 import logging.handlers
@@ -84,11 +95,21 @@ START_WAIT = 10
 TRANSIENT_GRACE = 900        # s
 # Commands the daemon needs in its PATH
 SLURM_COMMANDS = ("sbatch", "squeue", "scancel")
-# Variables of the environment not to keep (environment.json): those of the
-# current shell or SLURM job (a "XBulk run" typed inside an allocation must
-# not give its job's variables to every later job), and the daemon's own mark
-ENV_DROP = ("PWD", "OLDPWD", "SHLVL", "_", "XBULK_DAEMON")
-ENV_DROP_PREFIXES = ("SLURM_",)
+# Variables of the environment not to keep (environment.json). The jobs start
+# hours or days after the "XBulk run" that saved them, from another session,
+# so nothing that belongs to THAT login session may reach them:
+# - the current shell: PWD, OLDPWD, SHLVL, _ ;
+# - a SLURM job ("XBulk run" typed inside an allocation must not give its
+#   job's variables to every later job): SLURM_* ;
+# - the login session (review of 2026-12-11): TMPDIR and XDG_* (on many
+#   clusters per-session folders, removed at logout: MPI or pw.x would fail
+#   to write there), SSH_* and KRB5* (agent sockets, tickets that expire),
+#   DISPLAY, DBUS_SESSION_BUS_ADDRESS, SESSION_MANAGER (the desktop / X11 of
+#   the session), TERM* and COLORTERM (the terminal: a job has none);
+# - the daemon's own mark, XBULK_DAEMON.
+ENV_DROP = ("PWD", "OLDPWD", "SHLVL", "_", "XBULK_DAEMON", "TMPDIR", "DISPLAY",
+            "DBUS_SESSION_BUS_ADDRESS", "SESSION_MANAGER", "COLORTERM")
+ENV_DROP_PREFIXES = ("SLURM_", "XDG_", "SSH_", "KRB5", "TERM")
 
 
 class TakenOver(Exception):
@@ -97,6 +118,11 @@ class TakenOver(Exception):
 # The program that starts a detached daemon: subprocess.Popen, replaced in the
 # tests (tests/conftest.py) so that no real daemon is ever started there
 spawn = subprocess.Popen
+# The call that replaces the daemon with a fresh process (serve, new code):
+# os.execv, replaced in the tests (tests/test_daemon.py), which must go on
+execv = os.execv
+# The files whose change means new code (code_stamp): the package itself
+PACKAGE = Path(__file__).parent
 
 # The daemon's own logger: not "XBulk", whose handlers point to the log of the
 # run being advanced (runs.setup_logging), and not propagated to it
@@ -124,6 +150,36 @@ def _write_info(info):
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(info, indent=1))
     os.replace(temporary, path)
+
+
+def code_stamp():
+    """A short fingerprint of the code of XBulk as it is on disk now: sha1 of
+    the name, modification time (ns) and size of every XBulk/*.py and
+    XBulk/data/*.yaml. Any edit or "git pull" changes it; reading it takes
+    milliseconds (no file is read, only their stat). Stored in daemon.json by
+    claim; compared by serve (reload) and status_line."""
+    digest = hashlib.sha1()
+    for path in sorted([*PACKAGE.glob("*.py"), *PACKAGE.glob("data/*.yaml")]):
+        info = path.stat()
+        digest.update(f"{path.relative_to(PACKAGE)} {info.st_mtime_ns} {info.st_size}\n".encode())
+    return digest.hexdigest()[:12]
+
+
+def _new_code_works():
+    """(True, "") if the code on disk imports in a new python (the whole
+    command: XBulk.cli imports every module), else (False, the last line of
+    the error). Run before the daemon replaces itself (serve): a "git pull"
+    that leaves a syntax error must not kill the only process that moves the
+    runs. Replaced in the tests."""
+    try:
+        result = subprocess.run([sys.executable, "-c", "import XBulk.cli"], capture_output=True,
+                                text=True, timeout=120, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return False, str(error)
+    if result.returncode == 0:
+        return True, ""
+    lines = (result.stderr or result.stdout).strip().splitlines()
+    return False, lines[-1] if lines else f"exit code {result.returncode}"
 
 
 def is_alive(info, clock=time.time):
@@ -386,7 +442,9 @@ def _setup_log():
 def claim(interval):
     """Become THE daemon: under the lock of the daemon's folder, refuse if a
     live daemon exists (return its info), else write daemon.json with this
-    process and remove an old stop request (return None). Used by serve."""
+    process and remove an old stop request (return None). A daemon that
+    replaced itself with new code (serve) has the same pid: it claims again.
+    Used by serve."""
     folder = home()
     folder.mkdir(parents=True, exist_ok=True)
     with Lock(folder, wait=START_WAIT):
@@ -396,9 +454,11 @@ def claim(interval):
             return info
         (folder / STOP_FILE).unlink(missing_ok=True)
         now = time.time()
+        # code: the code this process runs (code_stamp; status_line, serve)
         _write_info({"pid": os.getpid(), "host": socket.gethostname(), "interval": interval,
                      "started": datetime.now().isoformat(timespec="seconds"), "beat": now,
-                     "beat_text": datetime.now().isoformat(timespec="seconds")})
+                     "beat_text": datetime.now().isoformat(timespec="seconds"),
+                     "code": code_stamp()})
     return None
 
 
@@ -406,7 +466,11 @@ def serve(interval=DEFAULT_INTERVAL, run=subprocess.run, sleep=time.sleep, max_c
     """Be the daemon: claim, then cycle and sleep until stopped. Returns a
     one-line message. Stops on SIGTERM / SIGINT or a daemon.stop file, always
     BETWEEN two cycles (never in the middle of an advance): the signal only
-    sets a flag. max_cycles: for the tests. Used by cli.py
+    sets a flag. When the code on disk changes (code_stamp) and imports
+    (_new_code_works), the daemon replaces itself between two cycles with
+    "python -m XBulk daemon start --foreground --quiet" (execv: same pid, so
+    daemon.json stays valid; --quiet: environment.json is not overwritten with
+    the daemon's own environment). max_cycles: for the tests. Used by cli.py
     ("XBulk daemon start --foreground")."""
     _setup_log()
     missing = missing_commands(os.environ)
@@ -432,8 +496,20 @@ def serve(interval=DEFAULT_INTERVAL, run=subprocess.run, sleep=time.sleep, max_c
     dlog.info("daemon started on %s (pid %d), a cycle every %d s", info["host"], info["pid"],
               interval)
     cycles = 0
+    running = info["code"]           # the code this process imported (claim)
+    refused = set()                  # new code that did not import: not tried again
+    reload = False
     try:
         while not stopping and not (home() / STOP_FILE).exists():
+            stamp = code_stamp()
+            if stamp != running and stamp not in refused:
+                works, why = _new_code_works()
+                if works:
+                    reload = True
+                    break
+                refused.add(stamp)
+                dlog.error("the code of XBulk has changed but does not import (%s): this "
+                           "daemon goes on with the old code; fix it, it reloads by itself", why)
             try:
                 _beat(info)
                 cycle(run, beat=lambda: _beat(info))
@@ -456,12 +532,24 @@ def serve(interval=DEFAULT_INTERVAL, run=subprocess.run, sleep=time.sleep, max_c
     finally:
         for number, handler in previous.items():
             signal.signal(number, handler)
-        # daemon.json says "nobody" only if it still names this process
-        current = read_info()
-        if current and current["pid"] == info["pid"] and current["host"] == info["host"]:
-            (home() / DAEMON_FILE).unlink(missing_ok=True)
-        (home() / STOP_FILE).unlink(missing_ok=True)
-        dlog.info("daemon stopped after %d cycle(s)", cycles)
+        if reload:
+            # the same process goes on with the new code: daemon.json stays
+            dlog.info("new code of XBulk (%s -> %s): reloading after %d cycle(s)",
+                      running, code_stamp(), cycles)
+        else:
+            # daemon.json says "nobody" only if it still names this process
+            current = read_info()
+            if current and current["pid"] == info["pid"] and current["host"] == info["host"]:
+                (home() / DAEMON_FILE).unlink(missing_ok=True)
+            (home() / STOP_FILE).unlink(missing_ok=True)
+            dlog.info("daemon stopped after %d cycle(s)", cycles)
+    if reload:
+        for handler in list(dlog.handlers):        # flushed and closed before the exec
+            dlog.removeHandler(handler)
+            handler.close()
+        execv(sys.executable, [sys.executable, "-m", "XBulk", "daemon", "start", "--foreground",
+                               "--quiet", "--interval", str(int(interval))])
+        return "daemon reloading with the new code"      # only when execv is a fake
     return f"daemon stopped after {cycles} cycle(s)"
 
 
@@ -534,5 +622,10 @@ def status_line(clock=time.time):
         return ("daemon: NOT RUNNING, no run moves forward (XBulk daemon start, "
                 "or XBulk run <file.yaml>)")
     age = clock() - info["beat"]
-    return (f"daemon: running on {info['host']} (pid {info['pid']}), last cycle {age:.0f} s ago, "
+    line = (f"daemon: running on {info['host']} (pid {info['pid']}), last cycle {age:.0f} s ago, "
             f"every {info['interval']} s")
+    # daemon.json of a daemon is runtime data, not a run: .get, a daemon of an
+    # older XBulk may not have written it
+    if info.get("code") and info["code"] != code_stamp():
+        line += "; it runs older code and reloads at its next cycle"
+    return line

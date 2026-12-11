@@ -205,16 +205,58 @@ def _relaxed(config, state, calc):
 def signature(config, state, kind, ecutwfc, kpoints, volume_factor=1.0, structure=None):
     """Hash of the pw.x input of a calculation (qe_input.pw_input), with a fixed
     outdir and no restart: two calculations with the same signature have the
-    same cell, atoms, k-points, cutoff and settings, so the same result
-    (max_seconds is left out: it only says when pw.x stops). The
+    same cell, atoms, k-points, cutoff and settings, so the same result. The
     name alone is not enough: a relax changes the positions, not the name.
-    Used by add_calculation."""
+    Left out, because they do not change the result and may change during a run:
+    - max_seconds: it follows the time limit of the cluster section;
+    - where the pseudopotentials are (pseudo_dir) and their file names: the
+      run fingerprint holds their CONTENT (config._fingerprint), so moving or
+      renaming them is allowed, and must not look like a new input.
+    Used by add_calculation and changed_inputs."""
     text = pw_input(config_for(config, state, structure), ecutwfc, tuple(kpoints), kind,
                     volume_factor=volume_factor, outdir="OUTDIR")
-    # max_seconds follows the time limit of the cluster section, which may
-    # change during a run: it does not change the result, so it is left out
-    text = re.sub(r"^\s*max_seconds\s*=.*\n", "", text, flags=re.M)
+    text = re.sub(r"^\s*(max_seconds|pseudo_dir)\s*=.*\n", "", text, flags=re.M)
+    for element, name in config.pseudos.items():
+        # the file name as a whole word of ATOMIC_SPECIES ("Au 196.97 Au.upf")
+        text = re.sub(rf"(?<=\s){re.escape(name)}(?=\s|$)", f"<pseudo of {element}>", text)
     return hashlib.sha1(text.encode()).hexdigest()
+
+
+def changed_inputs(config, state):
+    """A message if the code now writes, for a calculation already computed,
+    another pw.x input than the one it was run with; else None.
+
+    The YAML fingerprint (config._fingerprint) sees changes of the user's
+    input, not of XBulk's own code: a "git pull" that changes a default of
+    qe_input, or an upgrade of ASE (which writes the input text), would change
+    the inputs in the middle of a run, and results of different inputs would
+    be mixed (review of 2026-12-11). So the signature of one calculation of
+    each kind is computed again and compared with the one stored when it was
+    added. A change of code that does not touch the inputs (a fix of the
+    daemon, of the plots) passes.
+    Only calculations whose structure is still the one they used: the user's
+    (None), a start cell of a pass ("start.<n>"), or a key of the current pass
+    and generation (older generations overwrote "vc-relax", "relax", ...).
+    Used by orchestrator.advance, on a run that has already started."""
+    checked = set()
+    for key, calc in state["calculations"].items():
+        if calc["kind"] in checked or calc["status"] != "done" or calc["reused"]:
+            continue
+        where = calc["structure"]
+        current = calc["pass"] == state["pass"] and calc["generation"] == state["geometry"]
+        if not (where is None or where.startswith("start.")
+                or (current and where in state["structures"])):
+            continue
+        checked.add(calc["kind"])
+        if signature(config, state, calc["kind"], calc["ecutwfc"], calc["kpoints"],
+                     calc["volume_factor"], where) != calc["signature"]:
+            code = state["code"]
+            return (f"the pw.x input XBulk writes for {key} is no longer the one it was run "
+                    f"with: the code of XBulk or ASE has changed since this run started (it "
+                    f"started with XBulk {code['xbulk'] or '(unknown version)'}, ASE "
+                    f"{code['ase']}). Results of different inputs must not be mixed: go back "
+                    "to that version (git checkout), or start again with a new prefix")
+    return None
 
 
 def add_calculation(config, state, phase, index, kind, ecutwfc, kpoints, volume_factor=1.0,

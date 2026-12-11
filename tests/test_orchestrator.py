@@ -2,6 +2,7 @@
 SLURM and pw.x are played by FakeCluster, everything else is real (inputs,
 job scripts, outputs read by the parser, state.json, convergence rule)."""
 
+import logging
 import os
 import time
 
@@ -12,8 +13,9 @@ from XBulk.config import ConfigError
 from XBulk.slurm import SlurmError
 from XBulk.structure import build_atoms
 from XBulk.lock import BusyError, Lock
-from XBulk.orchestrator import advance, stop
+from XBulk.orchestrator import advance, run_tag, stop
 from XBulk.phases import phase_calculations
+from XBulk.runs import setup_logging
 from XBulk.state import load_state
 from XBulk.status import status_text
 
@@ -363,10 +365,21 @@ def test_each_submission_has_its_own_name(make_yaml, cluster, config_of):
     for task in cluster.active():
         cluster.finish(config, task, converging)
     jobs = load_state(config.run_folder)["jobs"]
-    assert [j["job_name"] for j in jobs] == ["Au_001_cutoff", "Au_002_cutoff"]
-    assert "#SBATCH --job-name=Au_002_cutoff" in (config.run_folder / "jobs" /
-                                                  "002_cutoff.sh").read_text()
+    tag = run_tag(config)
+    assert [j["job_name"] for j in jobs] == [f"Au_{tag}_001_cutoff", f"Au_{tag}_002_cutoff"]
+    assert f"#SBATCH --job-name=Au_{tag}_002_cutoff" in (config.run_folder / "jobs" /
+                                                         "002_cutoff.sh").read_text()
     assert "submitting" not in load_state(config.run_folder)
+
+
+def test_two_runs_with_one_prefix_never_share_a_job_name(make_yaml, config_of):
+    """test/Au and prod/Au: same prefix, other folders, other job names, so
+    _recover never adopts the job of the other run."""
+    first = config_of(make_yaml(lambda d: d.update(run_dir="test")))
+    second = config_of(make_yaml(lambda d: d.update(run_dir="prod")))
+    assert first.prefix == second.prefix
+    assert run_tag(first) != run_tag(second)
+    assert len(run_tag(first)) == 6 and run_tag(first) == run_tag(first)
 
 
 def test_killed_after_sbatch_the_job_is_taken_back(make_yaml, cluster, config_of):
@@ -375,7 +388,8 @@ def test_killed_after_sbatch_the_job_is_taken_back(make_yaml, cluster, config_of
     config = config_of(make_yaml())
     with pytest.raises(Killed):
         advance(config, run=KillAtSbatch(cluster))
-    assert load_state(config.run_folder)["submitting"]["job_name"] == "Au_001_cutoff"
+    assert load_state(config.run_folder)["submitting"]["job_name"] == \
+        f"Au_{run_tag(config)}_001_cutoff"
     assert "still queued or running" in advance(config, run=cluster, resume=False)
     state = load_state(config.run_folder)
     assert cluster.submissions == 1 and "submitting" not in state
@@ -480,7 +494,8 @@ def test_slurm_log_of_a_failed_task(make_yaml, cluster, config_of):
     the last lines of the task's SLURM log, where the reason is."""
     config = start(make_yaml, cluster, config_of)
     first, *others = cluster.active()
-    (config.run_folder / "jobs" / f"Au_001_cutoff-{first}.err").write_text(
+    name = f"Au_{run_tag(config)}_001_cutoff"
+    (config.run_folder / "jobs" / f"{name}-{first}.err").write_text(
         "line 1\n\nmodule: command not found\n")
     cluster.finish(config, first, kind="nothing", exit_code=127, advance_now=False)
     for task in others:
@@ -488,7 +503,7 @@ def test_slurm_log_of_a_failed_task(make_yaml, cluster, config_of):
     problems = next(c for c in load_state(config.run_folder)["calculations"].values()
                     if c["status"] == "failed")["problems"]
     assert "no output: the task ended before pw.x started" in problems
-    assert (f"SLURM log Au_001_cutoff-{first}.err: line 1 | module: command not found"
+    assert (f"SLURM log {name}-{first}.err: line 1 | module: command not found"
             in problems)
     assert "module: command not found" in message
 
@@ -566,3 +581,84 @@ def test_resume_cleans_the_scratch_of_failed_calculations(make_yaml, cluster, co
     files.mkdir(parents=True)
     assert "submitted" in advance(config, run=cluster)          # XBulk run: resume
     assert not files.exists()
+
+
+# ------------------------------------- code changed in the middle of a run
+
+def test_new_code_that_changes_the_inputs_stops_the_run(make_yaml, cluster, config_of,
+                                                         monkeypatch):
+    """A git pull that changes a default of qe_input (here conv_thr) would mix
+    results of two different inputs: the next advance refuses, naming the
+    version the run started with (phases.changed_inputs)."""
+    from XBulk import qe_input
+    config = start(make_yaml, cluster, config_of)
+    for task in cluster.active():
+        cluster.finish(config, task, converging)
+    monkeypatch.setitem(qe_input.DEFAULTS["electrons"], "conv_thr", 1.0e-8)
+    with pytest.raises(ConfigError, match="no longer the one it was run with.*ASE"):
+        advance(config, run=cluster, resume=False)
+    monkeypatch.undo()
+    assert "error" not in advance(config, run=cluster, resume=False)
+
+
+def test_code_version_is_kept(make_yaml, cluster, config_of):
+    import ase
+    config = start(make_yaml, cluster, config_of)
+    assert load_state(config.run_folder)["code"]["ase"] == ase.__version__
+
+
+def test_moved_and_renamed_pseudopotentials_are_the_same_input(make_yaml, cluster, config_of,
+                                                               tmp_path):
+    from XBulk import phases
+    """The fingerprint holds the content of the UPF files, so they may move or
+    change name: the inputs are the same (pseudo_dir and file names are not in
+    the signature), the run goes on and identical calculations are reused."""
+    config = start(make_yaml, cluster, config_of)
+    for task in cluster.active():
+        cluster.finish(config, task, converging)
+    (tmp_path / "upf").mkdir()
+    (tmp_path / "upf" / "Au_v2.upf").write_text((tmp_path / "Au.upf").read_text())
+    moved = config_of(make_yaml(lambda d: d.update(pseudo_dir="upf",
+                                                   pseudos={"Au": "Au_v2.upf"})))
+    assert moved.fingerprint == config.fingerprint
+    advance(moved, run=cluster)                       # no ConfigError
+    state = load_state(config.run_folder)
+    calc = next(c for c in state["calculations"].values() if c["status"] == "done")
+    assert phases.signature(moved, state, calc["kind"], calc["ecutwfc"], calc["kpoints"]) \
+        == calc["signature"]                          # an identical input is reused
+
+
+# ------------------------------------------------ the scratch of the run
+
+def test_default_scratch_is_the_one_the_run_started_with(make_yaml, cluster, config_of,
+                                                          tmp_path, monkeypatch):
+    """Without scratch_dir the default is $SCRATCH/XBulk of whoever reads the
+    YAML; the daemon (crontab) may see another $SCRATCH: the run keeps the
+    folder it started with, for every input and for the cleaning."""
+    monkeypatch.setenv("SCRATCH", str(tmp_path / "first"))
+    path = make_yaml(lambda d: d.pop("scratch_dir"))
+    config = config_of(path)
+    advance(config, run=cluster)
+    first = tmp_path / "first" / "XBulk" / "Au"
+    assert load_state(config.run_folder)["scratch_folder"] == str(first)
+    monkeypatch.setenv("SCRATCH", str(tmp_path / "other"))
+    later = config_of(path)
+    assert later.scratch_folder != first and later.fingerprint == config.fingerprint
+    for task in cluster.active():
+        cluster.finish(later, task, converging, advance_now=False)
+    advance(later, run=cluster, resume=False)
+    inputs = (later.run_folder / "2_kpoints").glob("*.pwi")
+    assert all(f"outdir           = '{first / '2_kpoints'}'" in p.read_text() for p in inputs)
+    assert load_state(config.run_folder)["scratch_folder"] == str(first)
+
+
+def test_a_scratch_dir_written_in_the_yaml_may_change(make_yaml, cluster, config_of, tmp_path):
+    config = start(make_yaml, cluster, config_of)
+    moved = config_of(make_yaml(lambda d: d.update(scratch_dir="scratch2")))
+    setup_logging(moved.run_folder, echo=False)       # as "XBulk run" does (cli.main)
+    advance(moved, run=cluster)
+    assert load_state(config.run_folder)["scratch_folder"] == str(tmp_path / "scratch2" / "Au")
+    assert "scratch_dir changed" in (config.run_folder / "xbulk.log").read_text()
+    for handler in list(logging.getLogger("XBulk").handlers):    # leave no open log behind
+        logging.getLogger("XBulk").removeHandler(handler)
+        handler.close()

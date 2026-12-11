@@ -63,7 +63,9 @@ def build(config, state):
             "verification": state["verification"], "cell_at_v0": None,
             "pass": state["pass"], "rechecks": state["rechecks"],
             # file and sha256 of each pseudopotential used (state.new_state)
-            "pseudos": state["pseudos"]}
+            "pseudos": state["pseudos"],
+            # versions of XBulk and ASE the run started with (state.code_version)
+            "code": state["code"]}
     for phase in ("cutoff", "kpoints"):
         done = [c for c in phase_calculations(state, phase) if c["status"] == "done"]
         if done:

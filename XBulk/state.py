@@ -23,7 +23,10 @@ daemon.py (cycle) and cli.py.
 
 import json
 import os
+import subprocess
 from pathlib import Path
+
+import ase
 from typing import TypedDict
 
 from .lock import now, who
@@ -98,7 +101,8 @@ class Job(TypedDict):
     tasks: int
     script: str
     submitted: str              # date
-    job_name: str               # <prefix>_<nnn>_<phase>: squeue shows it, _recover finds it
+    job_name: str               # <prefix>_<tag>_<nnn>_<phase> (orchestrator.run_tag):
+                                # squeue shows it, _recover finds it
 
 
 class Submitting(TypedDict):
@@ -136,6 +140,8 @@ RunState = TypedDict("RunState", {
     "rechecks": list,  # one entry per recheck (phases._recheck)
     "geometry": int,  # the current generation
     "floor": dict | None,  # values raised by the verification (phases._with_floor)
+    "code": dict,  # {"xbulk", "ase"}: versions the run started with (code_version)
+    "scratch_folder": str,  # parent of pw.x's outdirs (orchestrator.scratch_root)
 })
 
 
@@ -146,6 +152,21 @@ class _RunMoment(TypedDict, total=False):
 
 
 # ------------------------------------------------------------- new entries
+
+def code_version():
+    """{"xbulk": git describe of the XBulk folder (commit, "-dirty" with
+    uncommitted changes) or None outside git, "ase": ASE's version}: the code
+    a run started with, kept in state.json and results.json, and named by
+    phases.changed_inputs when the code has changed. Used by new_state."""
+    try:
+        result = subprocess.run(["git", "describe", "--always", "--dirty", "--abbrev=10"],
+                                cwd=Path(__file__).parent, capture_output=True, text=True,
+                                timeout=10)
+        xbulk = result.stdout.strip() if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        xbulk = None
+    return {"xbulk": xbulk or None, "ase": ase.__version__}
+
 
 def new_state(config):
     """The state of a new run (its first phase is added by phases.start).
@@ -163,7 +184,10 @@ def new_state(config):
             "verification": [], "pass": 1, "start": None, "rechecks": [], "geometry": 1,
             # values raised by the verification: the least the sweeps may choose,
             # also in a later pass (phases._with_floor)
-            "floor": None}
+            "floor": None, "code": code_version(),
+            # resolved now: the default comes from $SCRATCH, which the daemon's
+            # environment may not have (orchestrator.scratch_root)
+            "scratch_folder": str(config.scratch_folder)}
 
 
 def new_calculation(*, phase, index, name, kind, ecutwfc, kpoints, volume_factor, structure,

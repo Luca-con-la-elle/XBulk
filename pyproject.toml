@@ -30,8 +30,10 @@ dependencies = [
     "pyyaml>=6.0",                  # reads the input file
     "matplotlib>=3.7",              # plots (planned)
     # qe_input.py works around an ASE behaviour checked with 3.29 (starting_magnetization),
-    # and the tests check the exact text ASE writes: run pytest after any ASE upgrade
-    "ase>=3.29",
+    # and the tests check the exact text ASE writes; ASE writes the pw.x inputs, so a
+    # new ASE could change them (a run in progress stops: phases.changed_inputs).
+    # Upper bound: a new minor version only after pytest passes with it
+    "ase>=3.29,<3.31",
 ]
 
 # Commands created by pip in the environment's bin/ folder: "XBulk ..." runs

@@ -11,6 +11,7 @@ import logging
 import os
 import signal
 import socket
+import sys
 import time
 
 import pytest
@@ -368,6 +369,22 @@ def test_environment_is_kept_private_and_clean():
     assert (daemon.home() / daemon.ENV_FILE).stat().st_mode & 0o777 == 0o600
 
 
+def test_environment_drops_the_login_session():
+    """Variables of the login session (per-session TMPDIR, ssh agent, X11,
+    Kerberos ticket, terminal) never reach the jobs, which start days later;
+    those of the modules and the cluster's own folders do."""
+    kept = {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/opt/qe/lib", "LOADEDMODULES": "qe",
+            "MODULEPATH": "/m", "SCRATCH": "/scratch/u", "OMP_NUM_THREADS": "8"}
+    session = {"TMPDIR": "/tmp/session-42", "XDG_RUNTIME_DIR": "/run/user/1000",
+               "SSH_AUTH_SOCK": "/tmp/ssh-x/agent", "SSH_CONNECTION": "1.2.3.4 5 6.7.8.9 22",
+               "KRB5CCNAME": "FILE:/tmp/krb5cc_1000", "DISPLAY": "localhost:10.0",
+               "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+               "SESSION_MANAGER": "local/x", "TERM": "xterm-256color",
+               "TERM_PROGRAM": "vscode", "COLORTERM": "truecolor"}
+    daemon.save_environment({**kept, **session})
+    assert daemon.load_environment() == kept
+
+
 def test_slurm_commands_get_the_users_environment(make_yaml, cluster, config_of):
     """The daemon gives sbatch and squeue the environment of the last
     "XBulk run", whatever its own (e.g. started by crontab)."""
@@ -411,6 +428,71 @@ def test_daemon_without_slurm_refuses_to_start(cluster, monkeypatch, tmp_path):
     message = daemon.serve(60, run=cluster, max_cycles=1)
     assert message.startswith("sbatch not found in PATH") and "bash -lc" in message
     assert daemon.read_info() is None
+
+
+# ------------------------------------------------------- new code: reload
+
+def test_code_stamp_follows_the_files(tmp_path, monkeypatch):
+    """code_stamp changes when a file of the package changes (an edit, a git
+    pull), and not otherwise."""
+    (tmp_path / "data").mkdir()
+    (tmp_path / "a.py").write_text("x = 1\n")
+    (tmp_path / "data" / "db.yaml").write_text("a: 1\n")
+    monkeypatch.setattr(daemon, "PACKAGE", tmp_path)
+    first = daemon.code_stamp()
+    assert daemon.code_stamp() == first
+    (tmp_path / "data" / "db.yaml").write_text("a: 22\n")
+    assert daemon.code_stamp() != first
+
+
+def reloading(monkeypatch, works=True):
+    """serve with code that changes after the first cycle: code_stamp gives
+    "old" until the first sleep, then "new". Returns the list of execv calls."""
+    stamps = ["old"]
+    calls = []
+    monkeypatch.setattr(daemon, "code_stamp", lambda: stamps[-1])
+    monkeypatch.setattr(daemon, "_new_code_works",
+                        lambda: (True, "") if works else (False, "SyntaxError: bad"))
+    monkeypatch.setattr(daemon, "execv", lambda path, args: calls.append(args))
+    return stamps, calls
+
+
+def test_daemon_reloads_new_code(cluster, monkeypatch):
+    """After a git pull the daemon replaces itself between two cycles: execv of
+    "python -m XBulk daemon start --foreground --quiet" (quiet: the jobs keep the
+    environment of the user's XBulk run), and daemon.json still names it."""
+    stamps, calls = reloading(monkeypatch)
+    message = daemon.serve(60, run=cluster, sleep=lambda s: stamps.append("new"))
+    assert message == "daemon reloading with the new code"
+    assert calls == [[sys.executable, "-m", "XBulk", "daemon", "start", "--foreground",
+                      "--quiet", "--interval", "60"]]
+    assert daemon.read_info()["pid"] == os.getpid()           # not removed: same process
+    assert "reloading after 1 cycle(s)" in (daemon.home() / daemon.LOG_FILE).read_text()
+    # the same process claims again (os.execv keeps the pid)
+    assert daemon.claim(60) is None
+
+
+def test_daemon_keeps_old_code_that_works(cluster, monkeypatch):
+    """New code that does not import is not loaded: the daemon goes on with
+    the old one, says why once, and does not try that code again."""
+    stamps, calls = reloading(monkeypatch, works=False)
+    message = daemon.serve(60, run=cluster, sleep=lambda s: stamps.append("new"), max_cycles=3)
+    assert message == "daemon stopped after 3 cycle(s)" and calls == []
+    log = (daemon.home() / daemon.LOG_FILE).read_text()
+    assert log.count("does not import (SyntaxError: bad)") == 1
+
+
+def test_new_code_works_in_a_new_python():
+    """The real check: this code imports in a new python."""
+    assert daemon._new_code_works() == (True, "")
+
+
+def test_status_says_the_daemon_runs_old_code(monkeypatch):
+    daemon.home().mkdir(parents=True, exist_ok=True)
+    daemon._write_info({**info(os.getpid()), "code": daemon.code_stamp()})
+    assert "older code" not in daemon.status_line()
+    daemon._write_info({**info(os.getpid()), "code": "something else"})
+    assert daemon.status_line().endswith("it runs older code and reloads at its next cycle")
 
 
 # ------------------------------------------------ a daemon that does not die

@@ -29,15 +29,18 @@ Files of a run, in config.run_folder (<run_dir>/<prefix>/):
     error.json          the last failure of an advance of the daemon
                         (state.record_error): shown by status, removed by the
                         next advance that succeeds
-pw.x's own files (outdir) go to config.scratch_folder/<phase folder>.
+pw.x's own files (outdir) go to <scratch folder>/<phase folder>, the scratch
+folder being the one the run started with (scratch_root).
 
 Used by cli.py (advance, stop) and daemon.py (advance).
 Calls phases.py, slurm.py, qe_input.py, parser.py, state.py, runs.py.
 """
 
+import hashlib
 import logging
 import shutil
 import subprocess
+from pathlib import Path
 
 import numpy as np
 
@@ -65,9 +68,43 @@ def phase_dir(config, phase):
     return config.run_folder / phases.phase_folder(config, phase)
 
 
-def scratch_dir(config, phase):
-    """pw.x's outdir for the calculations of a phase."""
-    return config.scratch_folder / phases.phase_folder(config, phase)
+def scratch_root(config, state):
+    """The scratch folder of the run, <scratch_dir>/<prefix>: the parent of
+    pw.x's outdirs, of every restart, and removed when the run is done.
+
+    Without scratch_dir in the YAML the default is $SCRATCH/XBulk, read from
+    the environment of whoever reads the YAML: the daemon, started by crontab,
+    may see another $SCRATCH, or none (then <run folder>/tmp), and a restart
+    after max_seconds would look for pw.x's files in the wrong place (review
+    of 2026-12-11). So the folder is resolved when the run starts and kept in
+    state["scratch_folder"]:
+    - scratch_dir not in the YAML: always the stored folder;
+    - scratch_dir in the YAML and changed (an operational entry): the new one,
+      stored, with a warning (calculations stopped by max_seconds that restart
+      after the change do not find their files there).
+    Used by scratch_dir, advance (removed at the end) and _clean_scratch."""
+    stored = Path(state["scratch_folder"])
+    if not config.scratch_given or config.scratch_folder == stored:
+        return stored
+    log.warning("scratch_dir changed: pw.x's files go to %s from now on (before: %s; "
+                "restarts after max_seconds there begin from scratch)",
+                config.scratch_folder, stored)
+    state["scratch_folder"] = str(config.scratch_folder)
+    return config.scratch_folder
+
+
+def scratch_dir(config, state, phase):
+    """pw.x's outdir for the calculations of a phase. Used by _submit, _clean_scratch."""
+    return scratch_root(config, state) / phases.phase_folder(config, phase)
+
+
+def run_tag(config):
+    """Six hex digits of the sha1 of the run folder, in the name of every job of
+    the run (_submit): <prefix>_<tag>_<nnn>_<phase>. Two runs with the same
+    prefix in two folders (e.g. test/Au and prod/Au) must not have jobs of the
+    same name, or _recover could adopt the job of the other run (it finds a
+    job by its name, slurm.find_job)."""
+    return hashlib.sha1(str(config.run_folder).encode()).hexdigest()[:6]
 
 
 def _changed_pseudos(config, state):
@@ -98,8 +135,8 @@ def advance(config, *, dry_run=False, run=subprocess.run, lock_wait=LOCK_WAIT, r
               stopped it while the daemon was deciding to look at it (the state
               is read again here, under the lock).
     error.json is removed when an advance succeeds: it says what is wrong
-    while it is wrong. Raises ConfigError (YAML changed, cluster section
-    incomplete, bad k-point grid), slurm.SlurmError, BusyError. Used by
+    while it is wrong. Raises ConfigError (YAML changed, inputs changed by new
+    code: phases.changed_inputs, cluster section incomplete, bad k-point grid), slurm.SlurmError, BusyError. Used by
     cli.py ("XBulk run") and daemon.cycle.
     """
     folder = config.run_folder
@@ -127,6 +164,13 @@ def advance(config, *, dry_run=False, run=subprocess.run, lock_wait=LOCK_WAIT, r
                 "new prefix for a new run. (cluster, run_dir, scratch_dir, max_restarts, "
                 "keep_tmp, max_extra, verification, recheck and notify may change.)")
         else:
+            # the code of XBulk or ASE may have changed since the run started
+            # (git pull, upgrade): the inputs it writes must be the same
+            changed = phases.changed_inputs(config, state)
+            if changed:
+                raise ConfigError(changed)
+            # a scratch_dir changed in the YAML is taken (and logged) now, once
+            scratch_root(config, state)
             # the user's YAML: its operational changes reach the daemon
             copy_input(config)
 
@@ -148,8 +192,9 @@ def advance(config, *, dry_run=False, run=subprocess.run, lock_wait=LOCK_WAIT, r
         if state["phase"] == "done" and before[0] != "done" and not config.keep_tmp:
             # nothing will run again: all of pw.x's files of this run go (also
             # those of calculations that failed and ran again from scratch)
-            shutil.rmtree(config.scratch_folder, ignore_errors=True)
-            log.info("scratch folder %s removed (keep_tmp: false)", config.scratch_folder)
+            scratch = scratch_root(config, state)
+            shutil.rmtree(scratch, ignore_errors=True)
+            log.info("scratch folder %s removed (keep_tmp: false)", scratch)
         return message
 
 
@@ -178,7 +223,7 @@ def _resume(config, state):
         if calc["status"] == "failed":
             calc.update(status="pending", restarts=0, problems=[], job=None)
             calc["retry_output"] = True
-            _clean_scratch(config, calc)
+            _clean_scratch(config, state, calc)
 
 
 def _step(config, state, run):
@@ -283,7 +328,7 @@ def _collect(config, state, calcs, states=None):
             log.info("%s %s: done, E = %.6f eV/atom, P = %.2f kbar", calc["phase"],
                      describe(calc), out.energy_per_atom, out.pressure)
             if not config.keep_tmp:
-                _clean_scratch(config, calc)
+                _clean_scratch(config, state, calc)
         elif out.time_limit and calc["restarts"] < config.max_restarts:
             calc["restarts"] += 1
             # keep the stopped part: <name>.pwo.1, .2, ... (the parser must not
@@ -362,11 +407,11 @@ def exit_meaning(code):
     return f"pw.x exit code {code}"
 
 
-def _clean_scratch(config, calc):
+def _clean_scratch(config, state, calc):
     """Remove pw.x's files of a calculation (<prefix>.save/, wavefunctions, ...):
     after a good run (unless keep_tmp), or before one that starts again from
     scratch (_resume)."""
-    for path in scratch_dir(config, calc["phase"]).glob(f"{calc['name']}.*"):
+    for path in scratch_dir(config, state, calc["phase"]).glob(f"{calc['name']}.*"):
         if path.is_dir():
             shutil.rmtree(path, ignore_errors=True)
         else:
@@ -387,7 +432,7 @@ def _submit(config, state, calcs, run, dry_run=False):
     reboot of the login node) never makes XBulk submit the same calculations
     twice (two jobs writing the same files):
       1. before sbatch, state["submitting"] = what is being submitted (its job
-         name, unique: <prefix>_<nnn>_<phase>), saved;
+         name, unique: <prefix>_<tag>_<nnn>_<phase>, run_tag), saved;
       2. as soon as sbatch gives the id: the calculations "submitted", the job
          in state["jobs"], "submitting" removed, saved.
     If the process dies between the two, the next advance finds "submitting"
@@ -401,7 +446,7 @@ def _submit(config, state, calcs, run, dry_run=False):
     # of that kind. Every phase has one kind (phases.py), so this is a bug check.
     if any(c["kind"] != kind for c in calcs):
         raise ValueError(f"{phase}: calculations of different kinds in one job")
-    workdir, outdir, jobs = phase_dir(config, phase), scratch_dir(config, phase), \
+    workdir, outdir, jobs = phase_dir(config, phase), scratch_dir(config, state, phase), \
         config.run_folder / "jobs"
     for folder in (workdir, outdir, jobs):
         folder.mkdir(parents=True, exist_ok=True)
@@ -421,7 +466,7 @@ def _submit(config, state, calcs, run, dry_run=False):
     number = len(state["jobs"]) + 1
     script = jobs / f"{number:03d}_{phase}.sh"
     # the name of THIS submission (squeue shows it; _recover looks for it)
-    job_name = f"{config.prefix}_{number:03d}_{phase}"
+    job_name = f"{config.prefix}_{run_tag(config)}_{number:03d}_{phase}"
     script.write_text(job_script(
         config.cluster, job_name=job_name, workdir=workdir,
         names=[c["name"] for c in calcs], log_dir=jobs,

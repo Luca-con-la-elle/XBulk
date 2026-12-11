@@ -91,7 +91,7 @@ def job_script(cluster, *, job_name, workdir, names, log_dir, kind=None):
                  the job gets cluster.options(kind), i.e. cluster.sbatch with
                  the entries of cluster.sbatch_by_kind for that kind. None:
                  cluster.sbatch alone.
-    job_name:    e.g. "Au_1_cutoff" (seen in squeue)
+    job_name:    e.g. "Au_3f9a1c_001_cutoff" (seen in squeue)
     workdir:     folder of the phase, with the <name>.pwi files
     names:       calculation names, in task order: task i runs names[i]
     log_dir:     folder of the SLURM logs (%x = job name, %A = array id, %a = task)
@@ -326,7 +326,7 @@ def job_states(job_ids, run=subprocess.run, user=None):
 def find_job(job_name, run=subprocess.run, user=None):
     """The id of the job (array) of the user with this name that squeue still
     lists, or None. XBulk gives every submission a name of its own
-    (<prefix>_<nnn>_<phase>, orchestrator._submit), so the name finds a job
+    (<prefix>_<tag>_<nnn>_<phase>, orchestrator._submit), so the name finds a job
     that was submitted but whose id was never saved (the daemon killed right
     after sbatch). Used by orchestrator._recover."""
     for job, name, _ in _queue(run, user):

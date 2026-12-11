@@ -214,6 +214,10 @@ class Config:
     fingerprint: str = ""          # hash of the physics of the YAML (load_config, _fingerprint)
     run_dir: Path | None = None    # parent of the run folder (default: the YAML's folder)
     scratch_dir: Path | None = None   # parent of pw.x's outdirs (default: $SCRATCH/XBulk)
+    # True if scratch_dir is written in the YAML. False: the default, which
+    # depends on the environment of the process that reads the YAML ($SCRATCH):
+    # a run then keeps the folder it started with (orchestrator.scratch_root)
+    scratch_given: bool = False
     max_restarts: int = 5          # restarts of a run stopped by max_seconds
     verification: Verification = Verification()   # phase C settings
     recheck: Recheck = Recheck()   # repeat the convergence sweeps if the geometry moves
@@ -676,6 +680,7 @@ def load_config(path, base=None, default_prefix=None):
                      if "scratch_dir" in data
                      else Path(os.environ["SCRATCH"]) / "XBulk" if os.environ.get("SCRATCH")
                      else None),
+        scratch_given="scratch_dir" in data,
         max_restarts=_integer(data.get("max_restarts", 5), "max_restarts", 0),
         keep_tmp=_boolean(data.get("keep_tmp", False), "keep_tmp"),
         verification=_verification(data.get("verification", {})),
