@@ -26,19 +26,18 @@ requires-python = ">=3.10"
 # Installed automatically by pip. Lower bounds = versions known to work.
 dependencies = [
     "numpy>=1.24",
-    "scipy>=1.10",                  # curve_fit for the EOS (planned)
+    "scipy>=1.10",                  # curve_fit for the EOS (eos.py)
     "pyyaml>=6.0",                  # reads the input file
-    "matplotlib>=3.7",              # plots (planned)
     # qe_input.py works around an ASE behaviour checked with 3.29 (starting_magnetization),
     # and the tests check the exact text ASE writes; ASE writes the pw.x inputs, so a
-    # new ASE could change them (a run in progress stops: phases.changed_inputs).
+    # new ASE could change them.
     # Upper bound: a new minor version only after pytest passes with it
     "ase>=3.29,<3.31",
 ]
 
 # Commands created by pip in the environment's bin/ folder: "XBulk ..." runs
 # XBulk.cli.main with the python of that environment, without activating it
-# (install.sh links it into ~/.local/bin, so it works from any folder).
+# (install.sh links it into ~/.local/bin, so it works from any folder; cli.py: planned).
 [project.scripts]
 XBulk = "XBulk.cli:main"
 
@@ -50,11 +49,6 @@ dev = ["pytest>=7"]
 # Only the XBulk folder is the package: examples/ and tests/ are not installed.
 [tool.setuptools]
 packages = ["XBulk"]
-
-# Non-Python files installed with the package: the pw.x input database read by
-# XBulk/pw_keys.py (without this line a normal, non-editable install would miss it)
-[tool.setuptools.package-data]
-XBulk = ["data/*.yaml"]
 
 # ------------------------------------------------------------------------- pytest
 # Plain "pytest" from the XBulk folder looks in tests/ only, and imports XBulk

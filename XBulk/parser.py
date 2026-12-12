@@ -18,9 +18,9 @@ to reject a run.
 Plain regular expressions on the text, no ASE reader: we control exactly which
 line each value comes from, and the failure flags are not reported by ASE.
 
-Who uses this module: orchestrator._collect (for every phase), through
-read_output: they know what they submitted. examples/read_test_output.py
-reads any output given on the command line and uses guess_calculation.
+Who uses this module: the workflow (planned: workflow.py), through
+read_output, for every calculation: it knows what it submitted.
+guess_calculation is for outputs of unknown kind.
 Tests: tests/test_parser.py.
 """
 
@@ -101,7 +101,7 @@ class PwOutput:
     @property
     def energy(self):
         """Final total energy (eV): the last "!" line. For a vc-relax it is the
-        final scf. Used by orchestrator._collect (convergence rule, E(V) fit)."""
+        final scf. Used by the workflow (convergence rule, E(V) fit)."""
         return self.energies[-1] if self.energies else None
 
     @property
@@ -115,8 +115,8 @@ class PwOutput:
     def problems(self):
         """List of reasons not to trust this run; [] if it went well.
 
-        Used by ok, and by orchestrator._collect to tell the user why a job
-        must be repeated. The order goes from the most specific reason.
+        Used by ok, and by the workflow to write in the log why a
+        calculation failed. The order goes from the most specific reason.
         """
         found = []
         if self.error:
@@ -139,7 +139,7 @@ class PwOutput:
 
     @property
     def ok(self):
-        """True if the run can be used. Used by orchestrator._collect."""
+        """True if the run can be used. Used by the workflow (planned: workflow.py)."""
         return not self.problems
 
 
@@ -263,8 +263,8 @@ def guess_calculation(output_text, input_text=None):
        - bfgs lines without a new cell -> "relax";
        - nothing of these -> "scf".
        A run that stopped before its first bfgs step looks like an scf.
-    Used by examples/read_test_output.py. The orchestrator does not need it:
-    it knows what it submitted.
+    For outputs of unknown kind (tests, by hand): the workflow does not need
+    it, it knows what it submitted.
     """
     if input_text is not None:
         match = re.search(r"calculation\s*=\s*['\"]([\w-]+)['\"]", input_text, re.I)
@@ -282,8 +282,8 @@ def guess_calculation(output_text, input_text=None):
 
 
 def read_output(path, calculation="scf"):
-    """Read a .pwo file. The entry point of this module: orchestrator._collect
-    calls it for every calculation.
+    """Read a .pwo file. The entry point of this module: the workflow
+    (planned: workflow.py) calls it for every calculation.
 
     errors="replace": a broken byte (e.g. a job killed while writing) does not
     stop the reading.

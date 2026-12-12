@@ -1,95 +1,57 @@
 # =============================================================================
 # XBulk input TEMPLATE: copy this file, rename it and fill in the values.
-# Filled examples: examples/Au_fcc.yaml (cubic) and examples/Au_hex.yaml (vc_relax).
-# Short copy, one line per entry: input_template_short.yaml (same entries, same
-# order; a test keeps the two in step: an entry added here goes there too).
-# Empty entries count as not given: leave an OPTIONAL one empty to get its
-# default. REQUIRED entries must be filled (XBulk says which one is missing).
+# Filled examples: examples/Au_fcc.yaml (mode scf), examples/Au_hex.yaml (mode vc-relax).
+# Empty entries count as not given: an OPTIONAL one gets its default, a
+# REQUIRED one stops XBulk with the name of what is missing.
 # =============================================================================
 #
-# THE FILE IS IN FOUR PARTS
-#   1. PHYSICS       what is computed: name, crystal, atoms, pseudopotentials, spin
-#   2. COMPUTATION   how: relax / vc_relax, convergence sweeps, E(V), tolerances,
-#                    verification, recheck
-#   3. CLUSTER       where: SLURM settings, folders, restarts
-#   4. qe_overrides  any other pw.x setting, with the list of XBulk's defaults
-# The order of the entries does not matter to XBulk; it is only for reading.
+# WHAT XBULK CHECKS (config.load_config)
+#   Only that everything NEEDED is there: the required entries, one existing
+#   pseudopotential file per element, a known mode and spin, and that the
+#   k-point grids respect the symmetry of the lattice. Nothing else: a wrong
+#   value is YOUR responsibility, and pw.x or SLURM will tell you about it.
 #
-# HOW TO USE IT
-#   python examples/write_test_input.py my.yaml   (writes every .pwi of the sequence, no SLURM)
-#   XBulk check my.yaml              (new cluster: tests sbatch, squeue, python, mail, pw.x,
-#                                    folders; run it again to read the report; see PART 3)
-#   XBulk run my.yaml --dry-run      (optional check: inputs and job script of the first phase)
-#   XBulk run my.yaml                (starts the run on SLURM, or resumes a stopped one; starts
-#                                    the XBulk daemon, which moves every run forward, see PART 3)
-#   XBulk status [my.yaml]           (all runs, or this one in detail)
-#   XBulk log my.yaml                (what the run has done)
-#   XBulk stop my.yaml               (cancels its jobs; XBulk run resumes)
-#   XBulk results my.yaml            (writes the results and plots again)
-#   XBulk daemon status | start | stop   (the background process on the login node)
-# Every command also accepts the run folder instead of the YAML (see PART 3):
-#   XBulk status <run_dir>/<prefix>
-#
-# THE SEQUENCE OF CALCULATIONS (PLAN.md, section 2)
-#   1. cutoff sweep            scf at your starting cell                (convergence.ecutwfc)
-#   2. k-point sweep           scf at the converged cutoff              (convergence.kpoints)
-#   3. vc-relax                only with vc_relax: true                 (vc_relax)
-#   4. relax                   only with relax: true                    (relax)
-#   5. E(V) sweep              scf, or vc-relax 'shape' with vc_relax   (eos)
-#      Birch-Murnaghan fit     V0, E0, B0, B0'
-#   6. verification            E(V) again with cutoff + step and k + step  (verification)
-#   7. final calculation       at V0: vc-relax 'shape' with vc_relax, else relax with
-#                              relax -> lattice parameters at V0
-#   Checks along the way: a geometry that moves > 5 % repeats 1-5 (recheck); a
-#   calculation whose input is identical to one already done is not run again.
-#   Results (results/ in the run folder): results.json, CSV tables, plots.
+# THE SEQUENCE OF CALCULATIONS (details: "mode" below, PLAN.md)
+#   1. cutoff sweep    scf at your cell, middle grid of the k-point sweep
+#   2. k-point sweep   scf at the chosen cutoff
+#   3. relax / vc-relax after the convergence (depends on mode), then a recheck
+#                      of the convergence at the new geometry
+#   4. E(V) sweep      one calculation per volume, around the current cell
+#   5. Birch-Murnaghan fit -> V0, E0, B0, B0'
+#   6. at V0           relax / vc-relax (depends on mode) and a recheck of the
+#                      convergence; convergence lost -> new cutoff / grid and the
+#                      E(V) again
+#   Output: <run_dir>/<prefix>/<prefix>_results.txt; every event in ~/.xbulk/xbulk.log
 #
 # YAML SYNTAX IN SHORT
 #   key: value              one setting. Indentation (SPACES, never tabs) puts a key
 #                           inside the section above it.
-#   key: {a: 1, b: 2}       a group of settings on one line ("mapping")
+#   key: {a: 1, b: 2}       a group of settings on one line
 #   key: [1, 2, 3]          a list on one line
-#   key:                    the same list, one element per line
-#     - 1
-#     - 2
+#   key: |                  a block of text: the indented lines below, kept as they are
 #   true / false            yes-or-no values
-#   "01:00:00"              text: quotes are needed when it could be read as a number or time
 #   1e-9                    a number (XBulk accepts it; plain YAML would read it as text)
 #   # ...                   a comment: ignored
-#
-# WHAT XBULK DOES WITH THIS FILE (config.load_config)
-#   It reads every section and checks it before anything is written or submitted.
-#   Any mistake stops XBulk with one line saying what to fix: a missing required key,
-#   an unknown key (so typos like "nstpe" are caught), a number out of range, a
-#   pseudopotential file that does not exist, a k-point grid that breaks the symmetry,
-#   a pw.x setting that pw.x would refuse.
 
 
 # #############################################################################
 #
-#   PART 1. PHYSICS: what is computed
+#   PART 1. THE CRYSTAL
 #
 # #############################################################################
 
 # =============================================================================
 # prefix                                                     OPTIONAL
 # =============================================================================
-# Syntax:   prefix: <text>
-# Allowed:  letters, digits, "_", "-", "." (no spaces: it becomes part of file names)
+# Syntax:   prefix: <text, no spaces>
 # Default:  the name of this file without ".yaml"
-#
-# The name of the run: its folder is <run_dir>/<prefix>/ (PART 3), and every
-# calculation gets a name that starts with it (qe_input.calculation_name):
+# The name of the run: its folder is <run_dir>/<prefix>/, and every calculation
+# gets a name that starts with it (qe_input.calculation_name):
 #     <prefix>_ecut_<ecutwfc>_<cell>_k_<n1>_<n2>_<n3>[_relax | _vc-relax | _vc-relax-shape]
-#   e.g. Au_ecut_100_a_4.0800_k_16_16_16           (an scf)
-#        Au_ecut_100_a_4.0800_k_20_20_20_vc-relax
-#   <cell> holds the lattice parameters of THAT calculation (lengths in Angstrom,
-#   4 decimals; angles in degrees, 3 decimals); with cell_vectors it is
-#   V_<volume>_cell_<code>. The name is the pw.x prefix and the name of the
-#   input/output files.
-# Use a NEW prefix for a new run. XBulk refuses to continue a run whose YAML
-# has changed (results with different settings must not be mixed), except for
-# PART 3 and the entries max_extra, verification and recheck.
+#   e.g. Au_ecut_100_a_4.0800_k_16_16_16      (an scf)
+# <cell> holds the lattice parameters of THAT calculation (with cell_vectors:
+# V_<volume>_cell_<code>). The name is the pw.x prefix, the folder of the
+# calculation and the name of its <name>.pwi / <name>.pwo files.
 prefix:
 
 
@@ -98,10 +60,9 @@ prefix:
 # =============================================================================
 structure:
   # ---------------------------------------------------------------------------
-  # The cell: EITHER "bravais" + its parameters, OR "cell_vectors". Not both.
+  # The cell: EITHER "bravais" + its parameters, OR "cell_vectors".
   # ---------------------------------------------------------------------------
-  # Option 1: bravais = lattice name, plus EXACTLY the parameters it needs
-  # (a missing or an extra parameter is an error).
+  # Option 1: bravais = lattice name, plus the parameters it needs:
   #
   #   bravais    lattice                         parameters (conventional cell)
   #   --------   -----------------------------   -----------------------------
@@ -120,9 +81,8 @@ structure:
   #   mono_c     C-centred monoclinic            a, b, c, beta
   #   tric       triclinic                       a, b, c, alpha, beta, gamma
   #
-  #   Lengths in Angstrom (> 0); angles in degrees (between 0 and 180).
-  #   These are lattices, not structures: hcp is hex with 2 atoms, diamond and
-  #   rocksalt are fcc with 2 atoms.
+  #   Lengths in Angstrom, angles in degrees. These are lattices, not
+  #   structures: hcp is hex with 2 atoms, diamond and rocksalt are fcc with 2 atoms.
   #
   #   What XBulk does (lattice.py): ASE builds the CONVENTIONAL cell from the
   #   parameters, with  a along x,  b in the xy plane,  c completing the cell;
@@ -131,11 +91,11 @@ structure:
   #     bcc, bct, ortho_bc:     a1 = (-a+b+c)/2, a2 = (a-b+c)/2, a3 = (a+b-c)/2
   #     ortho_c, mono_c:        a1 = (a-b)/2, a2 = (a+b)/2, a3 = c
   #     all the others:         the conventional cell is already primitive
-  #   (a, b, c here are the conventional VECTORS). The pw.x input always has
-  #   ibrav = 0 and CELL_PARAMETERS in Angstrom.
-  #   The values are the starting guess (e.g. experimental): XBulk finds the
-  #   equilibrium ones with the E(V) fit.
-  # Fill bravais and ONLY its parameters; leave the others empty.
+  #   The pw.x input always has ibrav = 0 and CELL_PARAMETERS in Angstrom.
+  #   The values are the starting guess (e.g. experimental): it is also the
+  #   CENTRE of the E(V) sweep, unless a vc-relax comes first (see mode).
+  #   Choose it well: XBulk does not move the E(V) interval.
+  # Fill bravais and its parameters; leave the others empty.
   bravais:
   a:
   b:
@@ -144,40 +104,28 @@ structure:
   beta:
   gamma:
 
-  # Option 2: the three primitive vectors, one row each, in Angstrom
-  # (leave empty if you use bravais). Example:
+  # Option 2: the three primitive vectors, one row each, in Angstrom.
+  # Example:
   # cell_vectors:
   #   - [0.00, 2.04, 2.04]
   #   - [2.04, 0.00, 2.04]
   #   - [2.04, 2.04, 0.00]
   cell_vectors:
-  # Any cell is accepted; its symmetry is found by XBulk. The names of the
-  # calculations then show the volume instead of a, c, ...
 
   # ---------------------------------------------------------------------------
-  # The atoms: EITHER positions_crystal OR positions_angstrom. Not both.
+  # The atoms: EITHER positions_crystal OR positions_angstrom.
   # ---------------------------------------------------------------------------
   # Syntax: one row per atom,  - [Element, x, y, z]
-  #   Element: chemical symbol with the right case (Au, not AU); each element
-  #            needs a pseudopotential in "pseudos".
-  #
-  # positions_crystal:  x, y, z are fractions of the three PRIMITIVE vectors
-  #                     (position = x a1 + y a2 + z a3). Usually 0 to 1.
-  # positions_angstrom: x, y, z are Cartesian coordinates in Angstrom, in the
-  #                     same axes as the cell (see above: a along x, ...).
-  #
+  #   Element: chemical symbol (Au, not AU); each element needs a pseudopotential.
+  # positions_crystal:  fractions of the three PRIMITIVE vectors (x a1 + y a2 + z a3)
+  # positions_angstrom: Cartesian coordinates in Angstrom, same axes as the cell
   # What XBulk does (structure.build_atoms): Angstrom are converted to crystal
-  # coordinates with the starting cell. From then on the crystal coordinates
-  # are kept: when the volume changes (E(V) curve) the atoms move with the cell.
-  # Only relax and vc_relax (PART 2) move them.
-  # XBulk also finds the symmetry of cell + atoms: it is used to check the
-  # k-points, and to warn when the shape of the cell is not fixed by symmetry.
-  #
+  # coordinates with the starting cell; when the volume changes (E(V)) the
+  # atoms move with the cell. Only relax and vc-relax move them otherwise.
   # Example, diamond Si (bravais: fcc, a: 5.43), the same atoms in both ways:
   #   positions_crystal:              positions_angstrom:
   #     - [Si, 0.00, 0.00, 0.00]        - [Si, 0.0000, 0.0000, 0.0000]
   #     - [Si, 0.25, 0.25, 0.25]        - [Si, 1.3575, 1.3575, 1.3575]
-  # Fill ONE of the two, one row per atom (- [Element, x, y, z]); leave the other empty.
   positions_crystal:
   positions_angstrom:
 
@@ -186,36 +134,23 @@ structure:
 # pseudo_dir, pseudos                                        REQUIRED
 # =============================================================================
 # Syntax:   pseudo_dir: <folder>
-#           pseudos: {Element: file name, ...}      one entry per element of the crystal
-# A relative folder starts from the folder of THIS file (not from where XBulk
-# is launched). "~" means your home folder.
-#
-# What XBulk does: checks that every file exists; reads from each file
-#   - its type (pseudo_type): NC -> usual dual 4, US/PAW -> usual dual 8
-#     (suggested in the message if dual is missing, never chosen for you);
-#   - whether it is fully relativistic (needed by spin: noncollinear).
-# The CONTENT of each file (its sha256) is part of the fingerprint of the run:
-# editing or replacing a pseudopotential of a started run is refused (new
-# prefix needed), moving or renaming it is not (e.g. a copy on another cluster).
-# The exchange-correlation functional is the one of the pseudopotentials.
-# The pseudopotentials and their cutoffs are your choice: XBulk does not use any
-# pseudopotential library, and finds the cutoff with the sweep (PART 2).
-# The folder is written in the pw.x input as an absolute path of the machine
-# that writes the input: write the inputs on the cluster.
+#           pseudos: {Element: file name, ...}      one entry per element
+# A relative folder starts from the folder of THIS file; "~" and $VARIABLES work.
+# What XBulk does: checks that each file exists, and writes the folder in the
+# pw.x inputs. The files are NOT read to decide anything: only the results file
+# quotes their type and suggested cutoffs, as a note next to your dual.
+# The functional is the one of the pseudopotentials.
 pseudo_dir:
-pseudos:                                 # one line per element, e.g.  Au: Au.upf
+pseudos:                                 # e.g.  {Au: Au.upf}
 
 
 # =============================================================================
 # dual                                                       REQUIRED
 # =============================================================================
-# Syntax:   dual: <number > 1>
-# Usual:    4 for norm-conserving pseudopotentials, 8 (or more) for ultrasoft
-#           and PAW. No default: it is a physical choice, like the structure.
-#           pw.x stops with dual <= 1 and warns below 4 ("ecutrho < 4*ecutwfc,
-#           are you sure?"); XBulk accepts what pw.x accepts.
-# What XBulk does: ecutrho = dual * ecutwfc in every calculation (charge-density
-# cutoff; ultrasoft and PAW pseudopotentials need the larger value).
+# Syntax:   dual: <number>
+# ecutrho = dual * ecutwfc in every calculation (charge-density cutoff).
+# Usual:    4 for norm-conserving pseudopotentials, 8-12 for ultrasoft and PAW.
+# Your choice: the results file reminds you what the pseudopotential files suggest.
 dual:
 
 
@@ -223,823 +158,222 @@ dual:
 # spin                                                       REQUIRED
 # =============================================================================
 # Syntax:   spin: none | collinear | noncollinear
-# No default: if missing, the message says what your pseudopotentials allow
-# (noncollinear needs a fully relativistic one).
-#
-#   none          no spin polarization (pw.x nspin = 1). starting_magnetization
-#                 must NOT be given.
-#   collinear     spin up and down (pw.x nspin = 2). Needs starting_magnetization
-#                 (or tot_magnetization in qe_overrides.system).
-#   noncollinear  magnetization free to point in any direction, WITH spin-orbit
-#                 (pw.x noncolin = .true., lspinorb = .true.). Needs at least one
-#                 fully relativistic pseudopotential (XBulk checks the files).
-#                 starting_magnetization is optional: without it the run is
-#                 non-magnetic, with spin-orbit.
-#
-# What XBulk does: writes those keys in &SYSTEM (qe_input._settings). They
-# cannot be set in qe_overrides.
+#   none          no spin polarization (pw.x nspin = 1)
+#   collinear     spin up and down (pw.x nspin = 2): give starting_magnetization
+#                 (or tot_magnetization in qe.system), pw.x needs one
+#   noncollinear  magnetization in any direction, WITH spin-orbit
+#                 (noncolin = .true., lspinorb = .true.): needs fully
+#                 relativistic pseudopotentials
 spin:
 
 
 # =============================================================================
-# starting_magnetization                                     OPTIONAL, no default
+# starting_magnetization                                     OPTIONAL
 # =============================================================================
 # Syntax:   starting_magnetization: {Element: value, ...}
-# Allowed:  values from -1 (all spins down) to 1 (all up), only for elements
-#           of the crystal. Elements left out start with 0.
-# Rules:    not allowed with spin: none; required with spin: collinear.
-# What XBulk does: writes starting_magnetization(i) with i = position of the
-# element in ATOMIC_SPECIES. XBulk never invents a value: it is always yours.
-# (ASE would write 0.0 instead: XBulk corrects that, see qe_input._set_magnetization.)
+# Values from -1 (all spins down) to 1 (all up); elements left out start at 0.
+# Written as starting_magnetization(i), i = position of the element in
+# ATOMIC_SPECIES (qe_input._set_magnetization: ASE would write 0.0).
 starting_magnetization:                  # e.g. {Fe: 0.5}
 
 
-# =============================================================================
-# Other physical settings                                    (no entries here)
-# =============================================================================
-# Smearing, van der Waals correction and the other pw.x physics settings have
-# defaults (PART 4, qe_overrides): gaussian smearing with degauss = 0.02 Ry,
-# DFT-D3 (version 4, Becke-Johnson damping, three-body term). Change them in
-# qe_overrides.system, e.g. {smearing: mv, degauss: 0.01, vdw_corr: none}.
-# Changing degauss changes the k-point convergence: start a new run (new prefix).
-#
-# Dipole correction: NOT for a bulk crystal. It corrects the artificial field
-# across the VACUUM of a slab (a surface model): a bulk cell is periodic in all
-# three directions and has no vacuum, so there is no dipole to correct, and
-# the sawtooth potential it adds would only perturb the crystal (and the
-# stress used by vc-relax). If you ever need it (e.g. a slab run with XBulk's
-# machinery), its pw.x keys go in qe_overrides and are checked like the others:
-#   control: {tefield: true, dipfield: true}
-#   system:  {edir: 3, emaxpos: 0.9, eopreg: 0.05, eamp: 0.0}
-
-
 # #############################################################################
 #
-#   PART 2. COMPUTATION: how it is computed
+#   PART 2. WHAT IS COMPUTED
 #
 # #############################################################################
 
 # =============================================================================
-# relax, vc_relax                                            OPTIONAL
+# mode                                                       REQUIRED
 # =============================================================================
-# Syntax:   relax: true | false          vc_relax: true | false
-# Default:  both false. Each one can be switched on alone, or both together.
-# (Old names initial_relax / initial_vc_relax are refused: they are not only
-# initial calculations.)
-# All their calculations use the converged cutoff and k-grid (they come after
-# the k-point sweep). Each result replaces the structure for all later
-# calculations (phases.py, with structure.relaxed_structure). If the
-# verification raises the cutoff or the grid, they are repeated with the new
-# values, and so are the E(V) and the verification.
+# Syntax:   mode: scf | relax+scf | vc-relax | vc-relax+relax
+# Every mode starts with the cutoff and k-point sweeps (scf, at your cell).
 #
-#   vc_relax: true
-#     - after the k-points: one pw.x "vc-relax" with cell_dofree = 'all': shape,
-#       VOLUME and atoms move to zero stress and forces. Its cell gives the
-#       starting lattice parameters and the starting volume of the E(V) sweep.
-#     - every E(V) point is a pw.x "vc-relax" with cell_dofree = 'shape': the
-#       volume is the one of the point, the shape (c/a, angles) and the atoms
-#       relax. So the E(V) curve is the lowest energy at each volume, and B0 is
-#       the true bulk modulus also for non-cubic crystals.
-#     - at the end: one more vc-relax 'shape' AT V0, starting from the shape
-#       interpolated from the E(V) points: its cell gives the lattice parameters
-#       at V0 (the interpolated ones stay in results.json as a cross-check).
-#     pw.x keeps the symmetry: a hex cell stays hex.
-#   vc_relax: false
-#     - every E(V) point is an scf: shape and crystal coordinates are the
-#       starting ones, only the volume changes.
+#   mode             after the sweeps        each E(V) point          at V0
+#   ---------------  ----------------------  -----------------------  -------------------------
+#   scf              nothing                 scf                      recheck only
+#   relax+scf        relax                   scf                      relax
+#   vc-relax         vc-relax 'all'          vc-relax 'shape'         vc-relax 'shape'
+#   vc-relax+relax   vc-relax 'all', relax   vc-relax 'shape'         vc-relax 'shape', relax
 #
-#   relax: true
-#     - after the k-points (after the vc-relax, in its cell, if there is one):
-#       one pw.x "relax": the cell is fixed, the atoms move to zero forces;
-#     - at the end, if vc_relax is false: one more relax at the minimum of the
-#       fit (starting structure scaled to V0). With vc_relax the final
-#       vc-relax 'shape' already relaxes the atoms.
-#   Neither: the lattice parameters at V0 are the starting ones scaled to V0.
-#
-# WHICH ONE TO USE
-#   crystal                                         examples            choice
-#   ---------------------------------------------   -----------------   ---------------
-#   cubic, every atom fixed by symmetry             fcc/bcc metals,     neither
-#                                                   diamond Si, NaCl,   (exact and the
-#                                                   CsCl, CaF2          cheapest)
-#   cubic cell, some atomic coordinate free         pyrite FeS2 (u),    relax
-#                                                   spinels (u)
-#   shape NOT fixed by symmetry (c/a, b/a, angles)  hcp Mg, Zn, Ti;     vc_relax
-#   (hex, tet, ortho, rhombo, mono, tric), with or  rutile TiO2,
-#   without free atomic coordinates                 wurtzite ZnO
-#   starting cell probably far from equilibrium     a guessed or a      vc_relax
-#   (more than a few %)                             strained structure
-#   both together: the vc-relax already relaxes the atoms; the relax that
-#   follows only polishes them in the same cell. Rarely needed.
-# Why it matters: with vc_relax false the scf E(V) keeps the starting shape at
-# every volume; if c/a changes with pressure (e.g. Zn), B0 comes out too large
-# (PLAN.md, section 2, phase B). examples/write_test_input.py warns when the
-# shape of your cell is not fixed by symmetry and vc_relax is false.
-# Cost: a vc-relax 'shape' point is a few scf (one per BFGS step) instead of one.
-relax:
-vc_relax:
+#   scf              the cell keeps its shape, the atoms keep their crystal
+#                    coordinates: right for crystals whose shape and atoms are
+#                    fixed by symmetry (fcc, bcc, diamond, ...).
+#   relax+scf        the atoms are relaxed once at the converged parameters, then
+#                    the E(V) points are scf with those (crystal) positions; at V0
+#                    the atoms are relaxed again.
+#   vc-relax         a vc-relax with cell_dofree = 'all' (shape, volume and atoms
+#                    free) finds the cell; its volume is the CENTRE of the E(V).
+#                    Each E(V) point is a vc-relax with cell_dofree = 'shape': the
+#                    volume is fixed, shape (c/a, angles) and atoms relax. At V0
+#                    one more vc-relax 'shape' gives the lattice parameters.
+#   vc-relax+relax   as vc-relax, with a relax of the atoms after the vc-relax
+#                    'all' and after the vc-relax 'shape' at V0, for consistency.
+#   Volumes of the E(V): the centre cell scaled isotropically (eos below).
+#   After every relax / vc-relax, and at V0, the convergence is RECHECKED at the
+#   new geometry (see convergence).
+mode:
 
 
 # =============================================================================
 # convergence                                                REQUIRED
 # =============================================================================
-# The two sweeps of the computational parameters (PLAN.md, section 2, phase A).
-# Each one makes nstep + 1 calculations: start, start + step, ..., start + nstep * step.
+# The sweeps: XBulk computes all the points of a sweep at once (a job array).
+#   ecutwfc: Ry. Cutoffs start, start + step, ..., start + nstep * step.
+#   kpoints: grids [n1, n2, n3] along the primitive reciprocal vectors, no shift
+#            (the grid contains Gamma). Grid i adds i * step to all three numbers.
+#            Every grid must respect the symmetry of the lattice (e.g. hex: n1 = n2):
+#            XBulk checks it and suggests a valid grid.
+#   The cutoff sweep uses the middle grid of the k-point sweep; the k-point sweep
+#   uses the chosen cutoff.
 #
-# What XBulk does (convergence.py, phases.py): the cutoff sweep is run at the
-# starting cell with the MIDDLE k-grid of the k-point sweep; then the k-point
-# sweep at the chosen cutoff. A point is converged when it and ALL the later
-# points agree within "tolerances" (energy per atom AND pressure), with at
-# least 3 later points. The first converged point is chosen. If no point is
-# converged, one more point is added at a time (same step), at most max_extra.
-# So: make the sweep long enough to have 3 points after the value you expect.
+# The rule: a point is converged when at least 3 later points have been computed
+# and the point and ALL later ones agree within energy_meV_atom (spread of the
+# energy per atom) and pressure_kbar (spread of the pressure). The chosen value is
+# the first converged point. If none is converged yet, one point is added with
+# the same step, at most max_extra points per sweep (then the run stops).
+#
+# The recheck: after a relax / vc-relax and at V0, the chosen point is computed
+# again at the new geometry, together with the most converged one of each sweep
+# (largest cutoff, densest grid). If they no longer agree within the
+# tolerances, the convergence is lost: the sweep is done again at the new
+# geometry from the chosen value, and the relax (or the E(V)) is repeated with
+# the new value.
 convergence:
-  # Plane-wave cutoff ecutwfc, in Ry (ecutrho = dual * ecutwfc).
-  # Syntax: {start: <Ry>, step: <Ry>, nstep: <integer>}
-  #   start, step: numbers > 0;  nstep: integer >= 0
-  # Example: {start: 50, step: 10, nstep: 5} gives 50, 60, ..., 100 Ry. Choose
-  # the range from the suggestions of your pseudopotential.
-  # The step is also the raise used by the verification (below).
   ecutwfc:
-    start:
-    step:
-    nstep:
-
-  # K-point grid (Monkhorst-Pack, no shift: the grid contains Gamma).
-  # Syntax: {start: [n1, n2, n3], step: <integer>, nstep: <integer>}
-  #   n1, n2, n3: integers >= 1, one per reciprocal vector of the PRIMITIVE cell
-  #   step: integer >= 1, added to ALL three numbers at each step
-  #   nstep: integer >= 0
-  # Example: {start: [12, 12, 12], step: 1, nstep: 8} gives 12 12 12, ..., 20 20 20.
-  # Axes linked by symmetry need compatible numbers: n n n for sc, bcc, fcc,
-  # rhombo, bct, ortho_bc, ortho_fc; n n m for tet, hex, ortho_c, mono_c;
-  # anything for ortho, mono, tric.
-  # What XBulk does (kpoints.py): checks EVERY grid of the sweep against the
-  # symmetry of the cell, and stops with a suggested grid if one is wrong.
-  # examples/write_test_input.py prints the k-spacing along each axis
-  # (1/Angstrom): the three numbers should be similar.
-  # The step is also the raise used by the verification (below).
+    start: 50                    # Ry
+    step: 10                     # Ry
+    nstep: 5                     # nstep + 1 cutoffs
   kpoints:
-    start:                               # [n1, n2, n3]
-    step:
-    nstep:
+    start: [8, 8, 8]
+    step: 2                      # added to all three numbers
+    nstep: 5                     # nstep + 1 grids
+  energy_meV_atom: 1.0           # OPTIONAL, default 1.0 meV/atom
+  pressure_kbar: 0.5             # OPTIONAL, default 0.5 kbar
+  max_extra: 10                  # OPTIONAL, default 10: points that may be added to a sweep
 
 
 # =============================================================================
 # eos                                                        OPTIONAL
 # =============================================================================
-# Syntax:   eos: {n_points: <integer >= 5>, volume_range: <number between 0 and 1>}
-# Default:  n_points: 9, volume_range: 0.05
-#
-# What XBulk does: n_points volumes equally spaced from (1 - volume_range) to
-# (1 + volume_range) times the starting volume (yours, or the one of the
-# vc-relax). Each volume is made by scaling the three primitive vectors by the
-# same factor (V / V_start)^(1/3) (Config.volume_factors). At each volume:
-# vc-relax with cell_dofree = 'shape' if vc_relax is true, else scf.
-# Then the Birch-Murnaghan fit of E(V) (eos.py) gives V0, E0, the bulk modulus
-# B0 (GPa) and B0'. If V0 falls outside the sampled volumes, one more volume is
-# added on that side (same step) and the fit repeated, at most max_extra times.
-# 5 points is the minimum: the fit has 4 parameters. With an odd n_points the
-# middle point is your cell itself.
+#   n_points:      volumes of the E(V); default 9 (the fit has 4 parameters)
+#   volume_range:  fraction; default 0.05: volumes from 0.95 to 1.05 x the centre,
+#                  equally spaced (odd n_points: the centre itself is a point)
+# The centre is your cell, or the cell of the vc-relax 'all'. XBulk does not
+# move or extend the interval: if V0 falls near an edge, choose a better centre.
+# The results file compares the errors of the fit with the tolerances above:
+# the rms of the energies (meV/atom) and the largest difference between the
+# pressure of pw.x and the one of the fit (kbar).
 eos:
-  n_points:
-  volume_range:
+  n_points: 9
+  volume_range: 0.05
 
 
 # =============================================================================
-# tolerances                                                 OPTIONAL
+# thresholds                                                 OPTIONAL
 # =============================================================================
-# Syntax:   tolerances: {energy_meV_atom: <number > 0>, pressure_kbar: <number > 0>}
-# Default:  energy_meV_atom: 1.0, pressure_kbar: 0.5
-# What XBulk does: largest difference allowed between a converged point and all
-# the later ones of a convergence sweep (energy per atom in meV, pressure in
-# kbar). Both must hold. The pressure is the stricter test: the E(V) minimum
-# depends on dE/dV.
-tolerances:
-  energy_meV_atom:
-  pressure_kbar:
+# pw.x convergence thresholds; the values below are the defaults.
+#   scf:      conv_thr (Ry): end of the scf cycle, in EVERY calculation
+#   relax:    etot_conv_thr (Ry), forc_conv_thr (Ry/bohr): end of a relax and of
+#             a vc-relax (energy change between two steps, largest force)
+#   vc_relax: press_conv_thr (kbar): end of a vc-relax (residual pressure)
+thresholds:
+  scf:
+    conv_thr: 1.0e-10
+  relax:
+    etot_conv_thr: 1.0e-4
+    forc_conv_thr: 1.0e-3
+  vc_relax:
+    press_conv_thr: 0.5
 
 
 # =============================================================================
-# max_extra                                                  OPTIONAL
+# qe                                                         OPTIONAL
 # =============================================================================
-# Syntax:   max_extra: <integer >= 0>
-# Default:  10
-# What XBulk does: most points that can be added to ONE sweep: a convergence
-# sweep that has not converged, or an E(V) sweep whose V0 is outside the
-# volumes. Then XBulk stops and asks you to change the sweep.
-max_extra:
-
-
-# =============================================================================
-# verification                                               OPTIONAL
-# =============================================================================
-# Syntax:   verification: {enabled: true|false, volume_tol: <percent>,
-#                          bulk_tol: <percent>, max_rounds: <integer >= 1>}
-# Default:  enabled: true, volume_tol: 0.1, bulk_tol: 1.0, max_rounds: 3
+# Any pw.x setting, by namelist, written in the inputs AS IT IS (not checked).
+# The values below are XBulk's defaults (used also for an entry you delete).
+# &IONS is written only in relax / vc-relax, &CELL only in vc-relax.
+# XBulk sets by itself: calculation, prefix, outdir, pseudo_dir, ecutwfc,
+# ecutrho, the spin keys, cell_dofree, ibrav = 0 and the cards; max_seconds is
+# the time of the job (cluster, #SBATCH --time) minus 900 s, unless you write it
+# in qe.control. A value of the "thresholds" section wins over the same key here.
 #
-# Why: the convergence sweeps test the energy and the pressure at ONE volume.
-# The verification tests what you actually want, V0 and B0.
-# What XBulk does (phase C, phases._start_round, _decide_round): after the E(V)
-# fit, the whole E(V) is computed twice more, at the same volumes:
-#   - with the next cutoff (chosen + ecutwfc.step), same k-grid;
-#   - with the next k-grid (chosen + kpoints.step), same cutoff.
-# Both must change V0 by less than volume_tol % AND B0 by less than bulk_tol %.
-#   Example: chosen 70 Ry and 12x12x12; E(V) at 80 Ry gives V0 0.05 % larger
-#   (< 0.1: fine) and B0 2 % smaller (> 1: NOT fine) -> the cutoff is raised
-#   to 80 Ry, and the check is repeated around 80 Ry (90 Ry and 13x13x13).
-# A raised value is kept for everything after (E(V), final calculation); with
-# relax / vc_relax those are repeated first with the raised value. After
-# max_rounds rounds without success the run stops: widen the tolerances or
-# check the pseudopotentials.
-# Noise of the fits: V0 and B0 come with standard errors (from the scatter of the
-# E(V) points around the fitted curve). For each comparison XBulk computes the
-# difference d and its noise s = sqrt(err1^2 + err2^2) (in %), and decides:
-#   d < tolerance              fine
-#   d >= tolerance, d > 2 s    a real change: the value is raised (as above)
-#   d >= tolerance, d <= 2 s   the change may be only noise: raising cannot be
-#                              judged, the run STOPS and says so. Reduce the
-#                              noise (qe_overrides electrons.conv_thr; with
-#                              vc_relax cell.press_conv_thr; eos.n_points) or
-#                              widen the tolerances, then XBulk run.
-#   A "fine" with 2 s >= tolerance is accepted with a warning (the fits cannot
-#   tell a change of that size from zero). XBulk status shows d +- s.
-# Cost: two more E(V) sweeps (2 x n_points calculations) per round.
-# enabled: false skips it (e.g. for a quick test).
-verification:
-  enabled:
-  volume_tol:
-  bulk_tol:
-  max_rounds:
-
-
-# =============================================================================
-# recheck                                                    OPTIONAL
-# =============================================================================
-# Syntax:   recheck: {enabled: true|false, volume_tol: <percent>,
-#                     spacing_tol: <percent>, max_passes: <integer >= 1>}
-# Default:  enabled: true, volume_tol: 5.0, spacing_tol: 5.0, max_passes: 3
-#
-# Why: the convergence sweeps choose a cutoff and a k-grid FOR ONE CELL, the
-# one where they run (your starting cell). The choice stays good if the final
-# cell is close to it: a few % of volume barely change the cutoff error, and
-# the k-point spacing changes only as V^(-1/3). If your guess was far off, the
-# choice was made for another crystal. E.g. the spacing of the k-points along
-# the third axis is |b3| / n3, and |b3| ~ 1/c: if the final c is 10 % shorter,
-# the same n3 samples that direction 10 % more coarsely than in the cell where
-# n3 was tested. The recheck finds this and repeats the sweeps at the right cell.
-#
-# What XBulk does (phases._recheck), at two moments:
-#   - after the vc-relax (if vc_relax): compares the vc-relaxed cell,
-#   - after the E(V) fit: compares the cell at V0,
-# with the cell where the sweeps were done, by two numbers:
-#   - the change of the volume, in %;
-#   - the largest change of the k-point spacing along one axis, with the chosen
-#     grid, in %. The spacing along axis i is |b_i| / n_i (b_i the reciprocal
-#     vector): it changes with the size AND with the shape (c/a) of the cell.
-# If both are within volume_tol and spacing_tol: nothing happens.
-# If one is larger: that cell becomes the new starting cell and the run starts
-# again from the cutoff sweep, with the sweeps as written in "convergence": a
-# new "pass". Earlier results stay in the files (keys "p2_..." in state.json).
-# A cutoff or grid raised by the verification in an earlier pass is kept: the
-# sweeps of the new pass choose their value or the raised one, the higher.
-#
-#   Example: you start fcc Au at a = 3.90 A (V = 14.83 A^3), but V0 = 17.0 A^3.
-#     The E(V) first adds volumes until V0 is inside (max_extra), then the fit.
-#     After the fit: volume change 14.6 % > 5 %  -> pass 2 starts at a = 4.08 A:
-#     cutoff sweep, k-point sweep, E(V) centred on 17.0 A^3, fit (V0 = 17.0 A^3,
-#     change 0 % -> fine), verification, ... done. With a = 4.05 A
-#     (V = 16.6 A^3, change 2.4 %) nothing would be repeated.
-#
-# max_passes counts every pass, the first included: if the geometry still
-# moves at the last one, the run stops (check the starting structure, or raise
-# the tolerances). enabled: false skips the check.
-# Cost: the whole convergence and E(V) again, for each new pass.
-recheck:
-  enabled:
-  volume_tol:
-  spacing_tol:
-  max_passes:
+# van der Waals: none by default. It is a choice of the functional, not something
+# a bulk calculation needs as such; it changes the lattice constant visibly in
+# some crystals (e.g. 5d metals like Au). To use DFT-D3 (Becke-Johnson damping,
+# three-body term), uncomment the three lines in system.
+# Dipole correction: NOT for a bulk crystal. It corrects the field across the
+# vacuum of a slab; a bulk cell is periodic in 3D and has no vacuum, so there is
+# nothing to correct (tefield / dipfield would only perturb the crystal).
+qe:
+  control:
+    disk_io: low                 # wavefunctions saved only at the end
+    tstress: true                # pressure: needed by XBulk
+    tprnfor: true                # forces
+    nstep: 200                   # largest number of ionic steps (relax, vc-relax)
+  system:
+    occupations: smearing
+    smearing: gauss              # gauss | mv | mp | fd
+    degauss: 0.02                # Ry; changing it changes the k-point convergence
+    # vdw_corr: dft-d3
+    # dftd3_version: 4
+    # dftd3_threebody: true
+  electrons:
+    diagonalization: david
+    electron_maxstep: 200        # largest number of scf iterations
+    mixing_mode: local-TF        # plain | TF | local-TF
+    mixing_beta: 0.33
+  ions:
+    ion_dynamics: bfgs
+  cell:
+    cell_dynamics: bfgs
 
 
 # #############################################################################
 #
-#   PART 3. CLUSTER: where and how the jobs run
-#   (these entries may change while a run is going on)
+#   PART 3. WHERE IT IS COMPUTED
 #
 # #############################################################################
+
+# =============================================================================
+# run_dir                                                    OPTIONAL
+# =============================================================================
+# Default: the folder of this file. The run lives in <run_dir>/<prefix>/:
+#   job.sh                       the job script (cluster, below)
+#   <n>_<phase>/<name>/          one folder per calculation: <name>.pwi, <name>.pwo,
+#                                the SLURM output, pw.x's files (outdir ./tmp)
+#   <prefix>_results.txt         the results
+# A relative folder starts from the folder of this file; "~" and $VARIABLES work.
+run_dir:
+
 
 # =============================================================================
 # cluster                                                    REQUIRED
 # =============================================================================
-# How every pw.x job is run with SLURM (XBulk/slurm.py). The values below are
-# those of leonardo (CINECA), GPU partition, QE 7.4.1: keep them unless you
-# change project, partition or QE version.
-#
-# Each phase of the run (e.g. the cutoff sweep) is ONE job array, one task per
-# calculation. Each task:
-#   1. runs the "setup" lines,
-#   2. runs  <pw_command> -input <name>.pwi > <name>.pwo   (XBulk adds -input and >),
-#   3. writes <name>.end (pw.x's exit code), and ends with that code.
-# Nothing else runs in the jobs (no python, no sbatch on the compute nodes):
-# the XBulk DAEMON, one background process of yours on the login node, looks at
-# every run every 2 minutes (XBulk daemon start --interval S to change it),
-# reads the outputs of the tasks that have ended, decides and submits the next
-# phase. "XBulk run" starts it if it is not running; "XBulk status" says if it
-# is. If the login node kills it (logout, reboot), "XBulk daemon start" (or
-# XBulk run) starts it again, or a crontab line does it for you (crontab -e; a
-# login shell and the full path, because cron knows neither ~/.local/bin nor the
-# modules):
-#   */10 * * * * bash -lc "$HOME/.local/bin/XBulk daemon start --quiet"
-# The jobs the daemon submits get the environment of your last "XBulk run" (kept
-# in ~/.xbulk/environment.json, readable by you only): load your modules before
-# XBulk run, as you would before sbatch.
-# To see the job scripts before submitting anything:
-#   python examples/write_test_input.py my.yaml   (<prefix>_inputs/jobs/, one per phase)
-#
-#   sbatch          SLURM options of every job, one per line. Each becomes a line
-#                   "#SBATCH --<option>=<value>" of the job script. Every option of
-#                   sbatch can be given (full list below). XBulk checks the NAME of
-#                   each one (XBulk/data/sbatch_options.yaml, the sbatch man page of
-#                   Slurm 26.11: typos get a hint), true/false for flags, and the
-#                   values it reads itself (time; nodes, ntasks, ntasks-per-node,
-#                   cpus-per-task, gpus-per-node, gres, compared with pw_command).
-#                   Everything else is checked by SLURM: every "XBulk run" gives the
-#                   job scripts to "sbatch --test-only" (nothing is submitted) and
-#                   stops with SLURM's message if it refuses them. Rules:
-#                   - LONG names without "--", with "-" between words (account, not A;
-#                     ntasks-per-node, not ntasks_per_node);
-#                   - options without a value (exclusive, contiguous, ...): write
-#                     true; false or empty leaves them out;
-#                   - time between quotes: YAML reads 02:00:00 without quotes as the
-#                     number 7200. It is the limit of EACH calculation.
-#   sbatch_by_kind  OPTIONAL. Options that replace those of sbatch for the jobs of
-#                   one kind of calculation, the others keep sbatch:
-#                     scf             cutoff and k-point sweeps; E(V) without vc_relax
-#                     relax           relax (relax: true)
-#                     vc-relax        the vc-relax 'all' (vc_relax: true)
-#                     vc-relax-shape  E(V) points and final calculation with vc_relax
-#                   e.g. a vc-relax needs more time than an scf:
-#                     sbatch_by_kind:
-#                       vc-relax:       {time: "06:00:00"}
-#                       vc-relax-shape: {time: "04:00:00"}
-#                   An override can change a value or switch a flag off (false); it
-#                   cannot remove an option of sbatch.
-#   setup           list of shell lines before pw.x: exports, module load, ...
-#   pw_command      how to launch pw.x, WITHOUT -input and without < >.
-#                   -nk: number of pools (groups of k-points); with one GPU per
-#                   task (one MPI process) it is 1.
-#
-# What XBulk checks across sbatch, setup and pw_command (for every kind), when the
-# numbers are written as such ($SLURM_NTASKS, $SLURM_CPUS_PER_TASK always pass):
-#   - mpirun -np / srun -n = the tasks of the job (ntasks, or nodes x ntasks-per-node);
-#   - pw.x -ni, -nk, -nb divide the MPI processes (pw.x stops otherwise); -nt (task
-#     groups) divides the processes of a band group, and is refused with GPUs;
-#     -nd is a square (1, 4, 9, ...) not above the processes (pw.x would silently
-#     use a smaller square);
-#   - OMP_NUM_THREADS=<n> in setup, and PE=<n> of mpirun --map-by = cpus-per-task;
-#   - at least as many tasks per node as GPUs per node (pw.x: one GPU per process).
-#
-# max_seconds of pw.x: XBulk writes time - 900 s for each kind (2 hours -> 6300 s),
-# so pw.x stops by itself before SLURM kills it and the run restarts it. If you set
-# max_seconds in qe_overrides.control, yours is used for every kind, and it must be
-# at least 300 s below the time of every kind (XBulk checks it).
-#
-# Submitting needs a time (in sbatch, or for every kind in sbatch_by_kind) and
-# pw_command. To only write inputs on another machine
-# (examples/write_test_input.py) the section may stay as it is.
-#
-# ON A CLUSTER NEVER USED BEFORE, first run   XBulk check my.yaml   (it waits for
-# nothing). On the login node it asks squeue, gives the job scripts of the run
-# to "sbatch --test-only" (SLURM checks account, partition, gres, time, ...
-# without submitting), starts python as the daemon will (a detached process),
-# looks for a mail command (with notify) and for crontab. Then it submits one
-# small job with the options of the tasks (10 minutes), which tests on the node
-# what the run needs: pw.x after the setup lines, the run folder and the scratch
-# writable. "XBulk check my.yaml" again shows the report; "XBulk check my.yaml
-# --new" starts over. Files in <run folder>/check/.
-# XBulk asks SLURM about its jobs with squeue only (no sacct: the accounting
-# database is not configured on every cluster).
-#
-# Example for a CPU-only cluster (adapt partition, account, modules, cores per
-# node; pools -nk must divide the MPI processes, 32 here):
-#   cluster:
-#     sbatch:
-#       account: my_project
-#       partition: cpu
-#       time: "02:00:00"
-#       nodes: 1
-#       ntasks-per-node: 32
-#       cpus-per-task: 1
-#     setup:
-#       - export OMP_NUM_THREADS=1
-#       - module purge
-#       - module load quantum-espresso
-#     pw_command: "mpirun -np $SLURM_NTASKS pw.x -nk 4"
-# (end of the CPU example)
-#
-# ALL THE OPTIONS OF sbatch (option: value; meaning). Many work only if the cluster
-# is configured for them: XBulk checks the names, sbatch --test-only the rest.
-#   ---- account, queue and priority
-#     account: <text>
-#         project (budget) to charge
-#     partition: <text>
-#         partition(s), comma separated
-#     qos: <text>
-#         quality of service, comma list = order of preference
-#     reservation: <text>
-#         named reservation(s) to use
-#     priority: an integer or TOP
-#         job priority (Slurm operators and administrators only)
-#     nice: true | <n>
-#         lower the priority by this amount (true: 100; negative needs privileges)
-#     wckey: <text>
-#         workload characterization key (ignored unless TrackWCKey)
-#     comment: <text>
-#         free comment, shown by sacct
-#     extra: <text>
-#         free string; node filter if the cluster enables extra_constraints
-#     kv: a JSON object, e.g. '{"run": "Au"}'
-#         metadata document (JSON object, at most 1 MiB)
-#     mcs-label: <text>
-#         MCS group or label (only with an MCS plugin)
-#     licenses: <text>
-#         licenses or other resources required
-#     resources: <text>
-#         hierarchical resources, e.g. flat:2,natural:1
-#     runtime: <text>
-#         runtime plugin of the job
-#   ---- time
-#     time: "[d-]h:mm:ss"
-#         time limit of each calculation
-#     time-min: "[d-]h:mm:ss"
-#         smallest acceptable time limit (backfill may lower time down to it)
-#     begin: <text>
-#         do not start before this time (e.g. 16:00, now+1hour, 2026-12-24T08:00:00)
-#     deadline: <text>
-#         remove the job if it cannot end before this time
-#     delay-boot: <n>
-#         minutes to wait before rebooting nodes for the requested features
-#     switches: <count>[@<max wait time>]
-#         most leaf switches, and how long to wait for them
-#     mem-update: <margin %>@<delay>
-#         once, after <delay>, lower the memory limit to usage + margin %
-#   ---- nodes and tasks
-#     nodes: <n> | "<min>-<max>"
-#         number of nodes (or <min>-<max>)
-#     ntasks: <n>
-#         number of tasks (MPI processes) in total
-#     ntasks-per-node: <n>
-#         tasks per node (a maximum if ntasks is also given)
-#     ntasks-per-socket: <n>
-#         tasks per socket
-#     ntasks-per-core: <n>
-#         tasks per core
-#     ntasks-per-gpu: <n>
-#         tasks per allocated GPU
-#     mincpus: <n>
-#         at least this many logical CPUs per node
-#     sockets-per-node: <n>
-#         nodes with at least this many sockets
-#     cores-per-socket: <n>
-#         nodes with at least this many cores per socket
-#     threads-per-core: <n>
-#         nodes with at least this many threads per core
-#     extra-node-info: <sockets>[:<cores>[:<threads>]]
-#         nodes with at least these sockets, cores, threads
-#     overcommit: true
-#         allow more than one task per CPU
-#     oversubscribe: true
-#         share the nodes with other jobs
-#     exclusive: true | user | mcs | topo
-#         do not share the nodes (true), or share only with the same user, MCS or topology segment
-#     core-spec: <n>
-#         cores per node reserved for the system (implies exclusive)
-#     thread-spec: <n>
-#         threads per node reserved for the system (implies exclusive)
-#     use-min-nodes: true
-#         with a range of nodes, prefer the smaller count
-#     spread-job: true
-#         spread the job over as many nodes as possible
-#   ---- which nodes
-#     constraint: <text>
-#         required node features (& and, | or)
-#     prefer: <text>
-#         preferred node features (tried first)
-#     batch: <text>
-#         features of the node that runs the script (subset of constraint)
-#     nodelist: <text>
-#         these nodes
-#     nodefile: <text>
-#         the nodes listed in this file
-#     exclude: <text>
-#         not these nodes
-#     contiguous: true
-#         contiguous nodes (depends on the topology plugin)
-#     segment: <n>
-#         segment size for block/ring/torus3d topology
-#     consolidate-segments: true
-#         put the segments in one block (topology/block only)
-#     spread-segments: true
-#         keep base-block nodes out of separate segments (topology/block only)
-#     reboot: true
-#         reboot the nodes before the job (if the cluster allows it)
-#     network: <text>
-#         network resources (HPE Slingshot; system dependent)
-#   ---- CPUs
-#     cpus-per-task: <n>
-#         CPUs per task (OpenMP threads of each MPI process)
-#     cpus-per-gpu: <n>
-#         CPUs per allocated GPU
-#     hint: compute_bound | memory_bound | multithread | nomultithread
-#         binding hint for the application
-#     cpu-freq: <p1>[-<p2>][:<governor>]
-#         CPU frequency or governor of the job steps
-#   ---- memory
-#     mem: <n>[K|M|G|T]
-#         memory per node (0: all of it)
-#     mem-per-cpu: <n>[K|M|G|T]
-#         memory per CPU (0: all the memory of the node)
-#     mem-per-gpu: <n>[K|M|G|T]
-#         memory per GPU
-#     mem-bind: <text>
-#         memory binding of the tasks (NUMA; only none or local are recommended)
-#     tmp: <n>[K|M|G|T]
-#         temporary disk space per node
-#   ---- GPUs and other generic resources
-#     gres: "gpu[:type][:n],..."
-#         generic resources per node, e.g. gpu:1
-#     gres-flags: multiple-tasks-per-sharing | disable-binding | enforce-binding | enforce-links |
-#           ignore-links | one-task-per-sharing
-#         binding of the generic resources
-#     gpus: [type:]<n>
-#         GPUs of the whole job ([type:]count)
-#     gpus-per-node: [type:]<n>
-#         GPUs per node ([type:]count)
-#     gpus-per-socket: [type:]<n>
-#         GPUs per socket ([type:]count)
-#     gpus-per-task: [type:]<n>
-#         GPUs per task ([type:]count)
-#     gpu-bind: <text>
-#         binding of tasks to GPUs (same as tres-bind=gres/gpu:...)
-#     gpu-freq: <text>
-#         GPU (memory) frequency of the job steps
-#     tres-bind: <text>
-#         binding of tasks to generic resources, e.g. gres/gpu:closest
-#     tres-per-task: <text>
-#         resources per task, e.g. cpu=4,gres/gpu=1
-#   ---- task placement
-#     distribution: <text>
-#         how tasks are placed on nodes, sockets and cores
-#   ---- failures and restarts
-#     requeue: true | expedite
-#         the job may be requeued (e.g. after a node failure)
-#     no-requeue: true
-#         the job is never requeued
-#     no-kill: true | off
-#         keep the allocation if a node fails
-#     oom-kill-step: true | 0 | 1
-#         kill the whole step when one task runs out of memory
-#     signal: <text>
-#         send a signal before the time limit
-#     wait-all-nodes: 0 | 1
-#         1: start only when all nodes are ready
-#     max-pids: a positive integer or max
-#         most processes/threads per step and node (cgroup v2)
-#   ---- notifications (SLURM's own, about the jobs; XBulk's mails: notify, below)
-#     mail-type: <value>[,<value>...]
-#         events that send an e-mail, comma separated (ARRAY_TASKS: one mail per task). Values:
-#         NONE, BEGIN, END, FAIL, REQUEUE, ALL, INVALID_DEPEND, STAGE_OUT, TIME_LIMIT,
-#         TIME_LIMIT_90, TIME_LIMIT_80, TIME_LIMIT_50, ARRAY_TASKS
-#     mail-user: <text>
-#         who receives the e-mails (default: you)
-#   ---- input/output and environment
-#     open-mode: append | truncate
-#         append to the SLURM logs or overwrite them
-#     export: <text>
-#         environment variables passed to the job (default ALL)
-#     export-file: <text>
-#         read NAME=value variables from this file
-#     get-user-env: true
-#         load your login environment
-#     propagate: true | <value>[,<value>...]
-#         resource limits (ulimit) passed to the nodes. Values: ALL, NONE, AS, CORE, CPU, DATA,
-#         FSIZE, MEMLOCK, NOFILE, NPROC, RSS, STACK
-#     container: <text>
-#         absolute path of an OCI container bundle
-#     container-id: <text>
-#         name of the OCI container
-#     bb: <text>
-#         burst buffer specification
-#     bbf: <text>
-#         file with the burst buffer specification
-#     layout: <text>
-#         opaque key=value layout for plugins and prologs (at most 1024 bytes)
-#     relay-io: yes | no
-#         relay output to an aggregate location (RelayIOPlugin)
-#     acctg-freq: <text>
-#         accounting sampling intervals
-#     profile: <value>[,<value>...]
-#         detailed profiling data to collect. Values: all, none, Energy, Task, Lustre, Network
-#     ignore-pbs: true
-#         ignore #PBS and #BSUB lines of the script
-#     verbose: true
-#         more messages from sbatch
-#     stepmgr: true
-#         per-job step management (needs PrologFlags=contain)
-#     resv-ports: true | <n>
-#         reserve communication ports (Cray PMI only)
-#
-# NOT ALLOWED (XBulk writes them itself, or they would break the run; the reason
-# is in the error message):
-#     job-name, output, error, array, parsable, chdir, wrap, input, dependency,
-#     kill-on-invalid-dep, hold, wait, test-only, quiet, help, usage, version, clusters,
-#     cluster-constraint, uid, gid, user
-cluster:
-  sbatch:
-    account: AIFAC_S07_172                 # project to charge (CINECA budget)
-    partition: boost_usr_prod              # leonardo GPU nodes
-    time: "02:00:00"                       # per calculation; keep the quotes
-    nodes: 1
-    ntasks-per-node: 1                     # MPI processes
-    cpus-per-task: 8                       # OpenMP threads per process
-    gres: "gpu:1"                          # one GPU per calculation
-  sbatch_by_kind:                          # e.g. vc-relax: {time: "06:00:00"}
-  setup:
-    - export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
-    - export OMP_PLACES=cores
-    - export OMP_PROC_BIND=close
-    - module purge
-    - module load profile/chem-phys
-    - module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas
-  pw_command: "mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1"
-
-
-# =============================================================================
-# notify                                                     OPTIONAL
-# =============================================================================
-# Syntax:   notify:
-#             email: <address>         (or your user name on the cluster)
-# Empty or missing (also an empty email): NO e-mails. Everything is in the log
-# of the run anyway (XBulk log my.yaml, <run folder>/xbulk.log).
-#
-# What XBulk does: the XBulk daemon (on the login node) writes to this address
-# with the mail command of the login node (mail or mailx, else sendmail):
-#   "XBulk <prefix>: done"      the run has ended, with V0, B0, B0' and the cell
-#   "XBulk <prefix>: stopped"   the run has stopped, with the reason (a failed
-#                               calculation, a sweep that does not converge, ...)
-#   "XBulk <prefix>: error"     the daemon could not move the run on (e.g. sbatch
-#                               refused); it tries again at every cycle, and
-#                               writes again only if the error changes
-# A pw.x run that XBulk restarts by itself (stopped by max_seconds) sends nothing.
-# If the login node has no mail command, "XBulk status my.yaml" warns, and
-# XBulk check says so. May change while a run is going on.
-# (SLURM's own mails about the jobs: mail-type / mail-user in cluster.sbatch.)
-notify:
-  email:                                 # e.g. name.surname@university.it
-
-
-# =============================================================================
-# run_dir, scratch_dir, max_restarts, max_retries, keep_tmp  OPTIONAL
-# =============================================================================
-# Where a run keeps its files, and how it treats pw.x's own files. Folders:
-# environment variables ($WORK, $SCRATCH) and ~ are expanded on the cluster; a
-# relative folder starts from this YAML's folder.
-# Both folders (after expansion, the run folder included) must NOT contain
-# spaces, %, quotes or \ : they are written in the job scripts, where SLURM
-# reads "#SBATCH --output=<run folder>/..." without quoting and takes % for a
-# placeholder. XBulk refuses them when it reads the YAML. If the folder of this
-# YAML has a space, set run_dir to one without.
-#
-# run_dir       Syntax: run_dir: <folder>        Default: the folder of this YAML
-#               Each run has its own folder, <run_dir>/<prefix>/:
-#                 input.yaml       a copy of this file (refreshed by every
-#                                  "XBulk run" of this file); the jobs read it
-#                 state.json       what has been decided (the memory of the run)
-#                 xbulk.log        what happened, line by line
-#                 1_cutoff/, 2_kpoints/, ...   <name>.pwi, <name>.pwo of each phase
-#                 jobs/            job scripts and SLURM logs
-#                 results/         results.json, CSV tables, plots (PNG and PDF)
-#               The folder can be given to every command instead of this YAML.
-#               Do not move it while the run is going on.
-# scratch_dir   Syntax: scratch_dir: <folder>    Default: $SCRATCH/XBulk if $SCRATCH
-#               exists (leonardo), else <run folder>/tmp
-#               pw.x's outdir (wavefunctions, <name>.save) goes to
-#               <scratch_dir>/<prefix>/<phase>/.
-# max_restarts  Syntax: max_restarts: <integer >= 0>    Default: 5
-#               A calculation stopped by max_seconds is submitted again with
-#               restart_mode = 'restart' (pw.x goes on from its files in the
-#               scratch), at most this many times; then the run stops.
-# max_retries   Syntax: max_retries: <integer >= 0>     Default: 2
-#               A calculation LOST TO THE CLUSTER runs again from scratch, at most
-#               this many times; then the run stops (XBulk run resumes it, with
-#               new retries). Lost to the cluster: its task ended without writing
-#               its marker (pw.x did not finish) and SLURM says NODE_FAIL,
-#               PREEMPTED or BOOT_FAIL, or no longer knows the task (the usual
-#               case: squeue forgets ended tasks after a few minutes).
-#               Never run again by itself: a pw.x that failed (an error, a
-#               killed process: the marker says so), CANCELLED (a scancel, also
-#               yours: if squeue has already forgotten it, it is run again),
-#               TIMEOUT, OUT_OF_MEMORY, a job script that failed (FAILED).
-#               0: every such failure stops the run.
-# keep_tmp      Syntax: keep_tmp: true | false   Default: false
-#               false: pw.x's files of a calculation are deleted from the scratch
-#               as soon as it has ended well (only the .pwo is needed).
-#               true: they are kept (e.g. for a later nscf, bands, pdos).
-run_dir:
-scratch_dir:
-max_restarts:
-max_retries:
-keep_tmp:
-
-
-# #############################################################################
-#
-#   PART 4. qe_overrides: any other pw.x setting
-#
-# #############################################################################
-
-# =============================================================================
-# qe_overrides                                               OPTIONAL
-# =============================================================================
-# Passed to pw.x as written.
-# Syntax:   qe_overrides:
-#             <namelist>: {<key>: <value>, ...}
-#   namelist: control, system, electrons, ions, cell
-#   key:      the pw.x name (see the pw.x input documentation, INPUT_PW)
-#   value:    one number, text, true/false. Fortran numbers like 1d-9 are accepted.
-#
-# XBULK'S DEFAULTS, which these settings replace (qe_input.DEFAULTS, RELAX_DEFAULTS)
-#   every calculation:
-#     control:   restart_mode = 'from_scratch'
-#                disk_io = 'low'            wavefunctions written only at the end
-#                max_seconds = time - 900 s of each kind (PART 3, cluster); 6300 s
-#                                           without a time. Yours: 300 s below every time
-#                tstress = .true.           keep it: XBulk needs the pressure
-#                tprnfor = .true.           forces printed
-#     system:    occupations = 'smearing'
-#                smearing = 'gauss'
-#                degauss = 0.02             Ry
-#                vdw_corr = 'dft-d3'        (none switches the vdW correction off)
-#                dftd3_version = 4          Becke-Johnson damping
-#                dftd3_threebody = .true.
-#     electrons: diagonalization = 'david'
-#                electron_maxstep = 200
-#                conv_thr = 1e-10           Ry
-#                mixing_mode = 'local-TF'
-#                mixing_beta = 0.33
-#   relax, vc-relax and vc-relax 'shape', in addition:
-#     control:   nstep = 200                ionic steps
-#                etot_conv_thr = 1e-4       Ry
-#                forc_conv_thr = 1e-3       Ry/bohr
-#     ions:      ion_dynamics = 'bfgs'
-#   vc-relax and vc-relax 'shape', in addition:
-#     cell:      cell_dynamics = 'bfgs'
-#                press_conv_thr = 0.5       kbar
-#
-# SET BY XBULK in every input (NOT allowed here):
-#   control:  calculation (scf, relax, vc-relax), prefix (the calculation name),
-#             outdir (in scratch_dir), pseudo_dir; restart_mode = 'restart' for
-#             a calculation stopped by max_seconds and submitted again
-#   system:   ibrav = 0, nat, ntyp (from the structure), ecutwfc (the sweep),
-#             ecutrho (= dual * ecutwfc), nspin / noncolin / lspinorb (spin),
-#             starting_magnetization (its own entry, PART 1)
-#   cell:     cell_dofree ('all' for the vc-relax, 'shape' for the E(V) points
-#             and the final calculation)
-#   also not allowed: celldm, a, b, c, cosab, cosac, cosbc (the cell is given
-#   as CELL_PARAMETERS).
-#
-# CHECKS: every entry is checked against the pw.x 7.5 database
-# XBulk/data/pw_input.yaml (XBulk/pw_keys.py), and XBulk stops, with a
-# suggestion, if:
-#   - the key does not exist (degaus) or is in the wrong namelist (nstep under system);
-#   - the value has the wrong type: true/false for logical keys, an integer for
-#     integer keys (nstep: 2.5 is refused), a number for real keys, a text for
-#     text keys;
-#   - the key has a fixed list of values and the value is not in it
-#     (smearing: gaus). pw.x distinguishes upper/lower case: local-TF, not local-tf;
-#   - the value is out of range (degauss: -0.01, mixing_beta: 0);
-#   - a relation between keys is broken, in any of the calculations XBulk
-#     writes, also with XBulk's own settings: e.g. ion_dynamics: damp is fine
-#     for relax, but in a vc-relax XBulk uses cell_dynamics = bfgs, and then
-#     pw.x would ignore damp. The message names the keys, their values and the
-#     place in the pw.x source where the rule comes from.
-# Indexed keys are written with their index in quotes, e.g. "hubbard_occ(1,1)": 0.5.
-qe_overrides:
-  # Fill as  <key>: <value>  under the right namelist, only to change a
-  # default listed above or to add a pw.x key, e.g.
-  #   control:
-  #     disk_io: nowf
-  #     max_seconds: 20000           # yours: at least 300 s below the time of every kind
-  #   system:
-  #     smearing: mv
-  #     vdw_corr: none
-  #   electrons:
-  #     conv_thr: 1e-9
-  #   cell:
-  #     press_conv_thr: 0.1          # vc-relax: stress threshold (kbar), default 0.5
-  control:
-  system:
-  electrons:
-  ions:
-  cell:
+# The job script, ALL its lines and only those, after "|" (indented). The same
+# script runs every calculation of the run; XBulk submits it as a job array
+# (sbatch --array, one task per calculation of a sweep) and writes it in
+# <run folder>/job.sh, adding two lines right after the #SBATCH lines:
+#     XBULK_NAME=<name of this task's calculation>
+#     cd <its folder>
+# So the pw.x line must read  $XBULK_NAME.pwi  and write  $XBULK_NAME.pwo,
+# as in the example. XBulk also gives sbatch --job-name, --chdir and --array:
+# do not write them here. #SBATCH --time sets pw.x's max_seconds (time - 900 s).
+# Everything else is up to you: XBulk does not check it.
+# Example: leonardo (CINECA), GPU partition, QE 7.4.1.
+cluster: |
+  #!/bin/bash
+  #SBATCH --account=AIFAC_S07_172
+  #SBATCH --partition=boost_usr_prod
+  #SBATCH --time=02:00:00
+  #SBATCH --nodes=1
+  #SBATCH --ntasks-per-node=1
+  #SBATCH --cpus-per-task=8
+  #SBATCH --gres=gpu:1
+  export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+  export OMP_PLACES=cores
+  export OMP_PROC_BIND=close
+  module purge
+  module load profile/chem-phys
+  module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas
+  mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1 -in $XBULK_NAME.pwi > $XBULK_NAME.pwo

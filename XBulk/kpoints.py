@@ -11,9 +11,8 @@ The idea in three steps:
 
 Who uses this module:
 - qe_input.pw_input calls check_grid, so no input is written with a bad grid
-- structure.crystal_symmetries starts from lattice_symmetries
-- examples/write_test_input.py calls check_sweep and spacings; orchestrator.advance
-  calls check_sweep; phases.geometry_change calls spacings (the recheck)
+- config.load_config calls check_sweep
+- spacings: written in the results file (planned: output.py)
 """
 
 import itertools
@@ -46,7 +45,7 @@ def lattice_symmetries(cell):
 
     Row i of R says where the reciprocal vector b_i goes:
     b_i -> sum over j of R[i, j] * b_j.
-    Used by find_conflict, suggest_grid and structure.crystal_symmetries.
+    Used by find_conflict and suggest_grid.
 
     A symmetry keeps all lengths and angles. These are stored in the metric
     G = B B^T (G[i, j] = b_i . b_j), so R is a symmetry when R G R^T = G.
@@ -119,7 +118,7 @@ def check_sweep(cell, sweep):
     """Check every grid of a config.KpointSweep.
 
     All of them, because adding a step can break a grid that was valid. Used by
-    examples/write_test_input.py and orchestrator.advance, before the first submission.
+    config.load_config, before anything is submitted.
     """
     for grid in sweep.grids:
         check_grid(cell, grid)
@@ -130,8 +129,7 @@ def spacings(cell, grid):
 
     check_grid cannot see a grid that is symmetric but too coarse along one axis.
     These three numbers help the user: they should be similar.
-    Printed by examples/write_test_input.py; compared before and after a
-    change of the cell by phases.geometry_change (the recheck).
+    Written in the results file (planned: output.py).
     """
     # axis=1: length of each row, i.e. of each reciprocal vector
     return np.linalg.norm(reciprocal_vectors(cell), axis=1) / np.array(grid)

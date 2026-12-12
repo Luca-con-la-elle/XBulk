@@ -1,109 +1,43 @@
-# =============================================================================
-# XBulk example: bulk gold, fcc, one atom per cell.
-# Same physics settings as the hand-written inputs of Au_Interface/step_1.
-# Every option is explained in ../input_template.yaml (same parts, same order);
-# here only the values and why they were chosen.
-#
-#   python examples/write_test_input.py examples/Au_fcc.yaml     (every .pwi, no SLURM)
-#   XBulk run examples/Au_fcc.yaml [--dry-run]                   (the run on SLURM)
-#   XBulk status examples/Au                                     (the run folder)
-# The run folder is examples/Au/ (run_dir = this folder, prefix Au).
-# =============================================================================
-
-
-# #############################################################################
-#   PART 1. PHYSICS
-# #############################################################################
-
-prefix: Au                               # run folder examples/Au/, names Au_ecut_...
-
+# Example: bulk gold, fcc, mode scf (cubic: shape and atoms fixed by symmetry).
+# Every entry is explained in input_template.yaml.
+#   XBulk run examples/Au_fcc.yaml     -> run folder examples/Au/
+prefix: Au
 structure:
   bravais: fcc
-  a: 4.08                                # Angstrom: experimental value, the starting guess
+  a: 4.08                                # Angstrom: experimental value, centre of the E(V)
   positions_crystal:
     - [Au, 0.0, 0.0, 0.0]                # one atom at the origin of the primitive cell
-
 pseudo_dir: ../../pseudopots             # relative to this file
 pseudos: {Au: Au.upf}                    # norm-conserving, fully relativistic
-
-dual: 4                                  # Au.upf is norm-conserving (4 is the usual value)
-
+dual: 4                                  # norm-conserving: 4 is the usual value
 spin: noncollinear                       # spin-orbit (Au.upf is fully relativistic)
 starting_magnetization: {Au: 0.1}        # as in the hand-written inputs; gold ends non-magnetic
-
-# Smearing and vdW: XBulk's defaults (gauss, degauss 0.02 Ry, DFT-D3), see PART 4.
-# Dipole correction: not for a bulk crystal (template, PART 1).
-
-
-# #############################################################################
-#   PART 2. COMPUTATION
-# #############################################################################
-
-# fcc with the atom fixed by symmetry: the scf E(V) is exact, no relax needed
-relax: false
-vc_relax: false
-
+mode: scf
 convergence:
-  ecutwfc: {start: 50, step: 10, nstep: 5}          # Ry: 50, 60, ..., 100
-  kpoints: {start: [12, 12, 12], step: 1, nstep: 8}  # 12x12x12 ... 20x20x20 (fcc: n n n)
-
-eos:
-  n_points: 9                            # volumes from 0.95 to 1.05 x the starting one
-  volume_range: 0.05
-
-tolerances:
+  ecutwfc: {start: 50, step: 10, nstep: 5}           # Ry: 50, 60, ..., 100
+  kpoints: {start: [12, 12, 12], step: 1, nstep: 8}  # 12x12x12 ... 20x20x20
   energy_meV_atom: 1.0
   pressure_kbar: 0.5
-
-max_extra: 10
-
-verification:                            # E(V) also at +10 Ry and at +1 k-point
-  enabled: true
-  volume_tol: 0.1                        # percent on V0
-  bulk_tol: 1.0                          # percent on B0
-  max_rounds: 3
-
-recheck:                                 # repeat the sweeps if the cell moves > 5 %
-  enabled: true
-  volume_tol: 5.0
-  spacing_tol: 5.0
-  max_passes: 3
-
-
-# #############################################################################
-#   PART 3. CLUSTER (leonardo GPU, QE 7.4.1)
-# #############################################################################
-
-cluster:
-  sbatch:
-    account: AIFAC_S07_172                 # project to charge (CINECA budget)
-    partition: boost_usr_prod              # leonardo GPU nodes
-    time: "02:00:00"                       # per calculation; keep the quotes
-    nodes: 1
-    ntasks-per-node: 1                     # MPI processes
-    cpus-per-task: 8                       # OpenMP threads per process
-    gres: "gpu:1"                          # one GPU per calculation
-  setup:
-    - export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
-    - export OMP_PLACES=cores
-    - export OMP_PROC_BIND=close
-    - module purge
-    - module load profile/chem-phys
-    - module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas
-  pw_command: "mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1"
-
-# run_dir, scratch_dir: defaults (this folder; $SCRATCH/XBulk on leonardo)
-max_restarts: 5
-max_retries: 2                           # calculations lost to the cluster run again
-keep_tmp: false
-
-
-# #############################################################################
-#   PART 4. qe_overrides (XBulk's defaults are listed in the template)
-# #############################################################################
-
-qe_overrides:
-  control:
-    disk_io: nowf                        # do not save the wavefunctions at all (default: low)
-  electrons:
-    conv_thr: 1e-9                       # scf energy threshold (Ry; default 1e-10)
+  max_extra: 10
+eos: {n_points: 9, volume_range: 0.05}   # volumes from 0.95 to 1.05 x the starting one
+thresholds:
+  scf: {conv_thr: 1.0e-9}
+qe:
+  control: {disk_io: nowf}               # do not save the wavefunctions at all
+  system: {occupations: smearing, smearing: gauss, degauss: 0.02}
+cluster: |
+  #!/bin/bash
+  #SBATCH --account=AIFAC_S07_172
+  #SBATCH --partition=boost_usr_prod
+  #SBATCH --time=02:00:00
+  #SBATCH --nodes=1
+  #SBATCH --ntasks-per-node=1
+  #SBATCH --cpus-per-task=8
+  #SBATCH --gres=gpu:1
+  export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+  export OMP_PLACES=cores
+  export OMP_PROC_BIND=close
+  module purge
+  module load profile/chem-phys
+  module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas
+  mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1 -in $XBULK_NAME.pwi > $XBULK_NAME.pwo

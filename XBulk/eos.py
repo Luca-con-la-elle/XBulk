@@ -22,8 +22,8 @@ Units: E in eV and V in Angstrom^3, for the same amount of matter (per cell or
 per atom); B0 is computed in eV/Angstrom^3 and given in GPa; pressures in kbar
 (as pw.x prints them). 1 GPa = 10 kbar.
 
-Used by phases.py (E(V) fit, verification, final calculation) and results.py
-(tables and plots; plotting.py draws what results.py computes).
+Used by the workflow (planned: workflow.py: E(V) fit, cell at V0) and the
+results file (planned: output.py).
 Tests: tests/test_eos.py (synthetic data with noise, ASE's own fit, the real
 Au data of Au_Interface/step_1).
 """
@@ -62,8 +62,8 @@ def birch_murnaghan_pressure(volume, v0, b0, b0_prime):
 @dataclass(frozen=True)
 class EosFit:
     """The result of fit_eos. Values with their standard errors (sigma, from the
-    covariance matrix of the fit). Made by fit_eos; used by phases.py and by
-    results.py (energy and pressure of the fit in tables and plots)."""
+    covariance matrix of the fit). Made by fit_eos; used by the workflow and the
+    results file (planned: workflow.py, output.py)."""
     e0: float               # eV
     v0: float               # Angstrom^3
     b0: float               # GPa
@@ -104,7 +104,7 @@ def fit_eos(volumes, energies):
          (a typical value). a <= 0 means the points have no minimum: error;
       2. scipy.optimize.curve_fit (least squares) from that guess;
       3. errors: square roots of the diagonal of the covariance matrix.
-    Raises EosError. Used by phases.fit_sweep.
+    Raises EosError. Used by the workflow (planned: workflow.py).
     """
     volumes = np.asarray(volumes, dtype=float)
     energies = np.asarray(energies, dtype=float)
@@ -150,8 +150,8 @@ def pressure_deviation(fit, volumes, pressures):
     The cross-check of PLAN.md, phase B: if the fit describes the points well,
     P_fit = -dE/dV must agree with the pressure pw.x computes from the stress
     tensor. A large, systematic deviation points to an unconverged cutoff
-    (Pulay stress) or to a bad fit. Used by phases._fit_or_extend (stored in
-    state.json, then in the tables and plots of results.py).
+    (Pulay stress) or to a bad fit. Its largest value is compared with the
+    pressure tolerance in the results file (planned: output.py).
     """
     volumes = np.asarray(volumes, dtype=float)
     return np.asarray(pressures, dtype=float) - fit.pressure(volumes)
@@ -165,7 +165,7 @@ def scaled_parameters(parameters, volume_start, volume):
     are made exactly like this (Config.volume_factors); for a vc-relax-shape
     sweep see shape_at_volume.
     parameters: e.g. {"a": 4.08} or {"a": 2.9, "c": 4.7}; lengths Angstrom, angles degrees.
-    Used by phases.final_parameters."""
+    Used by the results file (planned: output.py), mode scf."""
     s = (volume / volume_start) ** (1 / 3)
     return {k: (v if k in ANGLES else v * s) for k, v in parameters.items()}
 
@@ -180,7 +180,7 @@ def _polynomial_at(xs, ys, x, order):
 
 def shape_at_volume(bravais, cells, volume, order=2):
     """Cell at `volume` from the relaxed cells of a vc-relax-shape E(V) sweep:
-    interpolated SHAPE, exact volume (interpolation "A", PLAN.md, phase B).
+    interpolated SHAPE, exact volume.
 
     bravais: the lattice name (config.Structure.bravais), or None for cell_vectors
     cells:   the relaxed cell of each E(V) point (rows, Angstrom), e.g. PwOutput.cell
@@ -200,8 +200,8 @@ def shape_at_volume(bravais, cells, volume, order=2):
       3. the cell of that shape (with a = 1, lattice.primitive_vectors) is
          scaled by (volume / its volume)^(1/3): its volume is exactly `volume`.
     Returns the primitive vectors (rows, Angstrom); lattice.parameters_from_vectors
-    gives the parameters. Used by the final calculation at V0 (phases._start_final)
-    as its starting cell, and as a cross-check of its result.
+    gives the parameters. Used for the starting cell of the vc-relax 'shape'
+    at V0 (planned: workflow.py).
     """
     cells = [np.asarray(c, dtype=float) for c in cells]
     if not cells:

@@ -6,24 +6,24 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from XBulk.config import (Cluster, Config, ConfigError, CutoffSweep, KpointSweep, LATTICE_PARAMETERS,
-                          Structure)
+from XBulk.config import (THRESHOLDS, Config, ConfigError, CutoffSweep, KpointSweep,
+                          LATTICE_PARAMETERS, Structure)
 from XBulk.lattice import parameters_from_vectors, primitive_vectors, volume
-from XBulk.pw_keys import check_entry
-from XBulk.qe_input import DEFAULTS, RELAX_DEFAULTS, calculation_name, pw_input
+from XBulk.qe_input import calculation_name, pw_input
 
 
 # A Config made by hand, without reading any file. Keywords make clear which
 # field is which; only the fields used by qe_input matter here.
-def make_config(positions, magnetization, structure=None, spin="collinear", prefix="t"):
+def make_config(positions, magnetization, structure=None, spin="collinear", prefix="t",
+                cluster="#!/bin/bash\n#SBATCH --time=02:00:00\npw.x\n"):
     structure = structure or Structure("hex", {"a": 3.0, "c": 5.0}, None, positions)
     return Config(
         structure=structure, prefix=prefix, spin=spin, pseudo_dir=Path("/pp"),
-        pseudos={"Ni": "Ni.upf", "Au": "Au.upf"}, ecutwfc=CutoffSweep(50, 10, 1),
-        kpoints=KpointSweep((8, 8, 4), 1, 1), cluster=Cluster(), dual=4.0, energy_tol=1.0,
-        pressure_tol=0.5, eos_points=9, volume_range=0.05, relax=False,
-        vc_relax=False, max_extra=10, starting_magnetization=magnetization,
-        qe_overrides={})
+        pseudos={"Ni": "Ni.upf", "Au": "Au.upf"}, dual=4.0,
+        starting_magnetization=magnetization, mode="scf", ecutwfc=CutoffSweep(50, 10, 1),
+        kpoints=KpointSweep((8, 8, 4), 1, 1), energy_tol=1.0, pressure_tol=0.5, max_extra=10,
+        eos_points=9, volume_range=0.05, thresholds=THRESHOLDS, qe={},
+        cluster=cluster, run_dir=Path("/runs"))
 
 
 # ------------------------------------------------------------------ lattice.py
@@ -132,19 +132,19 @@ def test_calculations(kind, pw, dofree):
     assert (f"cell_dofree      = '{dofree}'" in cell) if dofree else ("cell_dofree" not in cell)
 
 
-# qe_input.DEFAULTS: written in every calculation, scf included
+# qe_input.DEFAULTS and config.THRESHOLDS: written in every calculation, scf included
+# (max_seconds = 2 h - 900 s, from the job script of make_config). No vdW.
 EVERY = {
     "CONTROL": ["restart_mode     = 'from_scratch'", "disk_io          = 'low'",
-                "max_seconds      = 6300"],
+                "max_seconds      = 6300", "tstress          = .true."],
     "SYSTEM": ["occupations      = 'smearing'", "smearing         = 'gauss'",
-               "vdw_corr         = 'dft-d3'", "dftd3_version    = 4",
-               "dftd3_threebody  = .true."],
+               "degauss          = 0.02"],
     "ELECTRONS": ["diagonalization  = 'david'", "electron_maxstep = 200",
-                  "mixing_mode      = 'local-TF'", "mixing_beta      = 0.33"],
+                  "mixing_mode      = 'local-TF'", "mixing_beta      = 0.33",
+                  "conv_thr         = 1e-10"],
 }
-# qe_input.RELAX_DEFAULTS: (namelist, line) and the kinds that must have it
+# (namelist, line) and the kinds that must have it
 ONLY = [
-    ("CONTROL", "nstep            = 200", ("relax", "vc-relax", "vc-relax-shape")),
     ("CONTROL", "etot_conv_thr    = 0.0001", ("relax", "vc-relax", "vc-relax-shape")),
     ("CONTROL", "forc_conv_thr    = 0.001", ("relax", "vc-relax", "vc-relax-shape")),
     ("IONS", "ion_dynamics     = 'bfgs'", ("relax", "vc-relax", "vc-relax-shape")),
@@ -157,7 +157,7 @@ ONLY = [
 def test_default_settings(kind):
     text = pw_input(make_config(HCP, {"Ni": 0.5}), 50, (8, 8, 4), kind)
     for name, lines in EVERY.items():
-        assert all(line in namelist(text, name) for line in lines)
+        assert all(line in namelist(text, name) for line in lines), name
     # present only in the kinds listed, absent (also the key) in the others
     for name, line, kinds in ONLY:
         key = line.split()[0]
@@ -165,37 +165,31 @@ def test_default_settings(kind):
             assert line in namelist(text, name)
         else:
             assert key not in text
+    assert "vdw_corr" not in text and "tefield" not in text
 
 
-# XBulk's own defaults must pass the same check as the user's overrides
-def test_defaults_are_pw_keys():
-    tables = [DEFAULTS] + list(RELAX_DEFAULTS.values())
-    for table in tables:
-        for name, values in table.items():
-            assert all(check_entry(name, key, value) is None
-                       for key, value in values.items()), (name, values)
-
-
-# A Config made by hand skips load_config: pw_input itself must refuse settings
-# that break a relation, and only in the calculations where they are broken
-def test_relations_checked_when_writing():
-    config = replace(make_config(HCP, {"Ni": 0.5}), qe_overrides={"ions": {"ion_dynamics": "damp"}})
-    assert "ion_dynamics     = 'damp'" in pw_input(config, 50, (8, 8, 4), "relax")
-    with pytest.raises(ConfigError, match="vc-relax inputs"):
-        pw_input(config, 50, (8, 8, 4), "vc-relax")
-
-
-# The user's qe_overrides win over both DEFAULTS and RELAX_DEFAULTS
-def test_overrides_win_over_defaults():
-    config = replace(make_config(HCP, {"Ni": 0.5}), qe_overrides={
+# The "qe" section wins over the defaults, "thresholds" over both; values are
+# not checked (an unknown key goes to pw.x as it is)
+def test_qe_and_thresholds_win_over_defaults():
+    config = replace(make_config(HCP, {"Ni": 0.5}), qe={
         "control": {"disk_io": "nowf", "forc_conv_thr": 1e-4},
-        "system": {"smearing": "mv", "vdw_corr": "none"},
-        "cell": {"press_conv_thr": 0.1}})
+        "system": {"smearing": "mv", "vdw_corr": "dft-d3", "not_a_key": 3},
+        "cell": {"press_conv_thr": 0.1}},
+        thresholds={**THRESHOLDS, "vc_relax": {"press_conv_thr": 0.2}})
     text = pw_input(config, 50, (8, 8, 4), "vc-relax")
-    assert "disk_io          = 'nowf'" in text and "forc_conv_thr    = 0.0001" in text
-    assert "smearing         = 'mv'" in text and "vdw_corr         = 'none'" in text
-    assert "press_conv_thr   = 0.1" in text
+    assert "disk_io          = 'nowf'" in text
+    assert "forc_conv_thr    = 0.001" in text          # thresholds.relax wins over qe
+    assert "smearing         = 'mv'" in text and "vdw_corr         = 'dft-d3'" in text
+    assert "not_a_key        = 3" in text
+    assert "press_conv_thr   = 0.2" in text
     assert "cell_dynamics    = 'bfgs'" in text          # not overridden: still there
+
+
+# &IONS / &CELL values of the user are not written in an scf
+def test_ions_and_cell_only_where_read():
+    config = replace(make_config(HCP, {"Ni": 0.5}), qe={"ions": {"ion_dynamics": "damp"}})
+    assert "ion_dynamics" not in pw_input(config, 50, (8, 8, 4), "scf")
+    assert "ion_dynamics     = 'damp'" in pw_input(config, 50, (8, 8, 4), "relax")
 
 
 def test_volume_factor_in_input():
@@ -252,29 +246,22 @@ def test_prefix_in_input_is_the_name():
 
 # ---------------------------------------------------- max_seconds from the time
 
-# Each kind gets time - 900 s (qe_input.MAX_SECONDS_MARGIN) of its own jobs:
-# cluster.sbatch, or cluster.sbatch_by_kind for that kind
-TIMES = Cluster(sbatch={"time": "02:00:00"},
-                by_kind={"vc-relax": {"time": "06:00:00"}, "relax": {"time": "1-00:00:00"}})
-
-
-@pytest.mark.parametrize("kind, seconds", [
-    ("scf", 6300), ("vc-relax-shape", 6300), ("vc-relax", 20700), ("relax", 85500)])
-def test_max_seconds_from_time(kind, seconds):
-    config = replace(make_config(HCP, {"Ni": 0.5}), cluster=TIMES)
-    assert f"max_seconds      = {seconds}\n" in pw_input(config, 50, (8, 8, 4), kind)
+# max_seconds = time of the job script - 900 s (config.walltime_seconds)
+@pytest.mark.parametrize("line, seconds", [
+    ("#SBATCH --time=02:00:00", 6300), ("#SBATCH --time 1-00:00:00", 85500),
+    ("#SBATCH -t 90", 4500), ('#SBATCH --time="06:00:00"', 20700)])
+def test_max_seconds_from_time(line, seconds):
+    config = make_config(HCP, {"Ni": 0.5}, cluster=f"#!/bin/bash\n{line}\npw.x\n")
+    for kind in ("scf", "vc-relax"):
+        assert f"max_seconds      = {seconds}\n" in pw_input(config, 50, (8, 8, 4), kind)
 
 
 def test_max_seconds_of_the_user_wins():
-    config = replace(make_config(HCP, {"Ni": 0.5}), cluster=TIMES,
-                     qe_overrides={"control": {"max_seconds": 3000}})
-    for kind in ("scf", "vc-relax"):
-        assert "max_seconds      = 3000\n" in pw_input(config, 50, (8, 8, 4), kind)
+    config = replace(make_config(HCP, {"Ni": 0.5}), qe={"control": {"max_seconds": 3000}})
+    assert "max_seconds      = 3000\n" in pw_input(config, 50, (8, 8, 4))
 
 
 def test_max_seconds_without_time():
-    """No time limit (e.g. write_test_input.py on a YAML without cluster):
-    the 6300 s of DEFAULTS."""
-    assert DEFAULTS["control"]["max_seconds"] == 6300
-    assert "max_seconds      = 6300\n" in pw_input(make_config(HCP, {"Ni": 0.5}), 50,
-                                                     (8, 8, 4), "relax")
+    """No #SBATCH --time: pw.x's own default (no max_seconds in the input)."""
+    text = pw_input(make_config(HCP, {"Ni": 0.5}, cluster="#!/bin/bash\npw.x\n"), 50, (8, 8, 4))
+    assert "max_seconds" not in text

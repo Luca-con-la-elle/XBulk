@@ -1,27 +1,27 @@
 """The references in the comments and docstrings of XBulk/*.py must exist.
 
-CLAUDE.md asks every function to say who uses it ("Used by orchestrator._submit,
-config.Cluster.options"). Such lines go stale when code is renamed or moved,
+CLAUDE.md asks every function to say who uses it ("Used by qe_input.pw_input,
+config.Config.volume_factors"). Such lines go stale when code is renamed or moved,
 and nothing would notice: this test does. It reads every comment (tokenize:
 the same tokens Python reads, so code is never mistaken for a comment) and
 every docstring (ast: of the module, classes and functions; other strings,
 e.g. the YAML keys in error messages, "kpoints.start", are not references)
 of every module, finds the references
 
-    <module>.<name>             e.g. phases.compare_fits, slurm.job_states
-    <module>.<Class>.<name>     e.g. config.Cluster.options
+    <module>.<name>             e.g. eos.fit_eos, qe_input.pw_input
+    <module>.<Class>.<name>     e.g. config.Config.max_seconds
 
 where <module> is a module of the package, and checks that <name> exists in
 that module (and <name> in that class).
 
 Not references, and skipped:
-- file names: "results.json", "slurm.py", "state.json" (EXTENSIONS);
+- file names: "results.json", "config.py" (EXTENSIONS);
 - the middle of a longer chain: in "config.kpoints.step" only
   "config.kpoints" is checked (the regex wants no "." or letter before the
   module name);
-- places in the YAML: "cluster.sbatch_by_kind" (YAML_KEYS);
-- variables named like a module: "config.run_folder" is the Config object,
-  "cluster.watchdog" the Cluster object. For the modules of OBJECTS a name
+- places in the YAML (YAML_KEYS, empty for now);
+- variables named like a module: "config.run_folder" is the Config object.
+  For the modules of OBJECTS a name
   is also accepted if it is an attribute or a field of that class.
 """
 
@@ -40,14 +40,10 @@ PACKAGE = Path(__file__).parents[1] / "XBulk"
 MODULES = sorted(p.stem for p in PACKAGE.glob("*.py") if not p.stem.startswith("__"))
 
 # a module name used, in the text, for the object of its main class
-OBJECTS = {"config": ("Config", "Cluster"), "cluster": ("Cluster",)}
+OBJECTS = {"config": ("Config",)}
 
-# "cluster.<key>" is also a place in the YAML (cluster.sbatch_by_kind): the keys
-# of the cluster section, read from the code of cluster.read_cluster (its
-# mapping(..., optional=(...)) call), so that this list cannot go stale
-YAML_KEYS = {"cluster": set(re.findall(
-    r'"([\w-]+)"', re.search(r'optional=\(("sbatch".*?)\)',
-                             (PACKAGE / "cluster.py").read_text(), re.S)[1]))}
+# "<module>.<key>" that is a place in the YAML, not a name of the module
+YAML_KEYS = {}
 
 # words after a "." that make a file name, not a reference
 EXTENSIONS = {"py", "json", "yaml", "yml", "log", "txt", "csv", "png", "pdf", "sh", "end",
@@ -109,8 +105,7 @@ def all_references():
 
 
 def test_the_package_has_modules():
-    assert {"config", "orchestrator", "phases", "slurm"} <= set(MODULES)
-    assert {"sbatch", "sbatch_by_kind", "setup", "pw_command"} == YAML_KEYS["cluster"]
+    assert {"config", "qe_input", "eos", "convergence"} <= set(MODULES)
 
 
 def test_references_exist():
@@ -120,10 +115,10 @@ def test_references_exist():
 
 
 @pytest.mark.parametrize("text, found", [
-    ("Used by orchestrator._submit and slurm.job_states.", True),
-    ("Used by orchestrator.no_such_function.", False),
-    ("see config.Cluster.no_such_method", False),
-    ("written to results.json and slurm.py", None),
+    ("Used by qe_input.pw_input and config.load_config.", True),
+    ("Used by qe_input.no_such_function.", False),
+    ("see config.Config.no_such_method", False),
+    ("written to results.json and config.py", None),
     ("config.kpoints.step", True),           # Config field, then a chain: fine
 ])
 def test_the_checker_itself(text, found):
