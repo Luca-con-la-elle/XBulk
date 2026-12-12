@@ -896,7 +896,7 @@ notify:
 
 
 # =============================================================================
-# run_dir, scratch_dir, max_restarts, keep_tmp               OPTIONAL
+# run_dir, scratch_dir, max_restarts, max_retries, keep_tmp  OPTIONAL
 # =============================================================================
 # Where a run keeps its files, and how it treats pw.x's own files. Folders:
 # environment variables ($WORK, $SCRATCH) and ~ are expanded on the cluster; a
@@ -926,6 +926,18 @@ notify:
 #               A calculation stopped by max_seconds is submitted again with
 #               restart_mode = 'restart' (pw.x goes on from its files in the
 #               scratch), at most this many times; then the run stops.
+# max_retries   Syntax: max_retries: <integer >= 0>     Default: 2
+#               A calculation LOST TO THE CLUSTER runs again from scratch, at most
+#               this many times; then the run stops (XBulk run resumes it, with
+#               new retries). Lost to the cluster: its task ended without writing
+#               its marker (pw.x did not finish) and SLURM says NODE_FAIL,
+#               PREEMPTED or BOOT_FAIL, or no longer knows the task (the usual
+#               case: squeue forgets ended tasks after a few minutes).
+#               Never run again by itself: a pw.x that failed (an error, a
+#               killed process: the marker says so), CANCELLED (a scancel, also
+#               yours: if squeue has already forgotten it, it is run again),
+#               TIMEOUT, OUT_OF_MEMORY, a job script that failed (FAILED).
+#               0: every such failure stops the run.
 # keep_tmp      Syntax: keep_tmp: true | false   Default: false
 #               false: pw.x's files of a calculation are deleted from the scratch
 #               as soon as it has ended well (only the .pwo is needed).
@@ -933,6 +945,7 @@ notify:
 run_dir:
 scratch_dir:
 max_restarts:
+max_retries:
 keep_tmp:
 
 

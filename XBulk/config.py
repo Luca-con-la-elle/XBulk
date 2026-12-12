@@ -219,6 +219,8 @@ class Config:
     # a run then keeps the folder it started with (orchestrator.scratch_root)
     scratch_given: bool = False
     max_restarts: int = 5          # restarts of a run stopped by max_seconds
+    max_retries: int = 2           # runs again of a calculation lost to the cluster
+                                   # (node failure, ...): orchestrator._collect
     verification: Verification = Verification()   # phase C settings
     recheck: Recheck = Recheck()   # repeat the convergence sweeps if the geometry moves
     keep_tmp: bool = False         # keep pw.x's files in the scratch after a good run
@@ -489,7 +491,8 @@ def _folder(value, name, base):
 
 # Top-level entries that only say WHERE and HOW the run is done: they may
 # change while a run is going on (e.g. more time), the others may not.
-OPERATIONAL = ("cluster", "run_dir", "scratch_dir", "max_restarts", "keep_tmp", "max_extra",
+OPERATIONAL = ("cluster", "run_dir", "scratch_dir", "max_restarts", "max_retries", "keep_tmp",
+               "max_extra",
                "verification", "recheck", "notify")
 
 
@@ -604,8 +607,8 @@ def load_config(path, base=None, default_prefix=None):
              required=("structure", "pseudo_dir", "pseudos", "convergence", "cluster"),
              optional=("prefix", "spin", "dual", "tolerances", "eos", "relax",
                        "vc_relax", "max_extra", "starting_magnetization",
-                       "qe_overrides", "run_dir", "scratch_dir", "max_restarts", "keep_tmp",
-                       "verification", "recheck", "notify"))
+                       "qe_overrides", "run_dir", "scratch_dir", "max_restarts", "max_retries",
+                       "keep_tmp", "verification", "recheck", "notify"))
 
     # 2. Crystal and pseudopotentials
     structure = _structure(data["structure"])
@@ -682,6 +685,7 @@ def load_config(path, base=None, default_prefix=None):
                      else None),
         scratch_given="scratch_dir" in data,
         max_restarts=_integer(data.get("max_restarts", 5), "max_restarts", 0),
+        max_retries=_integer(data.get("max_retries", 2), "max_retries", 0),
         keep_tmp=_boolean(data.get("keep_tmp", False), "keep_tmp"),
         verification=_verification(data.get("verification", {})),
         recheck=_recheck(data.get("recheck", {})),

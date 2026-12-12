@@ -138,14 +138,116 @@ def test_failure_stops_and_submit_retries(make_yaml, cluster, config_of):
 
 def test_task_died_without_marker(make_yaml, cluster, config_of):
     """A task killed by SLURM writes no marker: when squeue no longer lists it
-    and the others have ended, the daemon collects it and stops the run on it."""
-    config = start(make_yaml, cluster, config_of)
+    and the others have ended, the daemon collects it. Without retries
+    (max_retries: 0) the run stops on it."""
+    config = start(make_yaml, cluster, config_of, lambda d: d.update(max_retries=0))
     first, *others = cluster.active()
     cluster.finish(config, first, kind="nothing", marker=False, advance_now=False)
     for job_task in others[:-1]:
         assert "still queued or running" in cluster.finish(config, job_task, converging)
     message = cluster.finish(config, others[-1], converging)
     assert "no output" in message and message.startswith("stopped")
+    assert "max_retries (0) reached" in message
+
+
+def test_a_task_lost_to_the_cluster_runs_again(make_yaml, cluster, config_of):
+    """No marker and squeue no longer lists it (a node failure, the usual
+    case): the calculation runs again from scratch, at most max_retries times
+    (default 2); the reason of each retry is kept and shown by status; then
+    the run stops as before."""
+    config = start(make_yaml, cluster, config_of)
+    first, *others = cluster.active()
+    cluster.finish(config, first, kind="error", marker=False, advance_now=False)
+    for task in others:
+        cluster.finish(config, task, converging)
+    for retry in (1, 2):
+        calc = cluster.task(config, cluster.active()[0])
+        assert calc["retries"] == retry and calc["status"] == "submitted"
+        assert len(calc["retry_log"]) == retry and "without its marker" in calc["retry_log"][-1]
+        assert list((config.run_folder / "1_cutoff").glob("*.pwo.failed"))
+        message = cluster.finish(config, cluster.active()[0], kind="nothing", marker=False)
+    assert message.startswith("stopped") and "max_retries (2) reached" in message
+    assert "~ run again:" in status_text(config, cluster)
+    # the user looks at it and resumes: the retries start again
+    advance(config, run=cluster)
+    assert cluster.task(config, cluster.active()[0])["retries"] == 0
+
+
+@pytest.mark.parametrize("slurm_state, retried", [
+    ("NODE_FAIL", True), ("PREEMPTED", True), ("BOOT_FAIL", True),
+    ("CANCELLED", False), ("TIMEOUT", False), ("OUT_OF_MEMORY", False), ("FAILED", False)])
+def test_only_failures_of_the_cluster_are_retried(make_yaml, cluster, config_of, slurm_state,
+                                                  retried):
+    """While squeue still lists the ended task (MinJobAge), its state says why:
+    a node failure or a preemption is the cluster's (run again); a scancel,
+    the time limit, the memory, a failed job script are not (the run stops)."""
+    config = start(make_yaml, cluster, config_of)
+    cluster.linger = True
+    first, *others = cluster.active()
+    cluster.finish(config, first, kind="nothing", marker=False, advance_now=False,
+                   slurm_state=slurm_state)
+    for task in others:
+        message = cluster.finish(config, task, converging)
+    assert message.startswith("stopped") is not retried
+    assert ("submitted job" in message) is retried
+
+
+def test_a_failed_pw_x_is_not_retried(make_yaml, cluster, config_of):
+    """With its marker the task ended normally, whatever pw.x did (an error, a
+    killed process: exit code 137): that is the calculation's problem, not the
+    cluster's. The run stops, no retry."""
+    config = start(make_yaml, cluster, config_of)
+    first, *others = cluster.active()
+    cluster.finish(config, first, kind="error", exit_code=137, advance_now=False)
+    for task in others:
+        message = cluster.finish(config, task, converging)
+    assert message.startswith("stopped") and "out of memory" in message
+
+
+def test_marker_grace(make_yaml, cluster, config_of, monkeypatch):
+    """A task that left the queue without its marker waits MARKER_GRACE s: the
+    marker may only be late (a network file system). If it comes, the task
+    is collected as a normal one; the wait starts when the task is first seen
+    ended, also while other tasks still run."""
+    from XBulk import orchestrator
+    now = [1000.0]
+    monkeypatch.setattr(orchestrator, "MARKER_GRACE", 120)
+    monkeypatch.setattr(orchestrator, "clock", lambda: now[0])
+    config = start(make_yaml, cluster, config_of)
+    first, second, *others = cluster.active()
+    cluster.finish(config, first, converging, marker=False, advance_now=False)
+    for task in [second] + others:
+        message = cluster.finish(config, task, converging)
+    assert "waiting up to 120 s" in message
+    now[0] += 60
+    assert "waiting up to 120 s" in advance(config, run=cluster, resume=False)
+    # the marker arrives: collected at once, as done
+    calc = cluster.task(config, first)
+    (config.run_folder / "1_cutoff" / f"{calc['name']}.end").write_text("0\n")
+    advance(config, run=cluster, resume=False)
+    calc = next(c for c in load_state(config.run_folder)["calculations"].values()
+                if c["name"] == calc["name"])
+    assert calc["status"] == "done" and "unseen_since" not in calc
+
+
+def test_marker_grace_ends(make_yaml, cluster, config_of, monkeypatch):
+    """No marker within MARKER_GRACE: collected as it is (here its output is
+    complete: done)."""
+    from XBulk import orchestrator
+    now = [1000.0]
+    monkeypatch.setattr(orchestrator, "MARKER_GRACE", 120)
+    monkeypatch.setattr(orchestrator, "clock", lambda: now[0])
+    config = start(make_yaml, cluster, config_of)
+    first, *others = cluster.active()
+    name = cluster.task(config, first)["name"]
+    cluster.finish(config, first, converging, marker=False, advance_now=False)
+    for task in others:
+        cluster.finish(config, task, converging)
+    now[0] += 121
+    assert "waiting" not in advance(config, run=cluster, resume=False)
+    calc = next(c for c in load_state(config.run_folder)["calculations"].values()
+                if c["name"] == name)
+    assert calc["status"] == "done" and calc["retries"] == 0
 
 
 def test_submit_while_running(make_yaml, cluster, config_of):
@@ -509,7 +611,7 @@ def test_slurm_log_of_a_failed_task(make_yaml, cluster, config_of):
 
 
 def test_task_without_marker_says_why(make_yaml, cluster, config_of):
-    config = start(make_yaml, cluster, config_of)
+    config = start(make_yaml, cluster, config_of, lambda d: d.update(max_retries=0))
     first, *others = cluster.active()
     # pw.x killed in the middle: a partial output, no marker
     cluster.finish(config, first, kind="error", marker=False, advance_now=False)

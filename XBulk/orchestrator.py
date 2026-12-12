@@ -40,6 +40,7 @@ import hashlib
 import logging
 import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -59,6 +60,25 @@ from .structure import build_atoms
 
 # Messages go to the logger "XBulk"; runs.setup_logging sends them to xbulk.log
 log = logging.getLogger("XBulk")
+
+# A task that has left the queue without its marker is collected only after
+# this many seconds (review of 2026-12-11): the marker is written on the node,
+# and the login node may see the file a little later (attribute caches of a
+# network file system), so a task that ended well must not be taken for dead
+# at once. About one cycle of the daemon.
+MARKER_GRACE = 120          # s
+# The clock of MARKER_GRACE: time.time, replaced in the tests
+clock = time.time
+
+# SLURM states of a task that ended without its marker because of the
+# CLUSTER, not of the calculation (decision of 2026-12-11): it is run again
+# from scratch, at most max_retries times (_collect, _retry). A task squeue
+# no longer lists (state unknown) counts too: the usual cause of a task
+# without its marker. Not retried, because running it again would end the same
+# way or because someone chose it: CANCELLED (scancel), TIMEOUT (the time
+# limit, before max_seconds stopped pw.x), OUT_OF_MEMORY, DEADLINE (--deadline
+# passed), FAILED (the job script itself failed: a folder, the setup lines).
+INFRASTRUCTURE_STATES = {"NODE_FAIL", "PREEMPTED", "BOOT_FAIL", "REVOKED"}
 
 
 # ------------------------------------------------------------------- helpers
@@ -221,7 +241,8 @@ def _resume(config, state):
     state["stop_reason"] = None
     for calc in phase_calculations(state, state["phase"]):
         if calc["status"] == "failed":
-            calc.update(status="pending", restarts=0, problems=[], job=None)
+            # the user has looked at it: the retries start again from 0
+            calc.update(status="pending", restarts=0, retries=0, problems=[], job=None)
             calc["retry_output"] = True
             _clean_scratch(config, state, calc)
 
@@ -242,13 +263,22 @@ def _step(config, state, run):
         if len(ended) < len(submitted):
             # Ask SLURM (squeue: once per cycle of the daemon). A task that has
             # left the queue, or is listed as ended, but has no marker died
-            # (walltime, node failure): collect it as it is. If squeue fails,
-            # SlurmError goes up: no task is taken for dead on a missing answer.
+            # (node failure, time limit) or its marker is not visible yet: it
+            # is collected after MARKER_GRACE seconds, as it is. If squeue
+            # fails, SlurmError goes up: no task is taken for dead on a
+            # missing answer.
             states = job_states(sorted({c["job"].split("_")[0] for c in submitted}), run)
             active = [c for c in submitted if c not in ended
                       and not is_finished(states.get(c["job"]))]
+            unseen = [c for c in submitted if c not in ended and c not in active]
+            for calc in unseen:
+                calc.setdefault("unseen_since", clock())
             if active:
                 return f"{phase}: {len(active)} calculation(s) still queued or running"
+            waiting = [c for c in unseen if clock() - c["unseen_since"] < MARKER_GRACE]
+            if waiting:
+                return (f"{phase}: {len(waiting)} task(s) left the queue without their marker: "
+                        f"waiting up to {MARKER_GRACE} s for it before collecting them")
         _collect(config, state, submitted, states)
 
     # 2. A failed calculation stops the run: the user must look at it
@@ -308,11 +338,17 @@ def _collect(config, state, calcs, states=None):
         had_marker = _marker(config, calc).exists()
         calc["exit_code"] = _exit_code(_marker(config, calc))
         _marker(config, calc).unlink(missing_ok=True)
+        calc.pop("unseen_since", None)
+        # lost to the cluster (no marker, a state of INFRASTRUCTURE_STATES or
+        # none): run it again from scratch instead of stopping the run
+        lost = not had_marker and (states.get(calc["job"]) is None
+                                   or states.get(calc["job"]) in INFRASTRUCTURE_STATES)
         if not output.exists():
             problems = ["no output: the task ended before pw.x started"]
             problems += _slurm_problems(config, state, calc, had_marker, states)
-            calc.update(status="failed", problems=problems)
-            log.error("%s %s: failed: %s", calc["phase"], describe(calc), "; ".join(problems))
+            if not (lost and _retry(config, state, calc, problems)):
+                calc.update(status="failed", problems=problems)
+                log.error("%s %s: failed: %s", calc["phase"], describe(calc), "; ".join(problems))
             continue
         out = read_output(output, calc["kind"])
         if out.ok:
@@ -345,8 +381,31 @@ def _collect(config, state, calcs, states=None):
                 problems.append(f"max_restarts ({config.max_restarts}) reached")
             if calc["exit_code"] or not had_marker:
                 problems += _slurm_problems(config, state, calc, had_marker, states)
+            if lost and not out.time_limit and _retry(config, state, calc, problems):
+                continue
             calc.update(status="failed", problems=problems)
             log.error("%s %s: failed: %s", calc["phase"], describe(calc), "; ".join(problems))
+
+
+def _retry(config, state, calc, problems):
+    """Run a calculation lost to the cluster again, from scratch, if it has
+    retries left (config.max_retries; decision of 2026-12-11: only failures
+    of the cluster, see INFRASTRUCTURE_STATES). Returns True if it is pending
+    again, False if the retries are over (then _collect marks it failed and
+    the run stops, as before). Its old output becomes <name>.pwo.failed
+    (_submit), its files in the scratch are removed, and the reason goes to
+    calc["retry_log"] (status.status_text shows it). Used by _collect."""
+    if calc["retries"] >= config.max_retries:
+        problems.append(f"max_retries ({config.max_retries}) reached")
+        return False
+    calc["retries"] += 1
+    calc["retry_log"].append(f"{now()}: {'; '.join(problems)}")
+    calc.update(status="pending", restarts=0, problems=[], job=None, retry_output=True)
+    _clean_scratch(config, state, calc)
+    log.warning("%s %s: lost to the cluster (%s): running it again, retry %d/%d",
+                calc["phase"], describe(calc), "; ".join(problems), calc["retries"],
+                config.max_retries)
+    return True
 
 
 # Lines of the SLURM log of a failed task put among its problems

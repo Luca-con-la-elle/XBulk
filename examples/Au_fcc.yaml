@@ -94,6 +94,7 @@ cluster:
 
 # run_dir, scratch_dir: defaults (this folder; $SCRATCH/XBulk on leonardo)
 max_restarts: 5
+max_retries: 2                           # calculations lost to the cluster run again
 keep_tmp: false
 
 

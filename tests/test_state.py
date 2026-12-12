@@ -12,8 +12,8 @@ import pytest
 
 from XBulk.config import ConfigError
 from XBulk.orchestrator import advance
-from XBulk.state import (STATE_FILE, STATE_VERSION, Calculation, RunState, load_state,
-                         new_calculation, new_state, save_state)
+from XBulk.state import (STATE_FILE, STATE_VERSION, Calculation, RunState, _CalculationMoment,
+                         load_state, new_calculation, new_state, save_state)
 
 
 def test_new_state_has_exactly_the_keys_of_the_schema(make_yaml, config_of):
@@ -38,9 +38,10 @@ def test_calculations_of_a_real_run_follow_the_schema(make_yaml, cluster, config
     cluster.run_all(config)
     state = load_state(config.run_folder)
     assert state["phase"] == "done"
+    moment = set(_CalculationMoment.__annotations__)        # keys of a moment
     for calc in state["calculations"].values():
         assert set(Calculation.__annotations__) <= set(calc) <= \
-            set(Calculation.__annotations__) | {"retry_output"}
+            set(Calculation.__annotations__) | moment
 
 
 def test_a_state_of_another_version_is_refused(tmp_path):

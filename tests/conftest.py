@@ -23,7 +23,7 @@ import pytest
 import yaml
 from ase.units import GPa, Bohr, Ry
 
-from XBulk import daemon
+from XBulk import daemon, orchestrator
 from XBulk.config import load_config
 from XBulk.eos import birch_murnaghan, birch_murnaghan_pressure
 from XBulk.orchestrator import advance
@@ -78,6 +78,9 @@ def no_real_daemon(tmp_path, monkeypatch):
     # (tests/test_daemon.py tests the refusal itself)
     monkeypatch.setattr(daemon, "missing_commands", lambda env: [])
     FakePopen.calls, FakePopen.envs = [], []
+    # a task that left the queue without its marker is collected at once
+    # (tests/test_orchestrator.py tests orchestrator.MARKER_GRACE itself)
+    monkeypatch.setattr(orchestrator, "MARKER_GRACE", 0)
     return FakePopen
 
 
@@ -194,7 +197,9 @@ class FakeCluster:
 
     sbatch: a new job id (1000, 1001, ...), all tasks PENDING (a job without
             --array is one task, listed by squeue as "<id>").
-    squeue: the tasks still PENDING (in the queue); ended ones are not listed.
+    squeue: the tasks still PENDING (in the queue); ended ones are not listed,
+            unless linger is True: then they are listed with their final state,
+            as SLURM does for a few minutes (MinJobAge).
     scancel: tasks CANCELLED.
     finish(): what one task does on a node: write the output (fake pw.x on the
     task's input) and the marker; then, unless told not to, one look of the
@@ -213,6 +218,7 @@ class FakeCluster:
         self.singles = set()           # jobs submitted without --array
         self.names = {}                # job id -> job name (#SBATCH --job-name of its script)
         self.arrays = 0                # job arrays accepted by sbatch
+        self.linger = False            # squeue also lists ended tasks, with their state
 
     def __call__(self, command, **kwargs):
         self.commands.append(command)
@@ -242,10 +248,11 @@ class FakeCluster:
             for job, states in self.jobs.items():
                 name = self.names.get(job, "job")
                 if job in self.singles:              # a single job: "<id>|name|STATE"
-                    out += f"{job}|{name}|{states[0]}\n" if states[0] == "PENDING" else ""
+                    out += f"{job}|{name}|{states[0]}\n" \
+                        if states[0] == "PENDING" or self.linger else ""
                     continue
                 out += "".join(f"{job}_{i}|{name}|{s}\n" for i, s in enumerate(states)
-                               if s == "PENDING")
+                               if s == "PENDING" or self.linger)
         elif command[0] == "sacct":
             raise AssertionError("XBulk asks squeue, never sacct")
         elif command[0] == "scancel":
@@ -264,11 +271,13 @@ class FakeCluster:
         return next(c for c in state["calculations"].values() if c["job"] == job_task)
 
     def finish(self, config, job_task, physics=None, kind="ok", marker=True, advance_now=True,
-               exit_code=0):
+               exit_code=0, slurm_state=None):
         """Task job_task ends. physics(calc) -> (meV/atom, kbar) offsets on top
         of the model; kind as in fake_output, or "nothing" (no output at all).
         Then the marker <name>.end with pw.x's exit_code, and one look of the
-        daemon (unless told not to): its message is returned."""
+        daemon (unless told not to): its message is returned. slurm_state: the
+        state SLURM gives the task (default COMPLETED, FAILED for "nothing"),
+        seen by squeue only with linger."""
         calc = self.task(config, job_task)
         folder = config.run_folder / phase_folder(config, calc["phase"])
         if kind != "nothing":
@@ -281,7 +290,7 @@ class FakeCluster:
         if marker:
             (folder / f"{calc['name']}.end").write_text(f"{exit_code}\n")
         job, i = job_task.split("_")
-        self.jobs[job][int(i)] = "COMPLETED" if kind != "nothing" else "FAILED"
+        self.jobs[job][int(i)] = slurm_state or ("COMPLETED" if kind != "nothing" else "FAILED")
         if advance_now:
             return advance(config, run=self, lock_wait=0, resume=False)
 

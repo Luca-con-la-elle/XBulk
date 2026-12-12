@@ -54,6 +54,8 @@ Calculation = TypedDict("Calculation", {
     "sweep": str | None,  # key of state["eos"] for E(V) points, else None
     "status": str,  # pending, submitted, done, failed
     "restarts": int,  # restarts after max_seconds (orchestrator._collect)
+    "retries": int,  # runs again after a failure of the cluster (orchestrator._retry)
+    "retry_log": list,  # why each retry was made: ["<date>: <problems>", ...]
     "job": str | None,  # "<array id>_<task>" while submitted
     "problems": list,  # why it failed (texts)
     "exit_code": int | None,  # pw.x's exit code, from its marker <name>.end
@@ -74,6 +76,8 @@ Calculation = TypedDict("Calculation", {
 class _CalculationMoment(TypedDict, total=False):
     """Keys a calculation has only for a moment."""
     retry_output: bool          # rename the old .pwo before running again (orchestrator._submit)
+    unseen_since: float         # time.time() when the task was first found ended without
+                                # its marker (orchestrator._step: MARKER_GRACE)
 
 
 class EosSweep(TypedDict):
@@ -196,7 +200,8 @@ def new_calculation(*, phase, index, name, kind, ecutwfc, kpoints, volume_factor
     phases.add_calculation."""
     return {"phase": phase, "index": index, "name": name, "kind": kind, "ecutwfc": ecutwfc,
             "kpoints": list(kpoints), "volume_factor": volume_factor, "structure": structure,
-            "sweep": sweep, "status": "pending", "restarts": 0, "job": None, "problems": [],
+            "sweep": sweep, "status": "pending", "restarts": 0, "retries": 0, "retry_log": [],
+            "job": None, "problems": [],
             "exit_code": None, "pass": run_pass, "generation": generation,
             "signature": signature, "reused": None, "energy": None, "energy_total": None,
             "pressure": None, "volume": None, "cell": None, "positions": None}

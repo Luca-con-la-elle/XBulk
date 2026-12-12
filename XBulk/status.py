@@ -139,6 +139,9 @@ def status_text(config, run=subprocess.run, log_lines=10):
                          f"{c['restarts']:>8}")
             for problem in c["problems"]:
                 lines.append(f"      ! {problem}")
+            # run again after a failure of the cluster (orchestrator._retry)
+            for retry in c["retry_log"]:
+                lines.append(f"      ~ run again: {retry}")
     logfile = folder / LOG_FILE
     if logfile.exists() and log_lines:
         lines += ["", f"last lines of {logfile}:"]

@@ -82,6 +82,7 @@ notify:
 run_dir:                 # default: the folder of this YAML; no spaces, %, quotes or \
 scratch_dir:             # default: $SCRATCH/XBulk if $SCRATCH exists, else <run folder>/tmp
 max_restarts:            # integer >= 0, default 5: restarts after max_seconds
+max_retries:             # integer >= 0, default 2: runs again of a calculation lost to the cluster
 keep_tmp:                # true | false (default): keep pw.x's files in the scratch
 
 # ---------------------------------------------------------- PART 4. qe_overrides
