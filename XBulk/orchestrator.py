@@ -54,7 +54,8 @@ from .phases import describe, phase_calculations
 from .qe_input import pw_input
 from .results import write_results
 from .runs import LOG_FILE, copy_input
-from .slurm import cancel_jobs, find_job, is_finished, job_script, job_states, submit_job
+from .slurm import (cancel_jobs, find_job, is_finished, job_script, job_states, option_scripts,
+                    submit_job, test_only)
 from .state import ERROR_FILE, load_state, new_state, save_state
 from .structure import build_atoms
 
@@ -150,13 +151,16 @@ def advance(config, *, dry_run=False, run=subprocess.run, lock_wait=LOCK_WAIT, r
     run:      subprocess.run, or a fake SLURM in the tests.
     lock_wait: seconds to wait for the lock of the run (daemon.cycle waits
               little and looks again at its next cycle).
-    resume:   True ("XBulk run"): a stopped run is resumed. False (the daemon,
+    resume:   True ("XBulk run"): a stopped run is resumed, and the job
+              scripts go to sbatch --test-only first (_test_options; not with
+              dry_run, not on a run that is done). False (the daemon,
               daemon.cycle): a stopped run stays stopped, also if the user
               stopped it while the daemon was deciding to look at it (the state
-              is read again here, under the lock).
+              is read again here, under the lock); no --test-only.
     error.json is removed when an advance succeeds: it says what is wrong
     while it is wrong. Raises ConfigError (YAML changed, inputs changed by new
-    code: phases.changed_inputs, cluster section incomplete, bad k-point grid), slurm.SlurmError, BusyError. Used by
+    code: phases.changed_inputs, cluster section incomplete, options refused
+    by sbatch --test-only, bad k-point grid), slurm.SlurmError, BusyError. Used by
     cli.py ("XBulk run") and daemon.cycle.
     """
     folder = config.run_folder
@@ -194,6 +198,12 @@ def advance(config, *, dry_run=False, run=subprocess.run, lock_wait=LOCK_WAIT, r
             # the user's YAML: its operational changes reach the daemon
             copy_input(config)
 
+        if resume and state["phase"] != "done":
+            # "XBulk run", typed by the user: SLURM checks the options of every
+            # job the run will submit, now that someone reads the answer. A
+            # refusal raises before anything is saved (a new run leaves no state)
+            _test_options(config, run)
+
         if state["stop_reason"]:
             if not resume:
                 return f"stopped: {state['stop_reason']}"
@@ -216,6 +226,37 @@ def advance(config, *, dry_run=False, run=subprocess.run, lock_wait=LOCK_WAIT, r
             shutil.rmtree(scratch, ignore_errors=True)
             log.info("scratch folder %s removed (keep_tmp: false)", scratch)
         return message
+
+
+def _test_options(config, run):
+    """sbatch --test-only on the job scripts of the run: one per different set
+    of options among the kinds it uses (phases.kinds_used,
+    slurm.option_scripts), written to <run>/jobs/test_<kind>.sh. SLURM checks
+    what XBulk does not (sbatch_keys.py checks only names and the values XBulk
+    reads): account, partition, qos, gres, memory, the combinations of
+    options, the limits of the partition. Nothing is submitted.
+
+    Done at every "XBulk run" typed by the user (advance with resume=True),
+    not by the daemon: from the second phase on, sbatch is called by the
+    daemon, in the background, and a refused option would only show as an
+    error.json later. Raises ConfigError with what sbatch said (also when
+    sbatch is missing or does not answer: no run should start then), or when
+    the cluster section cannot submit at all (missing_for_submit). Used by
+    advance."""
+    missing = config.cluster.missing_for_submit()
+    if missing:
+        raise ConfigError(f"cannot submit: give {', '.join(missing)} in the YAML")
+    folder = config.run_folder / "jobs"
+    folder.mkdir(parents=True, exist_ok=True)
+    scripts = option_scripts(config.cluster, phases.kinds_used(config), folder,
+                             f"{config.prefix}_{run_tag(config)}_test")
+    for path, kinds in scripts:
+        accepted, said = test_only(path, run)
+        if not accepted:
+            raise ConfigError(f"sbatch --test-only refused the job of {', '.join(kinds)} "
+                              f"({path}): {said or 'no message'}. Fix the cluster section "
+                              "of the YAML, then XBulk run again")
+        log.info("sbatch --test-only accepts the job of %s: %s", ", ".join(kinds), said)
 
 
 def _results(config, state):

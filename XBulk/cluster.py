@@ -1,9 +1,11 @@
 """The "cluster" and "notify" sections of the YAML: how pw.x runs with SLURM.
 
-read_cluster checks the cluster section and returns a Cluster: every sbatch
-option against data/sbatch_options.yaml (sbatch_keys.py), per kind of
-calculation (sbatch_by_kind), and their agreement
-with pw_command and setup (sbatch_keys.check_launch). read_notify checks the
+read_cluster checks the cluster section and returns a Cluster: the name of
+every sbatch option against data/sbatch_options.yaml, and the few values XBulk
+reads itself (sbatch_keys.py), then, per kind of calculation
+(sbatch_by_kind), their agreement with pw_command and setup
+(sbatch_keys.check_launch). Everything else about the options is checked by
+SLURM itself (sbatch --test-only, orchestrator._test_options). read_notify checks the
 notify section: the address the XBulk daemon writes to (daemon.notify).
 
 Moved here from config.py (2026-12-11) to keep that file readable;
@@ -15,7 +17,7 @@ Cluster is used by slurm.py, orchestrator.py, check.py, qe_input.py.
 import re
 from dataclasses import dataclass
 
-from .sbatch_keys import check_launch, check_option, check_options, parse_time
+from .sbatch_keys import check_launch, check_option, parse_time
 from .validate import ConfigError, mapping
 
 # XBulk's kinds of calculation (the keys of qe_input.PW_CALCULATION; a test
@@ -103,7 +105,8 @@ def _lines(value, name):
 def _sbatch_options(value, name):
     """One set of sbatch options (cluster.sbatch, or one kind of
     cluster.sbatch_by_kind) -> dict, each option checked alone against
-    data/sbatch_options.yaml (sbatch_keys.check_option: name, type, value).
+    data/sbatch_options.yaml (sbatch_keys.check_option: name, flags, and the
+    values XBulk reads itself).
     Empty entries count as not given. Used by read_cluster."""
     options = mapping(value if value is not None else {}, name,
                        optional=tuple(value or ()))
@@ -139,9 +142,11 @@ def read_cluster(data):
 
     1. each option alone (_sbatch_options), in sbatch and sbatch_by_kind;
     2. for every kind of calculation, the options of its jobs together
-       (Cluster.options): the relations of the database
-       (sbatch_keys.check_options), then the agreement with pw_command and
-       setup (sbatch_keys.check_launch: MPI processes, pools, threads, GPUs).
+       (Cluster.options) against pw_command and setup
+       (sbatch_keys.check_launch: MPI processes, pools, threads, GPUs).
+    The combinations of options, and the values XBulk does not read, are
+    checked by SLURM: sbatch --test-only at every "XBulk run"
+    (orchestrator._test_options) and in "XBulk check".
     Whether everything needed to submit is there is Cluster.missing_for_submit,
     so that a YAML without cluster details can still be used to write inputs.
     The result goes to slurm.job_script, called by orchestrator._submit.
@@ -177,11 +182,7 @@ def read_cluster(data):
     for kind in [None] + [k for k in KINDS if k in by_kind]:
         where = "cluster.sbatch" if kind is None else \
             f"cluster.sbatch + sbatch_by_kind.{kind}"
-        options = cluster.options(kind)
-        problem = check_options(options)
-        if problem:
-            raise ConfigError(f"{where}: {problem}")
-        problem = check_launch(options, cluster.setup, command)
+        problem = check_launch(cluster.options(kind), cluster.setup, command)
         if problem:
             raise ConfigError(f"{where}, setup and pw_command: {problem}")
     return cluster

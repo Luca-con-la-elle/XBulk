@@ -282,7 +282,7 @@ keys:
 # above. A key with no value at all: in "when" the condition is false; in
 # "then" the condition is skipped (pw.x picks its own default), except
 # {set: true / false} alone, which is always decided.
-# (The engine is XBulk/rules.py, shared with data/sbatch_options.yaml.)
+# (The engine is XBulk/rules.py.)
 relations:
   # ---- calculation and minimization algorithm (input.f90, iosys)
   - when: {calculation: relax}

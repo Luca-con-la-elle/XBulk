@@ -559,10 +559,14 @@ recheck:
 #
 #   sbatch          SLURM options of every job, one per line. Each becomes a line
 #                   "#SBATCH --<option>=<value>" of the job script. Every option of
-#                   sbatch can be given (full list below); XBulk checks each one
-#                   against XBulk/data/sbatch_options.yaml (the sbatch man page of
-#                   Slurm 26.11): name, type, value, and the options that exclude
-#                   each other (e.g. mem and mem-per-cpu). Rules:
+#                   sbatch can be given (full list below). XBulk checks the NAME of
+#                   each one (XBulk/data/sbatch_options.yaml, the sbatch man page of
+#                   Slurm 26.11: typos get a hint), true/false for flags, and the
+#                   values it reads itself (time; nodes, ntasks, ntasks-per-node,
+#                   cpus-per-task, gpus-per-node, gres, compared with pw_command).
+#                   Everything else is checked by SLURM: every "XBulk run" gives the
+#                   job scripts to "sbatch --test-only" (nothing is submitted) and
+#                   stops with SLURM's message if it refuses them. Rules:
 #                   - LONG names without "--", with "-" between words (account, not A;
 #                     ntasks-per-node, not ntasks_per_node);
 #                   - options without a value (exclusive, contiguous, ...): write
@@ -635,7 +639,7 @@ recheck:
 # (end of the CPU example)
 #
 # ALL THE OPTIONS OF sbatch (option: value; meaning). Many work only if the cluster
-# is configured for them: XBulk checks the syntax, sbatch the rest.
+# is configured for them: XBulk checks the names, sbatch --test-only the rest.
 #   ---- account, queue and priority
 #     account: <text>
 #         project (budget) to charge

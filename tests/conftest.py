@@ -197,6 +197,9 @@ class FakeCluster:
 
     sbatch: a new job id (1000, 1001, ...), all tasks PENDING (a job without
             --array is one task, listed by squeue as "<id>").
+    sbatch --test-only: no job; the answer on stderr, as SLURM writes it
+            ("sbatch: Job ... to start at ..."), or a refusal with
+            refuse_test (orchestrator._test_options, check.start).
     squeue: the tasks still PENDING (in the queue); ended ones are not listed,
             unless linger is True: then they are listed with their final state,
             as SLURM does for a few minutes (MinJobAge).
@@ -219,10 +222,20 @@ class FakeCluster:
         self.names = {}                # job id -> job name (#SBATCH --job-name of its script)
         self.arrays = 0                # job arrays accepted by sbatch
         self.linger = False            # squeue also lists ended tasks, with their state
+        self.refuse_test = None        # an error text: sbatch --test-only refuses with it
+        self.tests = []                # the scripts given to sbatch --test-only
 
     def __call__(self, command, **kwargs):
         self.commands.append(command)
         out = ""
+        if command[:2] == ["sbatch", "--test-only"]:
+            # checked before refuse_sbatch, which counts real submissions only
+            self.tests.append(command[-1])
+            if self.refuse_test:
+                return subprocess.CompletedProcess(command, 1, "", self.refuse_test)
+            return subprocess.CompletedProcess(
+                command, 0, "", "sbatch: Job 4242 to start at 2026-12-12T10:00:00 using 8 "
+                                "processors on nodes lrdn0001 in partition boost_usr_prod")
         if command[0] == "sbatch" and self.refuse_sbatch:
             self.refuse_sbatch -= 1
             return subprocess.CompletedProcess(command, 1, "", "sbatch: error: Batch job "

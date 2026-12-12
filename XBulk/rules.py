@@ -1,10 +1,9 @@
-"""Relations between the entries of a hand-written database: the shared engine.
+"""Relations between the entries of a hand-written database: the engine.
 
-Two databases describe what an external program accepts, and both say which
-combinations of entries are allowed:
-- XBulk/data/pw_input.yaml   the pw.x keys        (checked by pw_keys.py)
-- XBulk/data/sbatch_options.yaml  the sbatch options (checked by sbatch_keys.py)
-A relation is written in YAML as
+XBulk/data/pw_input.yaml (checked by pw_keys.py) says which combinations of
+pw.x keys are allowed. (It was shared with the sbatch options until
+2026-12-11; those are now checked by SLURM itself, sbatch --test-only, and
+data/sbatch_options.yaml has no relations.) A relation is written in YAML as
 
     - when: {calculation: vc-relax, cell_dynamics: bfgs}   # all must hold
       then: {ion_dynamics: bfgs}                           # then all must hold
@@ -22,7 +21,7 @@ A condition "key: test" is one of:
                                            key, whose value is compared
     {integer: true}    the value is a whole number
     {match: "regex"}   the value (a text) contains the regular expression
-                       (re.search), e.g. gres: {match: "(^|,)gpu"}
+                       (re.search), e.g. calculation: {match: "^vc-"}
 Several tests in one {} must all hold.
 
 This module knows nothing about pw.x or SLURM: each database gives a function
@@ -33,8 +32,7 @@ apply, in "then" it is skipped. A condition that is only {set: ...} is always
 decided (it looks at what is written, not at values).
 
 Used by pw_keys.py (check_format when the database is loaded, holds and
-check_relations in check_settings) and by sbatch_keys.py (the same three,
-in _load and check_options).
+check_relations in check_settings).
 """
 
 import re
@@ -60,7 +58,7 @@ def check_format(relations, is_known, where):
     is_known:  function key -> True if the database has that key (pw_keys:
                also accepts an index, e.g. "hubbard_u(1)")
     where:     file name, for the message
-    Used by pw_keys._load and sbatch_keys._load.
+    Used by pw_keys._load.
     """
     for number, relation in enumerate(relations, start=1):
         place = f"{where}: relation {number}"
@@ -128,7 +126,7 @@ def describe(keys, values, value_of):
     return ", ".join(f"{k} = {value_of(k, values)!r}" for k in keys)
 
 
-def check_relations(relations, values, value_of, shown=None):
+def check_relations(relations, values, value_of):
     """Return None if every relation holds, else a message about the first one
     that does not.
 
@@ -136,10 +134,7 @@ def check_relations(relations, values, value_of, shown=None):
     one makes it not apply); then every "then" condition must hold (an
     undecided one is skipped). Without "then", the combination is forbidden.
     The message: the "why" of the relation, the keys involved with their
-    values, the source. shown: dict of the values to show in the message
-    (sbatch_keys: as the user wrote them, "02:00:00", not the seconds
-    compared); default: those of value_of. Used by pw_keys.check_settings and
-    sbatch_keys.check_options.
+    values (those of value_of), the source. Used by pw_keys.check_settings.
     """
     for relation in relations:
         if not all(holds(k, t, values, value_of) for k, t in relation["when"].items()):
@@ -153,7 +148,6 @@ def check_relations(relations, values, value_of, shown=None):
                         for op, x in then[k].items() if op in RANGE and isinstance(x, str)]
             # dict.fromkeys: the "when" keys first, then the failed ones, no repeats
             keys = list(dict.fromkeys(list(relation["when"]) + failed + compared))
-            show = value_of if shown is None else (lambda k, _: shown.get(k))
-            return (f"{relation['why']} (now: {describe(keys, values, show)}; "
+            return (f"{relation['why']} (now: {describe(keys, values, value_of)}; "
                     f"source: {relation.get('source', '?')})")
     return None

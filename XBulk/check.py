@@ -28,9 +28,10 @@ Everything goes to <run folder>/check/: check.json (what step 1 found, the
 id of the job), the scripts, the report, the SLURM logs. The run itself is not
 touched: no state.json, nothing of the run is submitted.
 
-Used by cli.py ("XBulk check"). Calls slurm.py (check_script, test_only,
-submit_single, job_states, job_script, cancel_jobs) and daemon.py
-(find_mailer, status_line).
+Used by cli.py ("XBulk check"). Calls slurm.py (check_script, option_scripts,
+test_only, submit_single, job_states, cancel_jobs), phases.kinds_used and
+daemon.py (find_mailer, status_line). "XBulk run" asks sbatch --test-only
+too, at every call (orchestrator._test_options), with the same scripts.
 """
 
 import json
@@ -43,7 +44,8 @@ from pathlib import Path
 
 from . import daemon
 from .config import ConfigError
-from .slurm import (SlurmError, cancel_jobs, check_script, job_script, job_states,
+from .phases import kinds_used
+from .slurm import (SlurmError, cancel_jobs, check_script, job_states, option_scripts,
                     submit_single, test_only)
 
 CHECK_FOLDER = "check"     # in the run folder
@@ -64,19 +66,6 @@ def pw_program(pw_command):
     what is missing on a new cluster. Used by start."""
     match = re.search(r"(?:^|\s)(\S*pw\.x)(?=\s|$)", pw_command or "")
     return match[1] if match else None
-
-
-def kinds_used(config):
-    """The kinds of calculation (config.KINDS) this run will submit: scf
-    always (sweeps, E(V) without vc_relax); relax with relax; vc-relax and
-    vc-relax-shape with vc_relax (phases.phase_list, phases.eos_kind).
-    Used by start (one sbatch --test-only per different set of options)."""
-    kinds = ["scf"]
-    if config.relax:
-        kinds.append("relax")
-    if config.vc_relax:
-        kinds += ["vc-relax", "vc-relax-shape"]
-    return kinds
 
 
 def task_options(config):
@@ -146,19 +135,9 @@ def start(config, run=subprocess.run):
 
     # 2. sbatch --test-only of the scripts the run will submit, one per
     #    different set of options (sbatch_by_kind may change them per kind)
-    scripts = {}
-    for kind in kinds_used(config):
-        options = config.cluster.options(kind)
-        key = json.dumps(options, sort_keys=True)
-        if key in scripts:
-            scripts[key][1].append(kind)
-            continue
-        path = folder / f"test_{kind}.sh"
-        path.write_text(job_script(config.cluster, job_name=f"{config.prefix}_check",
-                                   workdir=folder, names=["check"], log_dir=folder,
-                                   kind=kind))
-        scripts[key] = (path, [kind])
-    for path, kinds in scripts.values():
+    scripts = option_scripts(config.cluster, kinds_used(config), folder,
+                             f"{config.prefix}_check")
+    for path, kinds in scripts:
         accepted, said = test_only(path, run)
         login.append(f"{'OK  ' if accepted else 'FAIL'}  sbatch --test-only, job of "
                      f"{', '.join(kinds)}: {said}")

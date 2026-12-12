@@ -12,9 +12,10 @@ import subprocess
 
 import pytest
 
-from XBulk.check import CHECK_FILE, check, check_folder, kinds_used, pw_program, task_options
+from XBulk.check import CHECK_FILE, check, check_folder, pw_program, task_options
 from XBulk.cli import main
 from XBulk.config import load_config
+from XBulk.phases import kinds_used
 
 
 class FakeSlurm:

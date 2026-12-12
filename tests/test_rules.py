@@ -1,6 +1,6 @@
-"""Tests of XBulk/rules.py, the relation engine shared by the databases of
-pw.x (pw_keys.py) and sbatch (sbatch_keys.py, planned). A small made-up
-database is used here, so these tests do not depend on either: the relations
+"""Tests of XBulk/rules.py, the relation engine of the pw.x database
+(pw_keys.py). A small made-up database is used here, so these tests do not
+depend on it: the relations
 of pw.x itself are tested in tests/test_pw_keys.py."""
 
 import pytest

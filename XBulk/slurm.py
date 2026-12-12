@@ -12,13 +12,14 @@ Every function that calls a SLURM command takes run=subprocess.run: the tests
 pass a fake one, so SLURM is never needed to run pytest.
 
 Who uses this module: orchestrator.py: job_script, submit_job, job_states,
-find_job, cancel_jobs, is_finished; check.py: check_script, test_only, submit_single,
-job_states, job_script, cancel_jobs. The cluster settings come from
+find_job, cancel_jobs, is_finished, option_scripts, test_only; check.py:
+check_script, option_scripts, test_only, submit_single, job_states, cancel_jobs. The cluster settings come from
 config.Cluster (checked by cluster.read_cluster against data/sbatch_options.yaml);
 each "#SBATCH" line is written by sbatch_keys.format_option.
 """
 
 import getpass
+import json
 import re
 import shlex
 import subprocess
@@ -101,7 +102,7 @@ def job_script(cluster, *, job_name, workdir, names, log_dir, kind=None):
     FAILED task in SLURM). The marker is written whatever pw.x did: the
     daemon reads the output and decides (restart, failure, ...). No python
     runs here. Paths and names are quoted with shlex.quote.
-    Used by orchestrator._submit, check.start, examples/write_test_input.py.
+    Used by orchestrator._submit, option_scripts, examples/write_test_input.py.
     """
     if not names:
         raise ValueError("a job needs at least one calculation")
@@ -206,11 +207,39 @@ def check_script(*, options, setup, job_name, report, log_dir, run_folder, scrat
     return "\n".join(lines)
 
 
+def option_scripts(cluster, kinds, folder, job_name):
+    """Write the job scripts that sbatch --test-only will read: one per
+    DIFFERENT set of sbatch options among these kinds (sbatch_by_kind may
+    change them per kind; kinds with the same options share one script).
+    The scripts are those of a real phase (job_script, one task "check"), so
+    SLURM sees exactly the options the run will submit.
+
+    cluster: config.Cluster; kinds: e.g. phases.kinds_used(config);
+    folder:  where the scripts go (test_<kind>.sh, <kind> = the first kind
+             with those options); job_name: the name written in them.
+    Returns [(path, [kinds])], in the order of kinds. Used by check.start and
+    orchestrator._test_options."""
+    scripts = {}
+    for kind in kinds:
+        # json.dumps with sort_keys: the same options give the same text, in
+        # any order (a dict cannot be a key of another dict)
+        key = json.dumps(cluster.options(kind), sort_keys=True)
+        if key in scripts:
+            scripts[key][1].append(kind)
+            continue
+        path = folder / f"test_{kind}.sh"
+        path.write_text(job_script(cluster, job_name=job_name, workdir=folder,
+                                   names=["check"], log_dir=folder, kind=kind))
+        scripts[key] = (path, [kind])
+    return list(scripts.values())
+
+
 def test_only(script, run=subprocess.run):
     """sbatch --test-only on a job script: SLURM checks its options (account,
-    partition, gres, time, ...) and says when it would start, submitting
-    nothing. Returns (True, what sbatch said) or (False, its error). Used by
-    check.start (on the login node)."""
+    partition, gres, time, the combinations of options, ...) and says when it
+    would start, submitting nothing. Returns (True, what sbatch said) or
+    (False, its error). Used by check.start and orchestrator._test_options
+    (on the login node)."""
     try:
         result = run(["sbatch", "--test-only", str(script)], capture_output=True, text=True,
                      timeout=TIMEOUT, check=False)

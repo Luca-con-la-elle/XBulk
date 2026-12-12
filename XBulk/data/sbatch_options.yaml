@@ -1,183 +1,166 @@
 # =============================================================================
-# sbatch option database: every option of sbatch, with type, allowed values,
-# syntax, and the relations between options.
+# sbatch option database: the NAMES of every option of sbatch, what each one
+# means, and the options XBulk does not allow.
 # =============================================================================
-# Read by XBulk/sbatch_keys.py, which checks:
-#   - every entry of cluster.sbatch and cluster.sbatch_by_kind (config._cluster),
-#     when the YAML is read;
-#   - the relations, on the options of each kind of calculation (cluster.sbatch
-#     + the override of that kind);
-#   - the agreement with pw_command and setup (sbatch_keys.check_launch: not in
-#     this file, it needs arithmetic and the pw.x command line).
-# This file is the reference: edit it by hand (tests/test_sbatch_keys.py checks
-# that it is well formed, and that input_template.yaml lists every option).
+# Read by XBulk/sbatch_keys.py, which checks every entry of cluster.sbatch and
+# cluster.sbatch_by_kind (cluster.read_cluster) when the YAML is read:
+#   - the name: a known option, its long form, not reserved (a typo gets a
+#     hint: "did you mean partition?");
+#   - flags: true or false;
+#   - the few values XBulk itself reads: time (pw.x's max_seconds comes from
+#     it) and the counts compared with pw_command by sbatch_keys.check_launch
+#     (nodes, ntasks, ntasks-per-node, cpus-per-task, gpus-per-node, gres).
+# Every other value is passed to sbatch as written: SLURM checks it, with
+# "sbatch --test-only" at every "XBulk run" (orchestrator._test_options) and in
+# "XBulk check". The cluster itself is the reference for what it accepts
+# (its Slurm version, plugins, partitions, accounts); a copy of the man page
+# here would be one more thing to keep up to date and could still be wrong
+# (decision of 2026-12-11: types, values and relations were removed).
+# tests/test_sbatch_keys.py checks that this file is well formed, and that
+# input_template.yaml (PART 3) lists every option.
 #
-# Source: the sbatch man page of Slurm 26.11, https://slurm.schedmd.com/sbatch.html
-# (read on 2026-12-11). Leonardo may run an older Slurm: an option new in 26.11
-# passes the check and sbatch refuses it (PLAN.md, known limits). Check with
-# "sbatch --version" on the cluster.
-# Many options only work if the cluster is configured for them (plugins,
-# slurm.conf): XBulk cannot know it and checks only the syntax.
+# Source of the names: the sbatch man page of Slurm 26.11,
+# https://slurm.schedmd.com/sbatch.html (read on 2026-12-11). An option missing
+# from an older Slurm passes this check and sbatch --test-only refuses it.
 #
 # ------------------------------------------------------------------- options
 # options:
-#   <long name>: {type: ..., short: X, group: ..., meaning: "...", ...}
+#   <long name>: {short: X, group: ..., meaning: "...", flag: true, bare: true}
 #
-#   type     how the value is written in YAML and checked (sbatch_keys.TYPES):
-#            flag         true -> "#SBATCH --<name>"; false or empty -> not written
-#            integer      a whole number (ge/le: range)
-#            text         any text; "pattern" (a regular expression, re.fullmatch)
-#                         restricts it, "syntax" says the rule in the message
-#            choice       one of "values" (texts compared exactly, as written in
-#                         the man page; a different upper/lower case gets a hint)
-#            choice_list  one or more of "values", separated by commas
-#                         ("END,FAIL"); "alone": values that cannot be combined
-#            time         a SLURM time between quotes ("02:00:00", "1-12:00:00",
-#                         "90" = 90 minutes); compared in seconds. 0 (= no limit)
-#                         is refused: XBulk needs a limit for max_seconds
-#            memory       <n>[K|M|G|T], e.g. "16G", or an integer (MiB);
-#                         compared in MiB. 0 = all the memory of the node
-#            count_range  <n> or "<min>-<max>" (nodes); compared by its minimum
-#            gres         name[:type][:count][,...], e.g. "gpu:1", "gpu:a100:2"
-#            gpu_count    [type:]count[,...], e.g. 4 or "a100:4"; compared by
-#                         the total count
-#   bare     true for options whose argument is optional: the value true
-#            writes "--<name>" alone (e.g. exclusive: true -> --exclusive)
 #   short    the one-letter form (-A): refused in the YAML with a hint
 #            (one way of writing each option; the long names say what they mean)
 #   group    section of input_template.yaml (PART 3) where the option is listed
-#   meaning  one line, used in messages and in the template
-#   comment  where a restriction comes from, when it is not the man page itself
-#
-# Values in the relations (below) are compared after the conversion of their
-# type: time in seconds, memory in MiB, count_range by its minimum, gpu_count
-# by the total count; flags are true.
+#   meaning  one line, used in the template
+#   flag     the option takes no value: true -> "#SBATCH --<name>"; false or
+#            empty -> not written; any other value is refused
+#   bare     the value is optional: true writes "--<name>" alone (e.g.
+#            exclusive: true -> --exclusive), a value "--<name>=<value>"
 options:
   # ---- account, queue and priority
-  account: {type: text, short: A, group: queue, meaning: "project (budget) to charge"}
-  partition: {type: text, short: p, group: queue, meaning: "partition(s), comma separated"}
-  qos: {type: text, short: q, group: queue, meaning: "quality of service, comma list = order of preference"}
-  reservation: {type: text, group: queue, meaning: "named reservation(s) to use"}
-  priority: {type: text, group: queue, pattern: '\d+|TOP', syntax: "an integer or TOP", meaning: "job priority (Slurm operators and administrators only)"}
-  nice: {type: integer, bare: true, ge: -2147483645, le: 2147483645, group: queue, meaning: "lower the priority by this amount (true: 100; negative needs privileges)"}
-  wckey: {type: text, group: queue, meaning: "workload characterization key (ignored unless TrackWCKey)"}
-  comment: {type: text, group: queue, meaning: "free comment, shown by sacct"}
-  extra: {type: text, group: queue, meaning: "free string; node filter if the cluster enables extra_constraints"}
-  kv: {type: text, group: queue, pattern: '\s*\{.*\}\s*', syntax: "a JSON object, e.g. '{\"run\": \"Au\"}'", meaning: "metadata document (JSON object, at most 1 MiB)"}
-  mcs-label: {type: text, group: queue, meaning: "MCS group or label (only with an MCS plugin)"}
-  licenses: {type: text, short: L, group: queue, pattern: '[^|]*|[^,]*', syntax: "names separated by ',' (all) or by '|' (any), not both", meaning: "licenses or other resources required"}
-  resources: {type: text, group: queue, meaning: "hierarchical resources, e.g. flat:2,natural:1"}
-  runtime: {type: text, group: queue, meaning: "runtime plugin of the job"}
+  account: {short: A, group: queue, meaning: "project (budget) to charge"}
+  partition: {short: p, group: queue, meaning: "partition(s), comma separated"}
+  qos: {short: q, group: queue, meaning: "quality of service, comma list = order of preference"}
+  reservation: {group: queue, meaning: "named reservation(s) to use"}
+  priority: {group: queue, meaning: "job priority (Slurm operators and administrators only)"}
+  nice: {bare: true, group: queue, meaning: "lower the priority by this amount (true: 100; negative needs privileges)"}
+  wckey: {group: queue, meaning: "workload characterization key (ignored unless TrackWCKey)"}
+  comment: {group: queue, meaning: "free comment, shown by sacct"}
+  extra: {group: queue, meaning: "free string; node filter if the cluster enables extra_constraints"}
+  kv: {group: queue, meaning: "metadata document (JSON object, at most 1 MiB)"}
+  mcs-label: {group: queue, meaning: "MCS group or label (only with an MCS plugin)"}
+  licenses: {short: L, group: queue, meaning: "licenses or other resources required"}
+  resources: {group: queue, meaning: "hierarchical resources, e.g. flat:2,natural:1"}
+  runtime: {group: queue, meaning: "runtime plugin of the job"}
 
   # ---- time
-  time: {type: time, short: t, group: time, meaning: "time limit of each calculation"}
-  time-min: {type: time, group: time, meaning: "smallest acceptable time limit (backfill may lower time down to it)"}
-  begin: {type: text, short: b, group: time, meaning: "do not start before this time (e.g. 16:00, now+1hour, 2026-12-24T08:00:00)"}
-  deadline: {type: text, group: time, meaning: "remove the job if it cannot end before this time"}
-  delay-boot: {type: integer, ge: 0, group: time, meaning: "minutes to wait before rebooting nodes for the requested features"}
-  switches: {type: text, group: time, pattern: '\d+(@.+)?', syntax: "<count>[@<max wait time>]", meaning: "most leaf switches, and how long to wait for them"}
-  mem-update: {type: text, group: time, pattern: '\d+@.+', syntax: "<margin %>@<delay>", meaning: "once, after <delay>, lower the memory limit to usage + margin %"}
+  time: {short: t, group: time, meaning: "time limit of each calculation"}
+  time-min: {group: time, meaning: "smallest acceptable time limit (backfill may lower time down to it)"}
+  begin: {short: b, group: time, meaning: "do not start before this time (e.g. 16:00, now+1hour, 2026-12-24T08:00:00)"}
+  deadline: {group: time, meaning: "remove the job if it cannot end before this time"}
+  delay-boot: {group: time, meaning: "minutes to wait before rebooting nodes for the requested features"}
+  switches: {group: time, meaning: "most leaf switches, and how long to wait for them"}
+  mem-update: {group: time, meaning: "once, after <delay>, lower the memory limit to usage + margin %"}
 
   # ---- nodes and tasks
-  nodes: {type: count_range, short: N, group: tasks, meaning: "number of nodes (or <min>-<max>)"}
-  ntasks: {type: integer, short: n, ge: 1, group: tasks, meaning: "number of tasks (MPI processes) in total"}
-  ntasks-per-node: {type: integer, ge: 1, group: tasks, meaning: "tasks per node (a maximum if ntasks is also given)"}
-  ntasks-per-socket: {type: integer, ge: 1, group: tasks, meaning: "tasks per socket"}
-  ntasks-per-core: {type: integer, ge: 1, group: tasks, meaning: "tasks per core"}
-  ntasks-per-gpu: {type: integer, ge: 1, group: tasks, meaning: "tasks per allocated GPU"}
-  mincpus: {type: integer, ge: 1, group: tasks, meaning: "at least this many logical CPUs per node"}
-  sockets-per-node: {type: integer, ge: 1, group: tasks, meaning: "nodes with at least this many sockets"}
-  cores-per-socket: {type: integer, ge: 1, group: tasks, meaning: "nodes with at least this many cores per socket"}
-  threads-per-core: {type: integer, ge: 1, group: tasks, meaning: "nodes with at least this many threads per core"}
-  extra-node-info: {type: text, short: B, group: tasks, pattern: '(\d+|\*)(:(\d+|\*)(:(\d+|\*))?)?', syntax: "<sockets>[:<cores>[:<threads>]]", meaning: "nodes with at least these sockets, cores, threads"}
-  overcommit: {type: flag, short: O, group: tasks, meaning: "allow more than one task per CPU"}
-  oversubscribe: {type: flag, short: s, group: tasks, meaning: "share the nodes with other jobs"}
-  exclusive: {type: choice, bare: true, values: [user, mcs, topo], group: tasks, meaning: "do not share the nodes (true), or share only with the same user, MCS or topology segment"}
-  core-spec: {type: integer, short: S, ge: 0, group: tasks, meaning: "cores per node reserved for the system (implies exclusive)"}
-  thread-spec: {type: integer, ge: 0, group: tasks, meaning: "threads per node reserved for the system (implies exclusive)"}
-  use-min-nodes: {type: flag, group: tasks, meaning: "with a range of nodes, prefer the smaller count"}
-  spread-job: {type: flag, group: tasks, meaning: "spread the job over as many nodes as possible"}
+  nodes: {short: N, group: tasks, meaning: "number of nodes (or <min>-<max>)"}
+  ntasks: {short: n, group: tasks, meaning: "number of tasks (MPI processes) in total"}
+  ntasks-per-node: {group: tasks, meaning: "tasks per node (a maximum if ntasks is also given)"}
+  ntasks-per-socket: {group: tasks, meaning: "tasks per socket"}
+  ntasks-per-core: {group: tasks, meaning: "tasks per core"}
+  ntasks-per-gpu: {group: tasks, meaning: "tasks per allocated GPU"}
+  mincpus: {group: tasks, meaning: "at least this many logical CPUs per node"}
+  sockets-per-node: {group: tasks, meaning: "nodes with at least this many sockets"}
+  cores-per-socket: {group: tasks, meaning: "nodes with at least this many cores per socket"}
+  threads-per-core: {group: tasks, meaning: "nodes with at least this many threads per core"}
+  extra-node-info: {short: B, group: tasks, meaning: "nodes with at least these sockets, cores, threads"}
+  overcommit: {flag: true, short: O, group: tasks, meaning: "allow more than one task per CPU"}
+  oversubscribe: {flag: true, short: s, group: tasks, meaning: "share the nodes with other jobs"}
+  exclusive: {bare: true, group: tasks, meaning: "do not share the nodes (true), or share only with the same user, MCS or topology segment"}
+  core-spec: {short: S, group: tasks, meaning: "cores per node reserved for the system (implies exclusive)"}
+  thread-spec: {group: tasks, meaning: "threads per node reserved for the system (implies exclusive)"}
+  use-min-nodes: {flag: true, group: tasks, meaning: "with a range of nodes, prefer the smaller count"}
+  spread-job: {flag: true, group: tasks, meaning: "spread the job over as many nodes as possible"}
 
   # ---- which nodes
-  constraint: {type: text, short: C, group: nodes, meaning: "required node features (& and, | or)"}
-  prefer: {type: text, group: nodes, meaning: "preferred node features (tried first)"}
-  batch: {type: text, group: nodes, meaning: "features of the node that runs the script (subset of constraint)"}
-  nodelist: {type: text, short: w, group: nodes, meaning: "these nodes"}
-  nodefile: {type: text, short: F, group: nodes, meaning: "the nodes listed in this file"}
-  exclude: {type: text, short: x, group: nodes, meaning: "not these nodes"}
-  contiguous: {type: flag, group: nodes, meaning: "contiguous nodes (depends on the topology plugin)"}
-  segment: {type: integer, ge: 1, group: nodes, meaning: "segment size for block/ring/torus3d topology"}
-  consolidate-segments: {type: flag, group: nodes, meaning: "put the segments in one block (topology/block only)"}
-  spread-segments: {type: flag, group: nodes, meaning: "keep base-block nodes out of separate segments (topology/block only)"}
-  reboot: {type: flag, group: nodes, meaning: "reboot the nodes before the job (if the cluster allows it)"}
-  network: {type: text, group: nodes, meaning: "network resources (HPE Slingshot; system dependent)"}
+  constraint: {short: C, group: nodes, meaning: "required node features (& and, | or)"}
+  prefer: {group: nodes, meaning: "preferred node features (tried first)"}
+  batch: {group: nodes, meaning: "features of the node that runs the script (subset of constraint)"}
+  nodelist: {short: w, group: nodes, meaning: "these nodes"}
+  nodefile: {short: F, group: nodes, meaning: "the nodes listed in this file"}
+  exclude: {short: x, group: nodes, meaning: "not these nodes"}
+  contiguous: {flag: true, group: nodes, meaning: "contiguous nodes (depends on the topology plugin)"}
+  segment: {group: nodes, meaning: "segment size for block/ring/torus3d topology"}
+  consolidate-segments: {flag: true, group: nodes, meaning: "put the segments in one block (topology/block only)"}
+  spread-segments: {flag: true, group: nodes, meaning: "keep base-block nodes out of separate segments (topology/block only)"}
+  reboot: {flag: true, group: nodes, meaning: "reboot the nodes before the job (if the cluster allows it)"}
+  network: {group: nodes, meaning: "network resources (HPE Slingshot; system dependent)"}
 
   # ---- CPUs
-  cpus-per-task: {type: integer, short: c, ge: 1, group: cpus, meaning: "CPUs per task (OpenMP threads of each MPI process)"}
-  cpus-per-gpu: {type: integer, ge: 1, group: cpus, meaning: "CPUs per allocated GPU"}
-  hint: {type: choice, values: [compute_bound, memory_bound, multithread, nomultithread], group: cpus, meaning: "binding hint for the application"}
-  cpu-freq: {type: text, group: cpus, pattern: '[A-Za-z0-9]+(-[A-Za-z0-9]+)?(:[A-Za-z]+)?', syntax: "<p1>[-<p2>][:<governor>]", meaning: "CPU frequency or governor of the job steps"}
+  cpus-per-task: {short: c, group: cpus, meaning: "CPUs per task (OpenMP threads of each MPI process)"}
+  cpus-per-gpu: {group: cpus, meaning: "CPUs per allocated GPU"}
+  hint: {group: cpus, meaning: "binding hint for the application"}
+  cpu-freq: {group: cpus, meaning: "CPU frequency or governor of the job steps"}
 
   # ---- memory
-  mem: {type: memory, group: memory, meaning: "memory per node (0: all of it)"}
-  mem-per-cpu: {type: memory, group: memory, meaning: "memory per CPU (0: all the memory of the node)"}
-  mem-per-gpu: {type: memory, group: memory, meaning: "memory per GPU"}
-  mem-bind: {type: text, group: memory, meaning: "memory binding of the tasks (NUMA; only none or local are recommended)"}
-  tmp: {type: memory, group: memory, meaning: "temporary disk space per node"}
+  mem: {group: memory, meaning: "memory per node (0: all of it)"}
+  mem-per-cpu: {group: memory, meaning: "memory per CPU (0: all the memory of the node)"}
+  mem-per-gpu: {group: memory, meaning: "memory per GPU"}
+  mem-bind: {group: memory, meaning: "memory binding of the tasks (NUMA; only none or local are recommended)"}
+  tmp: {group: memory, meaning: "temporary disk space per node"}
 
   # ---- GPUs and other generic resources
-  gres: {type: gres, group: gpus, meaning: "generic resources per node, e.g. gpu:1"}
-  gres-flags: {type: choice, values: [multiple-tasks-per-sharing, disable-binding, enforce-binding, enforce-links, ignore-links, one-task-per-sharing], group: gpus, meaning: "binding of the generic resources"}
-  gpus: {type: gpu_count, short: G, group: gpus, meaning: "GPUs of the whole job ([type:]count)"}
-  gpus-per-node: {type: gpu_count, group: gpus, meaning: "GPUs per node ([type:]count)"}
-  gpus-per-socket: {type: gpu_count, group: gpus, meaning: "GPUs per socket ([type:]count)"}
-  gpus-per-task: {type: gpu_count, group: gpus, meaning: "GPUs per task ([type:]count)"}
-  gpu-bind: {type: text, group: gpus, meaning: "binding of tasks to GPUs (same as tres-bind=gres/gpu:...)"}
-  gpu-freq: {type: text, group: gpus, meaning: "GPU (memory) frequency of the job steps"}
-  tres-bind: {type: text, group: gpus, meaning: "binding of tasks to generic resources, e.g. gres/gpu:closest"}
-  tres-per-task: {type: text, group: gpus, meaning: "resources per task, e.g. cpu=4,gres/gpu=1"}
+  gres: {group: gpus, meaning: "generic resources per node, e.g. gpu:1"}
+  gres-flags: {group: gpus, meaning: "binding of the generic resources"}
+  gpus: {short: G, group: gpus, meaning: "GPUs of the whole job ([type:]count)"}
+  gpus-per-node: {group: gpus, meaning: "GPUs per node ([type:]count)"}
+  gpus-per-socket: {group: gpus, meaning: "GPUs per socket ([type:]count)"}
+  gpus-per-task: {group: gpus, meaning: "GPUs per task ([type:]count)"}
+  gpu-bind: {group: gpus, meaning: "binding of tasks to GPUs (same as tres-bind=gres/gpu:...)"}
+  gpu-freq: {group: gpus, meaning: "GPU (memory) frequency of the job steps"}
+  tres-bind: {group: gpus, meaning: "binding of tasks to generic resources, e.g. gres/gpu:closest"}
+  tres-per-task: {group: gpus, meaning: "resources per task, e.g. cpu=4,gres/gpu=1"}
 
   # ---- task placement
-  distribution: {type: text, short: m, group: placement, pattern: '(\*|block|cyclic|arbitrary|plane=\d+)(:(\*|block|cyclic|fcyclic)(:(\*|block|cyclic|fcyclic))?)?(,(Pack|NoPack))?', syntax: "{*|block|cyclic|arbitrary|plane=<size>}[:{*|block|cyclic|fcyclic}[:...]][,{Pack|NoPack}]", meaning: "how tasks are placed on nodes, sockets and cores"}
+  distribution: {short: m, group: placement, meaning: "how tasks are placed on nodes, sockets and cores"}
 
   # ---- failures and restarts
-  requeue: {type: choice, bare: true, values: [expedite], group: failures, meaning: "the job may be requeued (e.g. after a node failure)"}
-  no-requeue: {type: flag, group: failures, meaning: "the job is never requeued"}
-  no-kill: {type: choice, short: k, bare: true, values: ['off'], group: failures, meaning: "keep the allocation if a node fails"}
-  oom-kill-step: {type: choice, bare: true, values: [0, 1], group: failures, meaning: "kill the whole step when one task runs out of memory"}
-  signal: {type: text, group: failures, pattern: '([RB]:)?(\d+|[A-Z][A-Z0-9]*)(@\d+)?', syntax: "[{R|B}:]<signal>[@<seconds before the end>]", meaning: "send a signal before the time limit"}
-  wait-all-nodes: {type: choice, values: [0, 1], group: failures, meaning: "1: start only when all nodes are ready"}
-  max-pids: {type: text, group: failures, pattern: '[1-9]\d*|max', syntax: "a positive integer or max", meaning: "most processes/threads per step and node (cgroup v2)"}
+  requeue: {bare: true, group: failures, meaning: "the job may be requeued (e.g. after a node failure)"}
+  no-requeue: {flag: true, group: failures, meaning: "the job is never requeued"}
+  no-kill: {bare: true, short: k, group: failures, meaning: "keep the allocation if a node fails"}
+  oom-kill-step: {bare: true, group: failures, meaning: "kill the whole step when one task runs out of memory"}
+  signal: {group: failures, meaning: "send a signal before the time limit"}
+  wait-all-nodes: {group: failures, meaning: "1: start only when all nodes are ready"}
+  max-pids: {group: failures, meaning: "most processes/threads per step and node (cgroup v2)"}
 
   # ---- notifications
-  mail-type: {type: choice_list, values: [NONE, BEGIN, END, FAIL, REQUEUE, ALL, INVALID_DEPEND, STAGE_OUT, TIME_LIMIT, TIME_LIMIT_90, TIME_LIMIT_80, TIME_LIMIT_50, ARRAY_TASKS], alone: [NONE], group: notify, meaning: "events that send an e-mail, comma separated (ARRAY_TASKS: one mail per task)"}
-  mail-user: {type: text, group: notify, meaning: "who receives the e-mails (default: you)"}
+  mail-type: {group: notify, meaning: "events that send an e-mail, comma separated (ARRAY_TASKS: one mail per task)"}
+  mail-user: {group: notify, meaning: "who receives the e-mails (default: you)"}
 
   # ---- input/output and environment
-  open-mode: {type: choice, values: [append, truncate], group: environment, meaning: "append to the SLURM logs or overwrite them"}
-  export: {type: text, group: environment, pattern: 'ALL|NIL|NONE|(ALL,)?(?!(NIL|NONE)\b)[A-Za-z_]\w*(=[^,]*)?(,(?!(NIL|NONE)\b)[A-Za-z_]\w*(=[^,]*)?)*', syntax: "ALL, NIL or NONE alone, or [ALL,]NAME[=value],...", meaning: "environment variables passed to the job (default ALL)"}
-  export-file: {type: text, group: environment, meaning: "read NAME=value variables from this file"}
-  get-user-env: {type: flag, group: environment, meaning: "load your login environment"}
-  propagate: {type: choice_list, bare: true, values: [ALL, NONE, AS, CORE, CPU, DATA, FSIZE, MEMLOCK, NOFILE, NPROC, RSS, STACK], alone: [ALL, NONE], group: environment, meaning: "resource limits (ulimit) passed to the nodes"}
-  container: {type: text, group: environment, meaning: "absolute path of an OCI container bundle"}
-  container-id: {type: text, group: environment, meaning: "name of the OCI container"}
-  bb: {type: text, group: environment, meaning: "burst buffer specification"}
-  bbf: {type: text, group: environment, meaning: "file with the burst buffer specification"}
-  layout: {type: text, group: environment, meaning: "opaque key=value layout for plugins and prologs (at most 1024 bytes)"}
-  relay-io: {type: choice, values: ['yes', 'no'], group: environment, meaning: "relay output to an aggregate location (RelayIOPlugin)"}
-  acctg-freq: {type: text, group: environment, pattern: '(task|energy|network|filesystem)=\d+(,(task|energy|network|filesystem)=\d+)*', syntax: "<type>=<seconds>[,...] with type task, energy, network, filesystem", meaning: "accounting sampling intervals"}
-  profile: {type: choice_list, values: [all, none, Energy, Task, Lustre, Network], alone: [all, none], group: environment, meaning: "detailed profiling data to collect"}
-  ignore-pbs: {type: flag, group: environment, meaning: "ignore #PBS and #BSUB lines of the script"}
-  verbose: {type: flag, short: v, group: environment, meaning: "more messages from sbatch"}
-  stepmgr: {type: flag, group: environment, meaning: "per-job step management (needs PrologFlags=contain)"}
-  resv-ports: {type: integer, bare: true, ge: 1, group: environment, meaning: "reserve communication ports (Cray PMI only)"}
+  open-mode: {group: environment, meaning: "append to the SLURM logs or overwrite them"}
+  export: {group: environment, meaning: "environment variables passed to the job (default ALL)"}
+  export-file: {group: environment, meaning: "read NAME=value variables from this file"}
+  get-user-env: {flag: true, group: environment, meaning: "load your login environment"}
+  propagate: {bare: true, group: environment, meaning: "resource limits (ulimit) passed to the nodes"}
+  container: {group: environment, meaning: "absolute path of an OCI container bundle"}
+  container-id: {group: environment, meaning: "name of the OCI container"}
+  bb: {group: environment, meaning: "burst buffer specification"}
+  bbf: {group: environment, meaning: "file with the burst buffer specification"}
+  layout: {group: environment, meaning: "opaque key=value layout for plugins and prologs (at most 1024 bytes)"}
+  relay-io: {group: environment, meaning: "relay output to an aggregate location (RelayIOPlugin)"}
+  acctg-freq: {group: environment, meaning: "accounting sampling intervals"}
+  profile: {group: environment, meaning: "detailed profiling data to collect"}
+  ignore-pbs: {flag: true, group: environment, meaning: "ignore #PBS and #BSUB lines of the script"}
+  verbose: {flag: true, short: v, group: environment, meaning: "more messages from sbatch"}
+  stepmgr: {flag: true, group: environment, meaning: "per-job step management (needs PrologFlags=contain)"}
+  resv-ports: {bare: true, group: environment, meaning: "reserve communication ports (Cray PMI only)"}
 
 # ------------------------------------------------------------------ reserved
 # Options of sbatch that cannot be written in the YAML: XBulk writes them
 # itself, or they would break the way the jobs move the run forward
 # (PLAN.md, section 1). <long name>: {short: X, why: "..."}
 reserved:
-  job-name: {short: J, why: "XBulk names each job <prefix>_<phase>"}
+  job-name: {short: J, why: "XBulk names each job <prefix>_<tag>_<nnn>_<phase>"}
   output: {short: o, why: "XBulk writes the SLURM logs in <run>/jobs/"}
   error: {short: e, why: "XBulk writes the SLURM logs in <run>/jobs/"}
   array: {short: a, why: "XBulk submits each phase as one job array, one task per calculation"}
@@ -185,11 +168,11 @@ reserved:
   chdir: {short: D, why: "each task moves to the folder of its phase"}
   wrap: {why: "the job script is written by XBulk"}
   input: {short: i, why: "pw.x reads its input with -input <name>.pwi"}
-  dependency: {short: d, why: "XBulk starts the next phase itself, from the last task"}
+  dependency: {short: d, why: "the XBulk daemon starts the next phase itself"}
   kill-on-invalid-dep: {why: "XBulk jobs have no dependencies"}
   hold: {short: H, why: "a held job never starts: nobody would release it"}
   wait: {short: W, why: "sbatch would not return: XBulk commands must end at once"}
-  test-only: {why: "nothing would be submitted (try it by hand on the script of --dry-run)"}
+  test-only: {why: "nothing would be submitted (XBulk run already asks sbatch --test-only before submitting)"}
   quiet: {short: Q, why: "it hides the job id that XBulk reads"}
   help: {short: h, why: "sbatch would print the help and submit nothing"}
   usage: {why: "sbatch would print the help and submit nothing"}
@@ -199,117 +182,3 @@ reserved:
   uid: {why: "the files of the run must belong to you (root only anyway)"}
   gid: {why: "the files of the run must belong to you (root only anyway)"}
   user: {why: "the files of the run must belong to you"}
-
-# ----------------------------------------------------------------- relations
-# Same format as in data/pw_input.yaml (engine: XBulk/rules.py):
-#   - when: {<option>: <test>, ...}   all must hold
-#     then: {<option>: <test>, ...}   then all must hold; without then, the
-#                                     combination is forbidden
-#     why: message      source: where it comes from
-# Tests: a value, [values], {not_in}, {ne}, {ge/gt/le/lt: number or option},
-# {set: true/false} (written or not), {integer: true}, {match: 'regex'}.
-# An option not written has no value (sbatch has no fixed defaults here): in
-# "when" the condition is false, in "then" it is skipped, except {set: ...}.
-# Where the man page says that one option silently overrides another, the
-# combination is refused here to avoid surprises.
-relations:
-  # ---- memory
-  - when: {mem: {set: true}, mem-per-cpu: {set: true}}
-    why: "mem, mem-per-cpu and mem-per-gpu are mutually exclusive: give only one"
-    source: "man sbatch, --mem"
-  - when: {mem: {set: true}, mem-per-gpu: {set: true}}
-    why: "mem, mem-per-cpu and mem-per-gpu are mutually exclusive: give only one"
-    source: "man sbatch, --mem"
-  - when: {mem-per-cpu: {set: true}, mem-per-gpu: {set: true}}
-    why: "mem, mem-per-cpu and mem-per-gpu are mutually exclusive: give only one"
-    source: "man sbatch, --mem"
-
-  # ---- sharing the nodes
-  - when: {exclusive: {set: true}, oversubscribe: {set: true}}
-    why: "exclusive and oversubscribe are mutually exclusive"
-    source: "man sbatch, --exclusive"
-  - when: {core-spec: {set: true}, thread-spec: {set: true}}
-    why: "core-spec cannot be used with thread-spec"
-    source: "man sbatch, --core-spec"
-  - when: {requeue: {set: true}, no-requeue: {set: true}}
-    why: "requeue and no-requeue contradict each other"
-    source: "meaning of the two options"
-
-  # ---- CPUs, cores, threads
-  - when: {cpus-per-gpu: {set: true}, cpus-per-task: {set: true}}
-    why: "cpus-per-gpu is not compatible with cpus-per-task"
-    source: "man sbatch, --cpus-per-gpu"
-  - when: {extra-node-info: {set: true}, hint: {set: true}}
-    why: "extra-node-info is mutually exclusive with hint"
-    source: "man sbatch, --extra-node-info"
-  - when: {extra-node-info: {set: true}, threads-per-core: {set: true}}
-    why: "extra-node-info is mutually exclusive with threads-per-core"
-    source: "man sbatch, --extra-node-info"
-  - when: {extra-node-info: {set: true}, ntasks-per-core: {set: true}}
-    why: "extra-node-info is mutually exclusive with ntasks-per-core"
-    source: "man sbatch, --extra-node-info"
-  - when: {hint: {set: true}, ntasks-per-core: {set: true}}
-    why: "hint cannot be used with ntasks-per-core (sbatch would silently drop the hint)"
-    source: "man sbatch, --hint"
-  - when: {hint: {set: true}, cores-per-socket: {set: true}}
-    why: "hint cannot be used with cores-per-socket (sbatch would silently drop the hint)"
-    source: "man sbatch, --hint"
-  - when: {hint: {set: true}, sockets-per-node: {set: true}}
-    why: "hint cannot be used with sockets-per-node (sbatch would silently drop the hint)"
-    source: "man sbatch, --hint"
-  - when: {hint: {set: true}, threads-per-core: {set: true}}
-    why: "hint cannot be used with threads-per-core (sbatch would silently drop the hint)"
-    source: "man sbatch, --hint"
-  - when: {ntasks-per-core: {set: true}}
-    then: {ntasks-per-core: {le: threads-per-core}}
-    why: "ntasks-per-core cannot be greater than threads-per-core"
-    source: "man sbatch, --ntasks-per-core"
-
-  # ---- GPUs
-  - when: {gpus-per-node: {set: true}, gres: {match: '(^|,)gpu(:|,|$)'}}
-    why: "gpus-per-node is mutually exclusive with gres=gpu: give the GPUs once"
-    source: "man sbatch, --gpus-per-node"
-  - when: {gpus-per-socket: {set: true}}
-    then: {sockets-per-node: {set: true}}
-    why: "gpus-per-socket needs sockets-per-node"
-    source: "man sbatch, --gpus-per-socket"
-  - when: {gpus-per-task: {set: true}, ntasks: {set: false}}
-    then: {ntasks-per-node: {set: true}}
-    why: "gpus-per-task needs an explicit number of tasks: ntasks, or nodes with ntasks-per-node"
-    source: "man sbatch, --gpus-per-task"
-  - when: {ntasks-per-gpu: {set: true}, gpus-per-task: {set: true}}
-    why: "ntasks-per-gpu is not compatible with gpus-per-task"
-    source: "man sbatch, --ntasks-per-gpu"
-  - when: {ntasks-per-gpu: {set: true}, gpus-per-socket: {set: true}}
-    why: "ntasks-per-gpu is not compatible with gpus-per-socket"
-    source: "man sbatch, --ntasks-per-gpu"
-  - when: {ntasks-per-gpu: {set: true}, ntasks-per-node: {set: true}}
-    why: "ntasks-per-gpu is not compatible with ntasks-per-node"
-    source: "man sbatch, --ntasks-per-gpu"
-  - when: {gpus: {set: true}}
-    then: {gpus: {ge: nodes}}
-    why: "gpus is the total of the job: at least one GPU per node"
-    source: "man sbatch, --gpus"
-
-  # ---- time
-  - when: {time-min: {set: true}}
-    then: {time-min: {le: time}}
-    why: "time-min must not be longer than time"
-    source: "man sbatch, --time-min"
-  - when: {deadline: {set: true}}
-    then: {time: {set: true}}
-    why: "deadline needs a time limit"
-    source: "man sbatch, --deadline"
-
-  # ---- other
-  - when: {distribution: {match: '^arbitrary'}, nodes: {set: true}}
-    why: "nodes cannot be used with the arbitrary distribution"
-    source: "man sbatch, --nodes"
-  - when: {batch: {set: true}}
-    then: {constraint: {set: true}}
-    why: "the features of batch must be a subset of constraint"
-    source: "man sbatch, --batch"
-  - when: {resv-ports: {set: true}}
-    then: {stepmgr: {set: true}}
-    why: "resv-ports needs stepmgr"
-    source: "man sbatch, --resv-ports"

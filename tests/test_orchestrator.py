@@ -440,6 +440,61 @@ def test_no_notify_no_mail_lines(make_yaml, cluster, config_of):
     assert "e-mails: off" in status_text(config, run=cluster)
 
 
+# ---------------------------------------------- sbatch --test-only at XBulk run
+
+def test_test_only_at_every_run_typed_by_the_user(make_yaml, cluster, config_of):
+    """XBulk run (resume=True) gives the job script to sbatch --test-only
+    before the first submission; the cycles of the daemon (resume=False)
+    never do; XBulk run again on a running run asks again."""
+    config = start(make_yaml, cluster, config_of)
+    sbatch = [c for c in cluster.commands if c[0] == "sbatch"]
+    assert sbatch[0][:2] == ["sbatch", "--test-only"] and "--test-only" not in sbatch[1]
+    assert cluster.tests == [str(config.run_folder / "jobs" / "test_scf.sh")]
+    assert f"--job-name=Au_{run_tag(config)}_test" in \
+        (config.run_folder / "jobs" / "test_scf.sh").read_text()
+    for task in cluster.active():
+        cluster.finish(config, task, converging)          # cycles of the daemon
+    assert len(cluster.tests) == 1
+    advance(config, run=cluster)                          # XBulk run, typed again
+    assert len(cluster.tests) == 2
+
+
+def test_refused_options_stop_a_new_run_before_anything(make_yaml, cluster, config_of):
+    """sbatch --test-only refuses: ConfigError with what sbatch said, no
+    state, nothing submitted."""
+    config = config_of(make_yaml())
+    cluster.refuse_test = "sbatch: error: Invalid qos specification"
+    with pytest.raises(ConfigError, match="refused the job of scf .*Invalid qos"):
+        advance(config, run=cluster)
+    assert load_state(config.run_folder) is None and cluster.submissions == 0
+    cluster.refuse_test = None
+    assert "submitted job" in advance(config, run=cluster)
+
+
+def test_refused_options_on_a_running_run(make_yaml, cluster, config_of):
+    """A run already going: XBulk run with options SLURM refuses fails, and
+    the daemon goes on with the jobs it has (its cycles do not ask)."""
+    config = start(make_yaml, cluster, config_of)
+    cluster.refuse_test = "sbatch: error: Batch job submission failed: Invalid account"
+    with pytest.raises(ConfigError, match="Invalid account"):
+        advance(config, run=cluster)
+    for task in cluster.active():
+        cluster.finish(config, task, converging)
+    assert cluster.submissions == 2
+
+
+def test_test_only_once_per_set_of_options(make_yaml, cluster, config_of):
+    """vc_relax: kinds scf, vc-relax, vc-relax-shape; only vc-relax has other
+    options (sbatch_by_kind), so two scripts."""
+    def change(d):
+        d["vc_relax"] = True
+        d["cluster"]["sbatch_by_kind"] = {"vc-relax": {"time": "06:00:00"}}
+    config = start(make_yaml, cluster, config_of, change)
+    jobs = config.run_folder / "jobs"
+    assert cluster.tests == [str(jobs / "test_scf.sh"), str(jobs / "test_vc-relax.sh")]
+    assert "#SBATCH --time=06:00:00" in (jobs / "test_vc-relax.sh").read_text()
+
+
 # ------------------------------------------------- submission without doubles
 
 class Killed(Exception):
@@ -447,14 +502,15 @@ class Killed(Exception):
 
 
 class KillAtSbatch:
-    """subprocess.run that dies at the first sbatch: after it reached the
-    cluster (the job exists, its id is never saved), or before."""
+    """subprocess.run that dies at the first sbatch that submits (not
+    --test-only, which submits nothing): after it reached the cluster (the
+    job exists, its id is never saved), or before."""
 
     def __init__(self, cluster, after=True):
         self.cluster, self.after, self.done = cluster, after, False
 
     def __call__(self, command, **kwargs):
-        if command[0] == "sbatch" and not self.done:
+        if command[0] == "sbatch" and "--test-only" not in command and not self.done:
             self.done = True
             if self.after:
                 self.cluster(command, **kwargs)

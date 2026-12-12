@@ -1,30 +1,37 @@
 """Check the sbatch options of the YAML against XBulk/data/sbatch_options.yaml.
 
-The twin of pw_keys.py, for SLURM. Without these checks a mistake in the
-cluster section (a typo, a wrong memory unit, two options that exclude each
-other) would reach the job script, and sbatch would refuse it, or silently
-do something else (e.g. a --hint dropped because of --ntasks-per-core).
-Worse, from the second phase on sbatch is called by the daemon, in the
-background, where nobody reads the error at once: the run would wait until
-the user looks at it. So every problem is reported when the YAML is read.
+Without these checks a typo in the cluster section ("partiton") would reach
+the job script, and sbatch would refuse it, or silently do something else.
+From the second phase on sbatch is called by the daemon, in the background,
+where nobody reads the error at once. So the YAML is checked when it is read
+(cluster.read_cluster), and the job scripts are given to "sbatch --test-only"
+at every "XBulk run" (orchestrator._test_options), before anything is
+submitted.
 
-The database lists every option of sbatch (Slurm 26.11 man page) with its
-type, allowed values or syntax, the options XBulk does not allow (reserved,
-each with the reason), and the relations between options (evaluated by
-rules.py, as for pw.x). Its header explains the format.
+What is checked here, and what is left to SLURM (decision of 2026-12-11):
+- here: the NAME of every option (known, long form, not reserved, with a hint
+  for typos), true/false for flags, and the few values XBulk reads itself:
+  time (pw.x's max_seconds is set from it) and the counts that check_launch
+  compares with pw_command (nodes, ntasks, ntasks-per-node, cpus-per-task,
+  gpus-per-node, gres). The database lists every option of sbatch (Slurm 26.11
+  man page) with its meaning, and the options XBulk does not allow (reserved,
+  each with the reason); its header explains the format;
+- by SLURM (sbatch --test-only): every other value, and the combinations of
+  options. The cluster knows what it accepts (its Slurm version, plugins,
+  partitions); a copy of the man page here was large, could still be wrong,
+  and had to be kept up to date. Its types, values and relations were removed.
 
 Checks (each returns a message describing the first problem, or None):
-- check_option(name, value): one option alone (name, type, value).
-- check_options(options): every option, then the relations.
+- check_option(name, value): one option alone (name, flag, value of the
+  options above).
 - check_launch(options, setup, pw_command): the options against the command
   that starts pw.x and the setup lines (number of MPI processes, pools,
   threads, GPUs). It needs arithmetic, so it is code, not database.
 Plus format_option(name, value): the "#SBATCH ..." line of an option.
 
 Used by cluster.read_cluster (check_option on each option of cluster.sbatch and
-cluster.sbatch_by_kind; check_options and check_launch on the options of each
-kind) and slurm.job_script (format_option); parse_time also by
-cluster.walltime_seconds.
+cluster.sbatch_by_kind; check_launch on the options of each kind) and
+slurm.job_script (format_option); parse_time also by cluster.walltime_seconds.
 """
 
 import difflib
@@ -34,20 +41,14 @@ from pathlib import Path
 
 import yaml
 
-from . import rules
-
 DATABASE = Path(__file__).parent / "data" / "sbatch_options.yaml"
 
 # Fields an option of the database may have (meaning in the header of the file)
-_FIELDS = {"type", "short", "group", "meaning", "comment", "values", "alone", "bare",
-           "pattern", "syntax", "ge", "gt", "le", "lt"}
+_FIELDS = {"short", "group", "meaning", "flag", "bare"}
 
 # Groups of options, in the order of input_template.yaml (PART 3)
 GROUPS = ("queue", "time", "tasks", "nodes", "cpus", "memory", "gpus", "placement",
           "failures", "notify", "environment")
-
-# Memory units of SLURM -> MiB (no unit: MiB)
-_MIB = {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 ** 2}
 
 
 # ------------------------------------------------------------------ time
@@ -61,7 +62,7 @@ def parse_time(text):
     (base-60 notation of YAML 1.1), and SLURM would read 7200 as minutes.
     Zero (for SLURM: no limit) is refused: XBulk needs a limit, from which
     pw.x's max_seconds is set. Raises ValueError with the reason.
-    Used by _convert (type "time") and cluster.walltime_seconds.
+    Used by VALUES ("time") and cluster.walltime_seconds.
     """
     if not isinstance(text, str):
         raise ValueError(f"write it between quotes, e.g. \"02:00:00\" (got {text!r})")
@@ -87,80 +88,19 @@ def parse_time(text):
     return total
 
 
-# --------------------------------------------------------- types of values
-# Each converter takes (entry, value) and returns the value used in the
-# relations (seconds, MiB, a count, ...), or raises ValueError with the reason.
+# ------------------------------------------- values that XBulk reads itself
+# Each converter takes the value as read from YAML and returns the number
+# XBulk uses (seconds, a count), or raises ValueError with the reason.
 
-def _integer(entry, value):
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ValueError(f"expected an integer, got {value!r}")
+def _positive(value):
+    """A whole number >= 1 (ntasks, ntasks-per-node, cpus-per-task)."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"expected a whole number >= 1, got {value!r}")
     return value
 
 
-def _text(entry, value):
-    # an integer is accepted as text (e.g. account: 1234)
-    if isinstance(value, bool) or not isinstance(value, (str, int)):
-        raise ValueError(f"expected a text, got {value!r}")
-    value = str(value)
-    # (?:...) groups the whole pattern, so that an "a|b" pattern must match
-    # the whole value with either alternative
-    if "pattern" in entry and not re.fullmatch(f"(?:{entry['pattern']})", value):
-        raise ValueError(f"{value!r} does not follow the syntax {entry['syntax']}")
-    return value
-
-
-def _one_of(entry, value):
-    """Message (or None) if value is not one of entry["values"]. Used by
-    _choice and _choice_list. Texts are compared exactly; a value that differs
-    only in upper/lower case gets a hint."""
-    allowed = entry["values"]
-    if any(rules.same(value, v) for v in allowed):
-        return None
-    if isinstance(value, str):
-        same = [v for v in allowed if str(v).lower() == value.lower()]
-        if same:
-            return f"{value!r} is written {same[0]!r}"
-    return f"{value!r} is not allowed; sbatch accepts {', '.join(repr(v) for v in allowed)}"
-
-
-def _choice(entry, value):
-    problem = _one_of(entry, value)
-    if problem:
-        raise ValueError(problem)
-    return value
-
-
-def _choice_list(entry, value):
-    if not isinstance(value, str):
-        raise ValueError(f"expected values separated by commas, e.g. "
-                         f"{','.join(entry['values'][:2])!r}, got {value!r}")
-    items = [item.strip() for item in value.split(",")]
-    for item in items:
-        problem = _one_of(entry, item)
-        if problem:
-            raise ValueError(problem)
-    alone = [item for item in items if item in entry.get("alone", ())]
-    if alone and len(items) > 1:
-        raise ValueError(f"{alone[0]} cannot be combined with other values")
-    return value
-
-
-def _time(entry, value):
-    return parse_time(value)
-
-
-def _memory(entry, value):
-    """<n>[K|M|G|T] or an integer (MiB) -> MiB."""
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
-        return value
-    match = re.fullmatch(r"(\d+)([KMGT])?", str(value)) if isinstance(value, str) else None
-    if match is None:
-        raise ValueError(f"expected <number>[K|M|G|T], e.g. \"16G\", got {value!r}")
-    return int(match[1]) * _MIB[match[2] or "M"]
-
-
-def _count_range(entry, value):
-    """<n> or "<min>-<max>" -> the minimum."""
+def _count_range(value):
+    """<n> or "<min>-<max>" (nodes) -> the minimum."""
     if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
         return value
     match = re.fullmatch(r"(\d+)(?:-(\d+))?", value) if isinstance(value, str) else None
@@ -174,15 +114,17 @@ def _count_range(entry, value):
 _GRES_ITEM = r"[A-Za-z][\w./-]*(:[A-Za-z][\w.-]*)?(:\d+[kKmMgGtTpP]?)?"
 
 
-def _gres(entry, value):
+def _gres(value):
+    """name[:type][:count][,...]: its syntax only (the GPUs in it are counted
+    by _gpus_per_node)."""
     if not isinstance(value, str) or not re.fullmatch(f"{_GRES_ITEM}(,{_GRES_ITEM})*", value):
         raise ValueError(f"expected name[:type][:count][,...], e.g. \"gpu:1\" or "
                          f"\"gpu:a100:2\", got {value!r}")
     return value
 
 
-def _gpu_count(entry, value):
-    """[type:]count[,...] -> the total count."""
+def _gpu_count(value):
+    """[type:]count[,...] (gpus-per-node) -> the total count."""
     if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
         return value
     item = r"(?:[A-Za-z][\w.-]*:)?(\d+)"
@@ -191,51 +133,63 @@ def _gpu_count(entry, value):
     return sum(int(n) for n in re.findall(r"(?:^|[:,])(\d+)(?=,|$)", value))
 
 
-TYPES = {"flag": None, "integer": _integer, "text": _text, "choice": _choice,
-         "choice_list": _choice_list, "time": _time, "memory": _memory,
-         "count_range": _count_range, "gres": _gres, "gpu_count": _gpu_count}
+def _time(value):
+    return parse_time(value)
 
 
-def _convert(entry, value):
-    """(value for the relations, None) or (None, message). A flag, or a "bare"
-    option given true, is True; a flag given false gives (None, None): the
-    option is not written at all (see normalize)."""
-    if entry["type"] == "flag" or (entry.get("bare") and isinstance(value, bool)):
+# The options whose value XBulk reads (time: max_seconds; the others:
+# check_launch). Every other value goes to sbatch as written.
+VALUES = {"time": _time, "nodes": _count_range, "ntasks": _positive,
+          "ntasks-per-node": _positive, "cpus-per-task": _positive,
+          "gpus-per-node": _gpu_count, "gres": _gres}
+
+
+def _convert(name, value):
+    """(value XBulk uses, None) or (None, message), for one option:
+    - a flag, or a "bare" option given true/false: True, or (None, None) for
+      false (the option is not written: format_option);
+    - an option of VALUES: its converter;
+    - any other: a text or a number, as written (SLURM checks it).
+    Used by check_option and counts."""
+    entry = OPTIONS[name]
+    if entry.get("flag") or (entry.get("bare") and isinstance(value, bool)):
         if not isinstance(value, bool):
             return None, f"expected true or false, got {value!r}"
-        if not value:
-            return None, None
-        return True, None
-    try:
-        converted = TYPES[entry["type"]](entry, value)
-    except ValueError as error:
-        return None, str(error)
-    for op, (symbol, holds) in rules.RANGE.items():
-        if op in entry and not holds(converted, entry[op]):
-            return None, f"{value!r} is out of range: it must be {symbol} {entry[op]}"
-    return converted, None
+        return (True, None) if value else (None, None)
+    if name in VALUES:
+        try:
+            return VALUES[name](value), None
+        except ValueError as error:
+            return None, str(error)
+    # bool is refused: "true" for an option with a value is a mistake, and
+    # YAML reads yes/no/on/off as booleans too
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None, f"expected a value (text or number), got {value!r}"
+    return value, None
 
 
 # ---------------------------------------------------------------- the database
 
 def _load(path):
     """Read the database and check that it is well formed. Returns
-    (OPTIONS, RESERVED, RELATIONS, SHORT). A mistake in the file is a bug of
-    XBulk, not of the user's input, so it raises RuntimeError, at import time."""
+    (OPTIONS, RESERVED, SHORT). A mistake in the file is a bug of XBulk, not
+    of the user's input, so it raises RuntimeError, at import time."""
     data = yaml.safe_load(path.read_text())
+    if set(data) != {"options", "reserved"}:
+        raise RuntimeError(f"{path.name}: expected the sections options and reserved")
     options, reserved, short = data["options"], data["reserved"], {}
     for name, entry in options.items():
         where = f"{path.name}: {name}"
-        if set(entry) - _FIELDS or entry.get("type") not in TYPES:
-            raise RuntimeError(f"{where}: unknown field or type")
+        if set(entry) - _FIELDS:
+            raise RuntimeError(f"{where}: unknown field {sorted(set(entry) - _FIELDS)}")
         if entry.get("group") not in GROUPS or not entry.get("meaning"):
             raise RuntimeError(f"{where}: missing or unknown group, or no meaning")
         if name in reserved:
             raise RuntimeError(f"{where}: also in reserved")
-        if ("values" in entry) != (entry["type"] in ("choice", "choice_list")):
-            raise RuntimeError(f"{where}: values only (and always) for choice types")
-        if "pattern" in entry and "syntax" not in entry:
-            raise RuntimeError(f"{where}: a pattern needs a syntax for the message")
+        if entry.get("flag") and entry.get("bare"):
+            raise RuntimeError(f"{where}: flag (no value) and bare (optional value)")
+        if name in VALUES and (entry.get("flag") or entry.get("bare")):
+            raise RuntimeError(f"{where}: XBulk reads its value, it cannot be a flag")
     for name, entry in {**options, **reserved}.items():
         if "short" in entry:
             if entry["short"] in short:
@@ -243,14 +197,14 @@ def _load(path):
             short[entry["short"]] = name
         if name in reserved and not entry.get("why"):
             raise RuntimeError(f"{path.name}: reserved {name} without why")
-    relations = data["relations"]
-    rules.check_format(relations, options.__contains__, path.name)
-    return options, reserved, relations, short
+    if set(VALUES) - set(options):
+        raise RuntimeError(f"{path.name}: VALUES names an option it does not have")
+    return options, reserved, short
 
 
-# OPTIONS: name -> entry; RESERVED: name -> {short, why}; RELATIONS: list;
-# SHORT: letter -> long name. Read once, when XBulk is imported.
-OPTIONS, RESERVED, RELATIONS, SHORT = _load(DATABASE)
+# OPTIONS: name -> entry; RESERVED: name -> {short, why}; SHORT: letter ->
+# long name. Read once, when XBulk is imported.
+OPTIONS, RESERVED, SHORT = _load(DATABASE)
 
 
 # ------------------------------------------------------------- single option
@@ -273,40 +227,28 @@ def _name_problem(name):
 
 
 def check_option(name, value):
-    """Return None if sbatch accepts "--name=value" (as far as the man page
-    says), else a short message. name: the long name without "--", as written
-    in the YAML; value: as read from YAML. Used by check_options and
+    """Return None if XBulk accepts "--name=value", else a short message.
+    name: the long name without "--", as written in the YAML; value: as read
+    from YAML. Only the name, flags and the values of VALUES are checked:
+    the rest is sbatch's job (sbatch --test-only). Used by
     cluster._sbatch_options."""
     problem = _name_problem(name)
     if problem:
         return problem
-    return _convert(OPTIONS[name], value)[1]
+    return _convert(name, value)[1]
 
 
-def normalize(options):
-    """{name: value for the relations} of options already checked: time in
-    seconds, memory in MiB, ...; flags given false are left out (not written).
-    Used by check_options and check_launch."""
+def counts(options):
+    """{name: value} of options already checked, with the values of VALUES
+    as XBulk uses them (time in seconds, nodes as its minimum, gpus-per-node
+    as its total), flags True, the rest as written; flags given false are left
+    out (not written). Used by check_launch."""
     result = {}
     for name, value in options.items():
-        converted, _ = _convert(OPTIONS[name], value)
+        converted, _ = _convert(name, value)
         if converted is not None:
             result[name] = converted
     return result
-
-
-def check_options(options):
-    """Return None if sbatch accepts all these options together, else a message
-    about the first problem. options: {name: value}, e.g. cluster.sbatch merged
-    with the override of one kind of calculation. First every option alone,
-    then the relations of the database (rules.check_relations), compared on the
-    normalized values and shown as written. Used by cluster.read_cluster."""
-    for name, value in options.items():
-        problem = check_option(name, value)
-        if problem:
-            return f"{name}: {problem}"
-    return rules.check_relations(RELATIONS, normalize(options),
-                                 lambda key, values: values.get(key), shown=options)
 
 
 # --------------------------------------------------------------- job script
@@ -397,8 +339,8 @@ def _gpus_per_node(raw, normalized):
     # each "gpu", "gpu:2", "gpu:a100:2" item of the comma list; (?=,|$): the
     # item ends there (so "gpus:2" or "gpu:2k" are not read as GPUs)
     items = re.finditer(r"(?:^|,)gpu(?::[A-Za-z][\w.-]*)?(?::(\d+))?(?=,|$)", gres)
-    counts = [int(m[1] or 1) for m in items]
-    return sum(counts) if counts else None
+    found = [int(m[1] or 1) for m in items]
+    return sum(found) if found else None
 
 
 def check_launch(options, setup, pw_command):
@@ -406,7 +348,7 @@ def check_launch(options, setup, pw_command):
     pw.x and with the setup lines, else a message. Only numbers written as
     such are compared: "$SLURM_NTASKS" always agrees.
 
-    options:    {name: value} already checked (check_options), one kind
+    options:    {name: value} already checked (check_option), one kind
     setup:      the shell lines before pw.x (cluster.setup)
     pw_command: the command without -input (cluster.pw_command), or None
 
@@ -436,7 +378,7 @@ def check_launch(options, setup, pw_command):
        processes would be paid for and stay idle.
     Used by cluster.read_cluster.
     """
-    normalized = normalize(options)
+    normalized = counts(options)
     numbers = _launch_numbers(pw_command) if pw_command else None
     nodes = _exact(options, "nodes") if "nodes" in options else 1      # sbatch: 1 node
     tasks = normalized.get("ntasks")

@@ -20,8 +20,7 @@ Two checks:
   every time an input is written.
 
 Both return a message (str) describing the first problem, or None.
-The relations are evaluated by rules.py, the engine shared with the sbatch
-options (sbatch_keys.py); this module only says what value a key has
+The relations are evaluated by rules.py; this module only says what value a key has
 (_value_of: the one written, else the default of the database).
 """
 

@@ -377,10 +377,10 @@ def with_max_seconds(seconds, **changes):
     (cluster_with(sbatch_A="ABC"), "cluster.sbatch.A: write the long name account"),
     (cluster_with(sbatch_partiton="x"), "did you mean partition"),
     (cluster_with(sbatch_job_name="x"), "job-name: not allowed: XBulk names each job"),
-    (cluster_with(sbatch_exclusive="everyone"), "sbatch accepts 'user', 'mcs', 'topo'"),
-    (cluster_with(sbatch_mem="16GB"), "cluster.sbatch.mem: expected <number>"),
-    # relations between options, and with pw_command / setup
-    (cluster_with(sbatch_mem="100G", sbatch_mem_per_cpu="4G"), "cluster.sbatch: mem,"),
+    (cluster_with(sbatch_contiguous="yes"), "cluster.sbatch.contiguous: expected true or false"),
+    (cluster_with(sbatch_ntasks_per_node="4"), "cluster.sbatch.ntasks-per-node: expected a whole"),
+    # (other values and the combinations of options: sbatch --test-only)
+    # agreement with pw_command / setup
     (cluster_with(sbatch_gres="gpu:4"), "setup and pw_command: 4 GPUs per node"),
     (cluster_with(sbatch_cpus_per_task=8, setup=["export OMP_NUM_THREADS=4"]),
      "OMP_NUM_THREADS=4"),
@@ -392,8 +392,6 @@ def with_max_seconds(seconds, **changes):
      "cluster.sbatch_by_kind.relax.time: write it between quotes"),
     (cluster_with(sbatch_by_kind={"relax": {"ntasks-per-node": 4}}, pw_command="srun -n 1 pw.x"),
      "cluster.sbatch \\+ sbatch_by_kind.relax, setup and pw_command: pw_command starts 1"),
-    (cluster_with(sbatch_by_kind={"relax": {"time-min": "03:00:00"}}),
-     "sbatch_by_kind.relax: time-min must not be longer than time"),
     (cluster_with(setup="module load qe"), "list of shell lines"),
     (cluster_with(pw_command="mpirun -np 4 pw.x -input x.pwi"), "leave out -input"),
     (cluster_with(pw_command="pw.x < x.pwi"), "leave out -input"),

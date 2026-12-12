@@ -107,6 +107,21 @@ def eos_kind(config):
     return "vc-relax-shape" if config.vc_relax else "scf"
 
 
+def kinds_used(config):
+    """The kinds of calculation (config.KINDS) this run will submit: scf
+    always (sweeps, E(V) without vc_relax); relax with relax; vc-relax and
+    vc-relax-shape with vc_relax (phase_list, eos_kind). Moved here from
+    check.py (2026-12-11): it follows the phases. Used by check.start and
+    orchestrator._test_options (one sbatch --test-only per different set of
+    options)."""
+    kinds = ["scf"]
+    if config.relax:
+        kinds.append("relax")
+    if config.vc_relax:
+        kinds += ["vc-relax", "vc-relax-shape"]
+    return kinds
+
+
 # Phases whose calculations belong to the whole pass, not to one generation
 # of the geometry (they are not repeated when the verification raises a value)
 PASS_PHASES = ("cutoff", "kpoints")
