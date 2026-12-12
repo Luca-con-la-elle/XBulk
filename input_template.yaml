@@ -340,8 +340,10 @@ qe:
 # =============================================================================
 # Default: the folder of this file. The run lives in <run_dir>/<prefix>/:
 #   job.sh                       the job script (cluster, below)
+#   <n>_<phase>/                 one folder per phase: SLURM's output of each task
+#                                (slurm-<job>_<task>.out), and
 #   <n>_<phase>/<name>/          one folder per calculation: <name>.pwi, <name>.pwo,
-#                                the SLURM output, pw.x's files (outdir ./tmp)
+#                                pw.x's files (outdir ./tmp)
 #   <prefix>_results.txt         the results
 # A relative folder starts from the folder of this file; "~" and $VARIABLES work.
 run_dir:

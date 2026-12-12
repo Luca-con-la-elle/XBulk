@@ -1,0 +1,111 @@
+"""Tests of XBulk/slurm.py, with a fake `run` in place of subprocess.run
+(no SLURM needed). The job script is also RUN with bash, as a task of an
+array would be, to check that each task enters its folder and runs its file."""
+
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from XBulk.slurm import (TASK_LINES, SlurmError, cancel, job_script, queue, submit, task_state,
+                         write_job_script)
+
+SCRIPT = """#!/bin/bash
+#SBATCH --account=ABC
+#SBATCH --time=02:00:00
+
+module load qe
+mpirun pw.x -in $XBULK_NAME.pwi > $XBULK_NAME.pwo
+"""
+
+
+class FakeRun:
+    """Records each command and answers with `stdout` (returncode `code`)."""
+
+    def __init__(self, stdout="", code=0, stderr=""):
+        self.commands = []
+        self.answer = SimpleNamespace(stdout=stdout, stderr=stderr, returncode=code)
+
+    def __call__(self, command, **kwargs):
+        self.commands.append(command)
+        return self.answer
+
+
+def test_task_lines_after_the_header():
+    text = job_script(SCRIPT)
+    assert text.startswith("#!/bin/bash\n#SBATCH --account=ABC\n#SBATCH --time=02:00:00\n\n")
+    assert text.index(TASK_LINES) < text.index("module load qe")
+    # the user's lines are all there, unchanged
+    assert text.replace(TASK_LINES, "") == SCRIPT
+
+
+def test_script_without_final_newline():
+    assert job_script("#!/bin/bash\npw.x").endswith(TASK_LINES + "pw.x\n")
+
+
+def test_write_job_script(tmp_path):
+    config = SimpleNamespace(run_folder=tmp_path / "Au", cluster=SCRIPT)
+    path = write_job_script(config)
+    assert path == tmp_path / "Au" / "job.sh" and path.read_text() == job_script(SCRIPT)
+
+
+def test_each_task_runs_its_calculation(tmp_path):
+    """Run job.sh with bash as SLURM would (working folder = phase folder,
+    XBULK_NAMES and SLURM_ARRAY_TASK_ID set); pw.x replaced by cat."""
+    names = ["Au_ecut_50_a_4.0800_k_8_8_8", "Au_ecut_60_a_4.0800_k_8_8_8"]
+    for name in names:
+        (tmp_path / name).mkdir()
+        (tmp_path / name / f"{name}.pwi").write_text(f"input of {name}")
+    script = tmp_path / "job.sh"
+    script.write_text(job_script("#!/bin/bash\n#SBATCH --time=10\n"
+                                 "cat $XBULK_NAME.pwi > $XBULK_NAME.pwo\n"))
+    for task, name in enumerate(names):
+        env = {"PATH": "/usr/bin:/bin", "XBULK_NAMES": ":".join(names),
+               "SLURM_ARRAY_TASK_ID": str(task)}
+        subprocess.run(["bash", str(script)], cwd=tmp_path, env=env, check=True)
+        assert (tmp_path / name / f"{name}.pwo").read_text() == f"input of {name}"
+
+
+def test_submit():
+    run = FakeRun("4242;leonardo\n")
+    job = submit(Path("/run/Au/job.sh"), Path("/run/Au/1_ecut"), "XB_Au_1_ecut_0",
+                 ["a", "b", "c"], run=run)
+    assert job == "4242"
+    assert run.commands == [["sbatch", "--parsable", "--array=0-2", "--job-name=XB_Au_1_ecut_0",
+                             "--chdir=/run/Au/1_ecut", "--export=ALL,XBULK_NAMES=a:b:c",
+                             "/run/Au/job.sh"]]
+
+
+def test_refused_submission():
+    with pytest.raises(SlurmError, match="Invalid account"):
+        submit("job.sh", "/f", "j", ["a"], run=FakeRun(code=1, stderr="Invalid account"))
+
+
+def test_queue_and_task_state():
+    run = FakeRun("100_0|RUNNING\n100_1|COMPLETING\n101_[0-2,5%2]|PENDING\n7|RUNNING\n")
+    states = queue(run=run, user="me")
+    assert run.commands == [["squeue", "-h", "-r", "-u", "me", "-o", "%i|%T"]]
+    assert task_state(states, "100", 0) == "RUNNING"
+    assert [task_state(states, "101", i) for i in (0, 1, 2, 5)] == ["PENDING"] * 4
+    assert task_state(states, "101", 3) is None
+    assert task_state(states, "100", 2) is None              # not listed: ended
+
+
+def test_failing_squeue_is_an_error_not_an_empty_queue():
+    with pytest.raises(SlurmError):
+        queue(run=FakeRun(code=1, stderr="slurm_load_jobs error: Socket timed out"), user="me")
+
+
+def test_missing_command():
+    def run(command, **kwargs):
+        raise FileNotFoundError(command[0])
+    with pytest.raises(SlurmError, match="not found"):
+        queue(run=run, user="me")
+
+
+def test_cancel():
+    run = FakeRun()
+    cancel(["100", 101], run=run)
+    cancel([], run=run)                                        # nothing to cancel: no call
+    assert run.commands == [["scancel", "100", "101"]]

@@ -1,0 +1,153 @@
+"""SLURM: the job script of a run, submission of job arrays, the queue, scancel.
+
+The job script is the user's "cluster" block (config.Config.cluster), the same
+for the whole run, written once to <run folder>/job.sh (write_job_script).
+XBulk adds only two lines, right after the #SBATCH lines:
+
+    XBULK_NAME=$(echo "$XBULK_NAMES" | cut -d: -f$((SLURM_ARRAY_TASK_ID+1)))
+    cd "$XBULK_NAME"
+
+Every group of calculations (the points of a sweep, a relax) is ONE job array
+(submit): task i runs calculation i. sbatch gets the names of the group in the
+variable XBULK_NAMES (--export=ALL,XBULK_NAMES=name0:name1:...) and the phase
+folder as working folder (--chdir); task i picks name i, enters its folder
+<phase folder>/<name>/ and runs the user's pw.x line, which reads
+$XBULK_NAME.pwi and writes $XBULK_NAME.pwo. SLURM's own output of task i is
+<phase folder>/slurm-<job>_<i>.out (sbatch opens it before the script runs,
+so it cannot be inside the task's folder).
+
+Job states come from squeue only, never sacct (the user's choice, 2026-12-11):
+a task that squeue no longer lists has ended (whether it went well is read in
+its .pwo); a squeue that fails raises SlurmError, never an empty answer, so a
+running task is never taken for ended.
+
+Every function takes `run` (default subprocess.run) so the tests can play
+SLURM. Used by the workflow and the CLI (planned: workflow.py, cli.py).
+"""
+
+import getpass
+import os
+import subprocess
+from pathlib import Path
+
+JOB_SCRIPT = "job.sh"
+
+# The two lines XBulk adds to the user's script (see the module docstring).
+# SLURM_ARRAY_TASK_ID counts from 0, cut counts fields from 1.
+TASK_LINES = ('XBULK_NAME=$(echo "$XBULK_NAMES" | cut -d: -f$((SLURM_ARRAY_TASK_ID+1)))\n'
+              'cd "$XBULK_NAME"\n')
+
+# Seconds a SLURM command may take before it counts as failed.
+TIMEOUT = 60
+
+
+class SlurmError(RuntimeError):
+    """A SLURM command failed (sbatch refused the job, squeue not found, ...).
+    The message contains what SLURM printed."""
+
+
+def _call(command, run):
+    """Run a SLURM command and return its standard output; SlurmError if it
+    fails or does not answer within TIMEOUT. Used by submit, queue, cancel."""
+    try:
+        done = run(command, capture_output=True, text=True, timeout=TIMEOUT)
+    except FileNotFoundError:
+        raise SlurmError(f"{command[0]} not found: is this a SLURM machine?") from None
+    except subprocess.TimeoutExpired:
+        raise SlurmError(f"{command[0]} did not answer within {TIMEOUT} s") from None
+    if done.returncode != 0:
+        error = (done.stderr or done.stdout or "").strip()
+        raise SlurmError(f"{' '.join(command)} failed: {error}")
+    return done.stdout
+
+
+def job_script(cluster):
+    """The text of job.sh: the user's script with TASK_LINES after its header.
+
+    The header is the first lines that are comments or empty: the "#!" line
+    and the #SBATCH lines, which sbatch reads only BEFORE the first command.
+    So the two lines go right after it, before the user's first command.
+    Used by write_job_script."""
+    lines = cluster.splitlines(keepends=True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    header = 0
+    while header < len(lines) and (not lines[header].strip()
+                                   or lines[header].lstrip().startswith("#")):
+        header += 1
+    return "".join(lines[:header]) + TASK_LINES + "".join(lines[header:])
+
+
+def write_job_script(config):
+    """Write <run folder>/job.sh (job_script of config.Config.cluster) and
+    return its path. Written once, when the run starts (planned: cli.py), and
+    the same for every job of the run."""
+    path = Path(config.run_folder) / JOB_SCRIPT
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(job_script(config.cluster))
+    return path
+
+
+def submit(script, folder, job_name, names, run=subprocess.run):
+    """Submit one job array, task i = calculation names[i], and return its id.
+
+    script:   path of job.sh (write_job_script)
+    folder:   the phase folder; each name has its subfolder there, with
+              <name>.pwi already written
+    job_name: shown by squeue, e.g. "XB_Au_1_ecut_0"
+    names:    calculation names (qe_input.calculation_name): letters, digits,
+              "_", "-", ".", so ":" can separate them and "," (the separator
+              of --export) never appears
+    --parsable makes sbatch print only "<id>" (or "<id>;<cluster>").
+    """
+    names = list(names)
+    output = _call(["sbatch", "--parsable", f"--array=0-{len(names) - 1}",
+                    f"--job-name={job_name}", f"--chdir={folder}",
+                    f"--export=ALL,XBULK_NAMES={':'.join(names)}", str(script)], run)
+    return output.strip().split(";")[0]
+
+
+def queue(run=subprocess.run, user=None):
+    """{"<job>_<task>": state} for every job of the user in the queue.
+
+    squeue -h (no header) -r (one line per array task, also pending ones)
+    -u <user> -o "%i|%T" (job id, state). A pending array that squeue still
+    shows as "<job>_[0-3]" is expanded into its tasks. A single job (not an
+    array) would be "<job>": XBulk only submits arrays.
+    Used by task_state (planned: the workflow calls it once per beat)."""
+    user = user or os.environ.get("USER") or getpass.getuser()
+    states = {}
+    for line in _call(["squeue", "-h", "-r", "-u", user, "-o", "%i|%T"], run).splitlines():
+        if "|" not in line:
+            continue
+        job, state = (part.strip() for part in line.split("|", 1))
+        for task in _expand(job):
+            states[task] = state
+    return states
+
+
+def _expand(job):
+    """"123_[0-2,5]" -> ["123_0", "123_1", "123_2", "123_5"]; anything else
+    as it is (the limit "%4" of a pending array is dropped). Used by queue."""
+    if "_[" not in job:
+        return [job]
+    base, tasks = job.split("_[", 1)
+    result = []
+    for part in tasks.rstrip("]").split("%")[0].split(","):
+        first, _, last = part.partition("-")
+        result += [f"{base}_{i}" for i in range(int(first), int(last or first) + 1)]
+    return result
+
+
+def task_state(states, job_id, task):
+    """State of task `task` of job array `job_id` in a queue() answer, or None
+    if it is not in the queue any more: it has ended (well or not: its .pwo
+    says)."""
+    return states.get(f"{job_id}_{task}")
+
+
+def cancel(job_ids, run=subprocess.run):
+    """scancel the given jobs (all their tasks). Used by "XBulk stop" (planned: cli.py)."""
+    job_ids = [str(j) for j in job_ids]
+    if job_ids:
+        _call(["scancel"] + job_ids, run)

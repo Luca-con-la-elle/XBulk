@@ -13,7 +13,7 @@ modules marked "planned" do not exist yet (slim rewrite of 2026-12-12).
                     and whether pw.x went well
     convergence.py  the convergence rule of the sweeps
     eos.py          Birch-Murnaghan fit
-    slurm.py        (planned) job.sh, sbatch of job arrays, squeue, scancel
+    slurm.py        job.sh, sbatch of job arrays, squeue, scancel
     workflow.py     (planned) the sequence of the calculations, replayed from the
                     files at every beat of the daemon
     daemon.py       (planned) the background process; the global log
