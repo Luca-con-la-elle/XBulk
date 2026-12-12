@@ -17,7 +17,7 @@ modules marked "planned" do not exist yet (slim rewrite of 2026-12-12).
     log.py          the global log ~/.xbulk/xbulk.log (also the list of runs)
     workflow.py     the sequence of the calculations, replayed from the
                     files and the log at every beat of the daemon
-    daemon.py       (planned) the background process
+    daemon.py       the background process: a beat every 120 s on every active run
     output.py       (planned) the results file
-    cli.py          (planned) the XBulk command
+    cli.py          the XBulk command (run, stop, status, daemon)
 """

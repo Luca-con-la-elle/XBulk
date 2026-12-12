@@ -8,9 +8,12 @@ It is the only file XBulk keeps besides the runs' own folders (decision of
 
 - run events have phase and point "-": "RUN START <yaml>", "DONE", "FAILED <why>",
   "STOP"; the latest one says whether the run is active (active_runs: the
-  daemon's list of runs, planned: daemon.py);
+  daemon's list of runs, daemon.beat);
 - calculation events: "SUBMIT <job>_<task>", "RUNNING", "OK", "FAILED <why>";
-  the phase is the folder of the calculation (workflow.py), the point its name.
+  the phase is the folder of the calculation (workflow.py), the point its name;
+- "ERROR <why>": a run that cannot be advanced (e.g. its YAML cannot be read),
+  written once by the daemon; the run stays active and is tried at every beat;
+- messages of the daemon itself (Log.note): prefix "-", phase "daemon".
 
 What the workflow reads back (workflow.Replay.group): the last SUBMIT of a
 calculation (its job, to ask squeue), whether it came before the last RUN
@@ -30,6 +33,16 @@ SEPARATOR = " | "
 NO_POINT = "-"                  # phase and point of the run events
 
 
+class _NoRun:
+    """Stands for a config in Log.note: no prefix, no elements."""
+    prefix = NO_POINT
+    elements = ()
+    pseudos = {}
+
+
+_NO_RUN = _NoRun()
+
+
 def default_path():
     """~/.xbulk/xbulk.log, or $XBULK_HOME/xbulk.log (the tests set XBULK_HOME)."""
     return Path(os.environ.get("XBULK_HOME") or Path.home() / ".xbulk") / "xbulk.log"
@@ -38,7 +51,7 @@ def default_path():
 class Log:
     """The log, read once when made (the daemon makes one per beat) and kept
     in memory together with what this process writes. Used by workflow.py
-    (planned also: daemon.py, cli.py)."""
+    daemon.py and cli.py."""
 
     def __init__(self, path=None):
         self.path = Path(path) if path else default_path()
@@ -59,6 +72,11 @@ class Log:
         with self.path.open("a") as file:
             file.write(SEPARATOR.join(fields) + "\n")
         self.entries.append((config.prefix, phase, point, event))
+
+    def note(self, text):
+        """A message of the daemon itself, of no run (e.g. squeue failed):
+        prefix, elements and pseudopotentials "-", phase "daemon". Used by daemon.py."""
+        self.write(_NO_RUN, "daemon", NO_POINT, text)
 
     def run_event(self, config, event):
         """A run event: "RUN START <yaml>", "DONE", "FAILED <why>", "STOP"."""

@@ -25,8 +25,8 @@ The full plan is in @PLAN.md: read it before proposing anything and keep consist
 - **2026-12-12: SLIM REWRITE in progress on branch `slim`** (plan:
   ~/.claude/plans/smooth-puzzling-puzzle-of-2e8b5d59-ae62-48cc-a0f8-26e4df8b5644.md). It replaces most of
   what follows: no validation databases, no state.json, one global log, job script = `cluster:` block.
-  Steps 1-2 (config.py, qe_input.py, template, examples, slurm.py) committed; step 3 (log.py,
-  workflow.py, tests/conftest.py fake cluster) written; next: step 4, daemon.py + cli.py. PLAN.md, README.md
+  Steps 1-3 (config, qe_input, template, examples, slurm, log, workflow) committed; step 4
+  (daemon.py, cli.py, __main__.py) written; next: step 5, output.py + docs. PLAN.md, README.md
   and this file are rewritten in step 5: until then trust the plan file, not the text below.
 - Read "9. Status" in PLAN.md first: what is done, what to check with pw.x, the next step, known limits.
 - Update that section at the end of every session.

@@ -1,5 +1,6 @@
-"""Shared pieces of the tests of workflow.py (and, planned, daemon.py / cli.py):
-an input for a small run and a fake cluster that plays SLURM and pw.x.
+"""Shared pieces of the tests of workflow.py, daemon.py and cli.py: an input
+for a small run, a fake cluster that plays SLURM and pw.x, and a fake Popen
+so that no test ever starts a real daemon.
 
 pytest reads conftest.py by itself; its fixtures (functions marked with
 @pytest.fixture) are given to every test that names them as arguments.
@@ -137,20 +138,39 @@ def fake_output(model, inp, reference, kind="ok"):
     return "\n".join(lines) + "\n"
 
 
-class FakeCluster:
-    """Stands in for subprocess.run (sbatch) and for the compute nodes.
+def _answer(stdout="", code=0, stderr=""):
+    """What subprocess.run returns, for the fakes."""
+    return type("Done", (), {"returncode": code, "stdout": stdout, "stderr": stderr})()
 
-    sbatch: a new job id (1000, 1001, ...), every task PENDING in `queue`
-    (the answer slurm.queue would give). finish(...) runs the pending tasks:
-    writes their .pwo with fake_output and removes them from the queue."""
+
+class FakeCluster:
+    """Stands in for subprocess.run (sbatch, squeue, scancel) and for the
+    compute nodes.
+
+    sbatch:  a new job id (1000, 1001, ...), every task PENDING in `queue`;
+    squeue:  the lines of `queue` ("<job>_<task>|<state>"); fails if squeue_fails;
+    scancel: removes the tasks of the jobs from the queue (cancelled: no output).
+    finish(...) runs the pending tasks: writes their .pwo with fake_output and
+    removes them from the queue."""
 
     def __init__(self):
         self.next_id = 1000
         self.queue = {}                    # "<job>_<task>" -> state
         self.tasks = {}                    # "<job>_<task>" -> folder of the calculation
         self.submitted = []                # (job name, [names])
+        self.cancelled = []                # job ids given to scancel
+        self.squeue_fails = False
 
     def __call__(self, command, **kwargs):
+        if command[0] == "squeue":
+            if self.squeue_fails:
+                return _answer(code=1, stderr="slurm_load_jobs error: Socket timed out")
+            return _answer("".join(f"{k}|{v}\n" for k, v in self.queue.items()))
+        if command[0] == "scancel":
+            self.cancelled += command[1:]
+            self.queue = {k: v for k, v in self.queue.items()
+                          if k.split("_")[0] not in command[1:]}
+            return _answer()
         assert command[0] == "sbatch", command
         options = dict(a[2:].split("=", 1) for a in command[1:-1] if "=" in a)
         names = options["export"].split("XBULK_NAMES=")[1].split(":")
@@ -160,7 +180,7 @@ class FakeCluster:
             self.queue[f"{job}_{task}"] = "PENDING"
             self.tasks[f"{job}_{task}"] = Path(options["chdir"]) / name
         self.submitted.append((options["job-name"], names))
-        return type("Done", (), {"returncode": 0, "stdout": f"{job}\n", "stderr": ""})()
+        return _answer(f"{job}\n")
 
     def finish(self, model, reference, kind=lambda folder: "ok"):
         """Run every task in the queue: kind(folder) -> "ok" | "error" | "lost"
@@ -177,6 +197,24 @@ class FakeCluster:
 @pytest.fixture
 def cluster():
     return FakeCluster()
+
+
+class FakePopen:
+    """Stands in for subprocess.Popen in daemon.start (daemon.spawn): no real
+    daemon is ever started by the tests. FakePopen.calls: the commands."""
+    calls = []
+
+    def __init__(self, command, **kwargs):
+        FakePopen.calls.append(command)
+
+
+@pytest.fixture(autouse=True)
+def no_real_daemon(tmp_path, monkeypatch):
+    """Every test: daemon.spawn is FakePopen, and ~/.xbulk is tmp_path/home."""
+    from XBulk import daemon
+    FakePopen.calls = []
+    monkeypatch.setattr(daemon, "spawn", FakePopen)
+    monkeypatch.setenv("XBULK_HOME", str(tmp_path / "home"))
 
 
 def run_to_end(config, cluster, model, beats=100, kind=lambda folder: "ok"):

@@ -47,7 +47,7 @@ YAML_KEYS = {}
 
 # words after a "." that make a file name, not a reference
 EXTENSIONS = {"py", "json", "yaml", "yml", "log", "txt", "csv", "png", "pdf", "sh", "end",
-              "pwi", "pwo", "upf", "UPF", "out", "err", "tmp", "save", "xml"}
+              "pwi", "pwo", "upf", "UPF", "out", "err", "tmp", "save", "xml", "pid"}
 
 REFERENCE = re.compile(rf"(?<![\w.$/])({'|'.join(MODULES)})\.([A-Za-z_]\w*)(?:\.([A-Za-z_]\w*))?")
 

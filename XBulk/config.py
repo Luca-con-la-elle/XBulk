@@ -8,7 +8,7 @@ k-point grids of the sweep respect the symmetry of the lattice
 (kpoints.check_sweep). Everything else is read as it is.
 
 Who uses this module:
-- load_config: the commands of the CLI (planned: cli.py) and the daemon (planned)
+- load_config: the commands of cli.py and every beat of daemon.beat
 - structure.build_atoms reads Config.structure; qe_input.py reads most of Config
 - kpoints.check_sweep reads KpointSweep; workflow.py
   reads the sweeps, the eos settings and the mode

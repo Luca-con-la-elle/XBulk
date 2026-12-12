@@ -35,7 +35,7 @@ folder, starting from the chosen value. At most MAX_PASSES passes of 3 and of
 Each calculation lives in <run folder>/<phase>/<name>/ (<name>.pwi, <name>.pwo,
 pw.x's outdir ./tmp, removed once the output is good); <name> is
 qe_input.calculation_name. Every event goes to the global log (log.Log).
-Used by the daemon (planned: daemon.py).
+Used by daemon.beat.
 """
 
 import shutil
@@ -323,7 +323,7 @@ def advance(config, log, states, run=subprocess.run):
     ("running", None), ("failed", why) or ("done", Result); on failed / done
     the run event (FAILED <why> / DONE) is written in the log.
     states: slurm.queue() of this beat (one squeue for all runs).
-    Used by the daemon (planned: daemon.py)."""
+    Used by daemon.beat."""
     replay = Replay(config, log, states, run)
     try:
         result = replay.walk()
