@@ -2,7 +2,7 @@
 
 Who uses this module:
 - qe_input.pw_input, qe_input.calculation_name and config.load_config call build_atoms
-- the workflow (planned: workflow.py) calls relaxed_structure after every
+- workflow.py calls relaxed_structure after every
   relax / vc-relax: its result is the structure of the later calculations
 """
 
@@ -67,7 +67,8 @@ def relaxed_structure(structure, cell, positions):
     vectors are kept as they are. The positions are always in crystal coordinates.
 
     The result replaces config.structure for all later calculations
-    (planned: workflow.py), after every relax / vc-relax.
+    (workflow.Replay.relaxations), after every relax / vc-relax; also
+    workflow.scaled.
     """
     old = [symbol for symbol, _ in structure.positions]
     new = [label for label, _ in positions]

@@ -14,9 +14,10 @@ modules marked "planned" do not exist yet (slim rewrite of 2026-12-12).
     convergence.py  the convergence rule of the sweeps
     eos.py          Birch-Murnaghan fit
     slurm.py        job.sh, sbatch of job arrays, squeue, scancel
-    workflow.py     (planned) the sequence of the calculations, replayed from the
-                    files at every beat of the daemon
-    daemon.py       (planned) the background process; the global log
+    log.py          the global log ~/.xbulk/xbulk.log (also the list of runs)
+    workflow.py     the sequence of the calculations, replayed from the
+                    files and the log at every beat of the daemon
+    daemon.py       (planned) the background process
     output.py       (planned) the results file
     cli.py          (planned) the XBulk command
 """

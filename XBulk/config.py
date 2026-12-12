@@ -10,7 +10,7 @@ k-point grids of the sweep respect the symmetry of the lattice
 Who uses this module:
 - load_config: the commands of the CLI (planned: cli.py) and the daemon (planned)
 - structure.build_atoms reads Config.structure; qe_input.py reads most of Config
-- kpoints.check_sweep reads KpointSweep; the workflow (planned: workflow.py)
+- kpoints.check_sweep reads KpointSweep; workflow.py
   reads the sweeps, the eos settings and the mode
 - lattice.py, eos.py and qe_input.py import LATTICE_PARAMETERS and ANGLES;
   structure.py and kpoints.py raise ConfigError
@@ -72,7 +72,7 @@ NAMELISTS = ("control", "system", "electrons", "ions", "cell")
 # The four modes (PLAN.md): mode -> (calculations after the convergence
 # sweeps, calculation of every E(V) point, calculations at V0). The names are
 # those of qe_input.CALCULATIONS. With "scf", nothing is computed at V0 but
-# the recheck of the convergence (planned: workflow.py).
+# the recheck of the convergence (workflow.Replay.walk).
 MODES = {
     "scf": ((), "scf", ()),
     "relax+scf": (("relax",), "scf", ("relax",)),

@@ -14,7 +14,7 @@ its mode (config.MODES, PLAN.md):
                     the modes vc-relax and vc-relax+relax
 
 pw_input writes the text, calculation_name gives the name used as pw.x prefix
-and as name of the folder and of the .pwi / .pwo files (planned: workflow.py).
+and as name of the folder and of the .pwi / .pwo files (workflow.Replay.group).
 No setting is checked: what the user writes in the "qe" section goes to pw.x
 as it is.
 """
@@ -137,7 +137,7 @@ def calculation_name(config, calculation, ecutwfc, kpoints, volume_factor=1.0):
     """Name of one calculation, e.g. "Au_ecut_100_a_4.0800_k_16_16_16".
 
     It is the pw.x prefix and the name of the calculation's folder and files
-    (planned: workflow.py): a calculation whose name already has a good output
+    (workflow.Replay.group): a calculation whose name already has a good output
     is not run again. So the name contains what changes from one calculation
     to the next in a run:
     - the cutoff (Ry, without useless decimals: 100, 62.5);

@@ -18,7 +18,7 @@ to reject a run.
 Plain regular expressions on the text, no ASE reader: we control exactly which
 line each value comes from, and the failure flags are not reported by ASE.
 
-Who uses this module: the workflow (planned: workflow.py), through
+Who uses this module: workflow.Replay.group, through
 read_output, for every calculation: it knows what it submitted.
 guess_calculation is for outputs of unknown kind.
 Tests: tests/test_parser.py.
@@ -139,7 +139,7 @@ class PwOutput:
 
     @property
     def ok(self):
-        """True if the run can be used. Used by the workflow (planned: workflow.py)."""
+        """True if the run can be used. Used by workflow.Replay.group."""
         return not self.problems
 
 
@@ -282,8 +282,8 @@ def guess_calculation(output_text, input_text=None):
 
 
 def read_output(path, calculation="scf"):
-    """Read a .pwo file. The entry point of this module: the workflow
-    (planned: workflow.py) calls it for every calculation.
+    """Read a .pwo file. The entry point of this module: workflow.Replay.group
+    calls it for every calculation.
 
     errors="replace": a broken byte (e.g. a job killed while writing) does not
     stop the reading.

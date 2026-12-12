@@ -22,7 +22,8 @@ its .pwo); a squeue that fails raises SlurmError, never an empty answer, so a
 running task is never taken for ended.
 
 Every function takes `run` (default subprocess.run) so the tests can play
-SLURM. Used by the workflow and the CLI (planned: workflow.py, cli.py).
+SLURM. Used by workflow.py (submit, task_state) and, planned, the daemon
+and the CLI (queue once per beat, write_job_script, cancel).
 """
 
 import getpass
@@ -114,7 +115,7 @@ def queue(run=subprocess.run, user=None):
     -u <user> -o "%i|%T" (job id, state). A pending array that squeue still
     shows as "<job>_[0-3]" is expanded into its tasks. A single job (not an
     array) would be "<job>": XBulk only submits arrays.
-    Used by task_state (planned: the workflow calls it once per beat)."""
+    Its answer goes to task_state (planned: the daemon calls it once per beat)."""
     user = user or os.environ.get("USER") or getpass.getuser()
     states = {}
     for line in _call(["squeue", "-h", "-r", "-u", user, "-o", "%i|%T"], run).splitlines():

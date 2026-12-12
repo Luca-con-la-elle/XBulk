@@ -22,8 +22,8 @@ Units: E in eV and V in Angstrom^3, for the same amount of matter (per cell or
 per atom); B0 is computed in eV/Angstrom^3 and given in GPa; pressures in kbar
 (as pw.x prints them). 1 GPa = 10 kbar.
 
-Used by the workflow (planned: workflow.py: E(V) fit, cell at V0) and the
-results file (planned: output.py).
+Used by workflow.py (E(V) fit, cell at V0) and the results file
+(planned: output.py).
 Tests: tests/test_eos.py (synthetic data with noise, ASE's own fit, the real
 Au data of Au_Interface/step_1).
 """
@@ -63,7 +63,7 @@ def birch_murnaghan_pressure(volume, v0, b0, b0_prime):
 class EosFit:
     """The result of fit_eos. Values with their standard errors (sigma, from the
     covariance matrix of the fit). Made by fit_eos; used by the workflow and the
-    results file (planned: workflow.py, output.py)."""
+    results file (workflow.Result; planned: output.py)."""
     e0: float               # eV
     v0: float               # Angstrom^3
     b0: float               # GPa
@@ -104,7 +104,7 @@ def fit_eos(volumes, energies):
          (a typical value). a <= 0 means the points have no minimum: error;
       2. scipy.optimize.curve_fit (least squares) from that guess;
       3. errors: square roots of the diagonal of the covariance matrix.
-    Raises EosError. Used by the workflow (planned: workflow.py).
+    Raises EosError. Used by workflow.Replay.walk.
     """
     volumes = np.asarray(volumes, dtype=float)
     energies = np.asarray(energies, dtype=float)
@@ -151,7 +151,8 @@ def pressure_deviation(fit, volumes, pressures):
     P_fit = -dE/dV must agree with the pressure pw.x computes from the stress
     tensor. A large, systematic deviation points to an unconverged cutoff
     (Pulay stress) or to a bad fit. Its largest value is compared with the
-    pressure tolerance in the results file (planned: output.py).
+    pressure tolerance in the results file (planned: output.py); computed
+    by workflow.Replay.walk (Result.deviation).
     """
     volumes = np.asarray(volumes, dtype=float)
     return np.asarray(pressures, dtype=float) - fit.pressure(volumes)
@@ -201,7 +202,7 @@ def shape_at_volume(bravais, cells, volume, order=2):
          scaled by (volume / its volume)^(1/3): its volume is exactly `volume`.
     Returns the primitive vectors (rows, Angstrom); lattice.parameters_from_vectors
     gives the parameters. Used for the starting cell of the vc-relax 'shape'
-    at V0 (planned: workflow.py).
+    at V0 (workflow.Replay.start_at_v0).
     """
     cells = [np.asarray(c, dtype=float) for c in cells]
     if not cells:

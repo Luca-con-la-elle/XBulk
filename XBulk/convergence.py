@@ -15,8 +15,7 @@ k = 18, but at k = 18 it is still 0.59 kbar away from k = 32. On those data
 this rule chooses 80 Ry (stopping at 110 Ry) and k = 19 (stopping at k = 22):
 tests/test_convergence.py checks it.
 
-Only pure functions (no files, no SLURM): the workflow (planned:
-workflow.py) reads the outputs with parser.read_output, passes the numbers
+Only pure functions (no files, no SLURM): workflow.Replay.sweep reads the outputs with parser.read_output, passes the numbers
 here, and acts on the answer of next_step (CutoffSweep.value / KpointSweep.grid give the value of an added
 point).
 """
@@ -32,7 +31,7 @@ def converged_index(energies, pressures, energy_tol, pressure_tol, min_after=3):
     pressure_tol: kbar (config.pressure_tol)
     min_after:    later points required after a converged one
 
-    Used by the workflow (planned: workflow.py).
+    Used by workflow.Replay.sweep.
     """
     if len(energies) != len(pressures):
         raise ValueError("energies and pressures must have the same length")
@@ -61,7 +60,7 @@ def next_step(index, n_points, n_initial, max_extra):
                              from 0: its value is sweep.value(n_points) or
                              sweep.grid(n_points));
       ("failed", message)    max_extra points added and still no convergence.
-    Used by the workflow (planned: workflow.py).
+    Used by workflow.Replay.sweep.
     """
     if index is not None:
         return ("done", index)
