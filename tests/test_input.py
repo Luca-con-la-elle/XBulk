@@ -23,7 +23,7 @@ def make_config(positions, magnetization, structure=None, spin="collinear", pref
         starting_magnetization=magnetization, mode="scf", ecutwfc=CutoffSweep(50, 10, 1),
         kpoints=KpointSweep((8, 8, 4), 1, 1), energy_tol=1.0, pressure_tol=0.5, max_extra=10,
         eos_points=9, volume_range=0.05, thresholds=THRESHOLDS, qe={},
-        cluster=cluster, run_dir=Path("/runs"))
+        cluster=cluster, run_dir=Path("/runs"), outdir=Path("/scratch"))
 
 
 # ------------------------------------------------------------------ lattice.py

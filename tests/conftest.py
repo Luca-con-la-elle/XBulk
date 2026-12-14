@@ -39,6 +39,7 @@ RUN_YAML = {
     "eos": {"n_points": 7, "volume_range": 0.06},
     "cluster": "#!/bin/bash\n#SBATCH --time=02:00:00\npw.x -in $XBULK_NAME.pwi > $XBULK_NAME.pwo\n",
     "run_dir": "runs",
+    "outdir": "scratch",                   # pw.x's outdirs: tmp_path/scratch/Au/<phase>/<name>
 }
 
 

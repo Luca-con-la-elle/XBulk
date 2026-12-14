@@ -45,9 +45,11 @@ user guide in README.md.
 - Cells: `ibrav = 0` + `CELL_PARAMETERS angstrom`; lattices by name or primitive vectors (PLAN.md 3).
 - K-points `[n1, n2, n3]`, no shift; a sweep step adds to all three.
 - Calculation names `<prefix>_ecut_<ecut>_<cell>_k_<grid>[_relax|_vc-relax|_vc-relax-shape]`;
-  files `<run>/<phase>/<name>/<name>.pwi|.pwo`.
+  files `<run>/<phase>/<name>/<name>.pwi|.pwo`; pw.x's outdir `<outdir>/<prefix>/<phase>/<name>/`
+  (`outdir` required in the YAML, e.g. $SCRATCH; XBulk never removes anything there).
 - The template's `qe` and `thresholds` sections = `qe_input.DEFAULTS`, `config.THRESHOLDS`
-  (tests/test_config.py keeps them in step).
+  (tests/test_config.py keeps them in step). `input_short.yaml` = the template with one-line
+  comments: same entries and values (test_config.test_short_input_is_the_template).
 
 ## Cluster
 - leonardo (CINECA), GPU partition `boost_usr_prod`, QE 7.4.1 (example job script in the template);

@@ -177,6 +177,7 @@ class Config:
     qe: dict                       # {namelist: {key: value}}: free pw.x settings
     cluster: str                   # the job script, as written by the user
     run_dir: Path                  # parent of the run folder
+    outdir: Path                   # parent of pw.x's outdirs (e.g. on $SCRATCH): see scratch_folder
     source: Path | None = None     # the YAML file that was read
 
     @property
@@ -189,6 +190,15 @@ class Config:
     def run_folder(self):
         """<run_dir>/<prefix>: the folders of the calculations, job.sh, the results."""
         return self.run_dir / self.prefix
+
+    @property
+    def scratch_folder(self):
+        """<outdir>/<prefix>: pw.x's files of the run. Each calculation gets
+        <scratch_folder>/<phase>/<name>/ as its pw.x outdir (workflow.Replay.outdir):
+        the user chooses where (decision of 2026-12-14: on $SCRATCH, not in the
+        run folder, which may be on a filesystem with a small quota). XBulk never
+        removes anything there: the scratch filesystem cleans itself."""
+        return self.outdir / self.prefix
 
     @property
     def volume_factors(self):
@@ -283,14 +293,17 @@ def _structure(data):
 
 def _folder(value, base):
     """A folder of the YAML: $VARIABLES and ~ expanded, a relative path starts
-    from the YAML's folder (base). Used for pseudo_dir and run_dir."""
+    from the YAML's folder (base). Used for pseudo_dir, outdir and run_dir.
+    The variables are expanded by the process that reads the YAML (the daemon,
+    started from the user's shell or a login shell of cron), so e.g. $SCRATCH
+    becomes an absolute path in the pw.x inputs."""
     return (base / os.path.expanduser(os.path.expandvars(str(value)))).resolve()
 
 
 # ------------------------------------------------------------------ main function
 
 REQUIRED = ("structure", "pseudo_dir", "pseudos", "dual", "spin", "mode", "convergence",
-            "cluster")
+            "outdir", "cluster")
 
 
 def load_config(path):
@@ -299,7 +312,9 @@ def load_config(path):
     Checks only that the needed entries are there (REQUIRED, the sweeps, a
     pseudopotential file per element, a known mode and spin) and that the
     k-point grids of the sweep respect the lattice symmetry. Relative folders
-    start from the folder of the YAML. Optional entries get their default:
+    start from the folder of the YAML (pseudo_dir, outdir, run_dir; outdir is not
+    checked nor created here: workflow.Replay creates each calculation's folder in it).
+    Optional entries get their default:
     prefix (file name), starting_magnetization ({}), tolerances (1 meV/atom,
     0.5 kbar), max_extra (10), eos (9 points, 0.05), thresholds (THRESHOLDS),
     qe ({}), run_dir (the YAML's folder).
@@ -360,6 +375,7 @@ def load_config(path):
         qe=qe,
         cluster=str(data["cluster"]),
         run_dir=_folder(data.get("run_dir", "."), base),
+        outdir=_folder(data["outdir"], base),
         source=path,
     )
     # The k-point grids must respect the symmetry of the lattice. Imported

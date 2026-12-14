@@ -37,15 +37,18 @@ After a `git pull` nothing needs to be reinstalled; stop and start the daemon
 ## 2. Write the input
 
 ```bash
-cp input_template.yaml Si.yaml
+cp input_template.yaml Si.yaml     # every entry explained in full
+cp input_short.yaml Si.yaml        # the same entries, one-line comments: quicker to fill
 ```
 
-Every entry of [input_template.yaml](input_template.yaml) is explained in the file. Fill in:
+Every entry of [input_template.yaml](input_template.yaml) is explained in the file;
+[input_short.yaml](input_short.yaml) has the same entries and defaults. Fill in:
 
 | entry | what |
 |---|---|
 | `structure` | `bravais` + its parameters, or `cell_vectors`; atoms in crystal or Cartesian coordinates. It is also the **centre of the E(V)** (unless a vc-relax comes first): choose it close to the equilibrium |
 | `pseudo_dir`, `pseudos` | folder and one UPF file per element |
+| `outdir` | where pw.x writes its big temporary files, e.g. `$SCRATCH/xbulk`: one folder per calculation, never removed by XBulk |
 | `dual` | ecutrho / ecutwfc: usually 4 (norm-conserving), 8–12 (ultrasoft, PAW). The results file reminds you what the UPF files suggest |
 | `spin` | `none`, `collinear`, `noncollinear` (with spin-orbit); `starting_magnetization` if needed |
 | `mode` | what is computed, see below |
@@ -97,7 +100,8 @@ cluster: |
 ```
 
 - The pw.x line must read `$XBULK_NAME.pwi` and write `$XBULK_NAME.pwo`.
-- Do not write `--job-name`, `--chdir` or `--array`: XBulk gives them to sbatch.
+- Do not write `--job-name`, `--chdir` or `--array`: XBulk gives them to sbatch. Nor
+  `--output` / `--error`: the log points to SLURM's default `slurm-<job>_<task>.out`.
 - The same script runs every calculation of the run. XBulk submits each group of
   calculations (the points of a sweep, the E(V), a relax) as one **job array**, so the
   points of a sweep run in parallel. Before your first command it adds two lines that
@@ -176,6 +180,10 @@ job.sh                      the job script
 <phase>/slurm-<job>_<task>.out            SLURM's output of each task
 <prefix>_results.txt
 ```
+
+pw.x's own files (its `outdir`) are not in the run folder but in
+`<outdir>/<prefix>/<phase>/<name>/`, one folder per calculation. XBulk never removes them:
+put `outdir` on a filesystem that cleans itself (`$SCRATCH`), or remove them yourself.
 
 The name of a calculation says what it is: `Au_ecut_70_a_4.0800_k_8_8_8_vc-relax`
 (prefix, cutoff, cell, grid, kind; nothing for scf). Use a new `prefix` for a new run.

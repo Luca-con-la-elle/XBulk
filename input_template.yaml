@@ -1,5 +1,6 @@
 # =============================================================================
 # XBulk input TEMPLATE: copy this file, rename it and fill in the values.
+# The same entries without the long explanations: input_short.yaml.
 # Filled examples: examples/Au_fcc.yaml (mode scf), examples/Au_hex.yaml (mode vc-relax).
 # Empty entries count as not given: an OPTIONAL one gets its default, a
 # REQUIRED one stops XBulk with the name of what is missing.
@@ -293,7 +294,7 @@ thresholds:
 # Any pw.x setting, by namelist, written in the inputs AS IT IS (not checked).
 # The values below are XBulk's defaults (used also for an entry you delete).
 # &IONS is written only in relax / vc-relax, &CELL only in vc-relax.
-# XBulk sets by itself: calculation, prefix, outdir, pseudo_dir, ecutwfc,
+# XBulk sets by itself: calculation, prefix, outdir (see outdir), pseudo_dir, ecutwfc,
 # ecutrho, the spin keys, cell_dofree, ibrav = 0 and the cards; max_seconds is
 # 90 % of the time of the job (cluster, #SBATCH --time), unless you write it
 # in qe.control. A value of the "thresholds" section wins over the same key here.
@@ -342,11 +343,30 @@ qe:
 #   job.sh                       the job script (cluster, below)
 #   <n>_<phase>/                 one folder per phase: SLURM's output of each task
 #                                (slurm-<job>_<task>.out), and
-#   <n>_<phase>/<name>/          one folder per calculation: <name>.pwi, <name>.pwo,
-#                                pw.x's files (outdir ./tmp)
+#   <n>_<phase>/<name>/          one folder per calculation: <name>.pwi, <name>.pwo
 #   <prefix>_results.txt         the results
+# pw.x's own (big) files are NOT here: see outdir.
 # A relative folder starts from the folder of this file; "~" and $VARIABLES work.
 run_dir:
+
+
+# =============================================================================
+# outdir                                                     REQUIRED
+# =============================================================================
+# Syntax:   outdir: <folder>                     e.g.  outdir: $SCRATCH/xbulk
+# Where pw.x writes its temporary files (pw.x's outdir: charge density,
+# wavefunctions, <name>.save/), which can be large. Put it on the filesystem
+# meant for them: $SCRATCH on leonardo (CINECA), not the home (small quota).
+# What XBulk does: each calculation gets its own folder
+#     <outdir>/<prefix>/<n>_<phase>/<name>/
+# created when the calculation is submitted and written in its .pwi (absolute
+# path). XBulk NEVER removes anything there: choose a filesystem that cleans
+# itself (on leonardo $SCRATCH removes files unused for some time), or remove
+# the folder yourself when the run is DONE.
+# A relative folder starts from the folder of this file; "~" and $VARIABLES
+# work and are expanded by XBulk when it reads this file (so $SCRATCH must be
+# set in the shell where you run XBulk: it is, on leonardo's login nodes).
+outdir:
 
 
 # =============================================================================
@@ -360,7 +380,8 @@ run_dir:
 #     cd <its folder>
 # So the pw.x line must read  $XBULK_NAME.pwi  and write  $XBULK_NAME.pwo,
 # as in the example. XBulk also gives sbatch --job-name, --chdir and --array:
-# do not write them here. #SBATCH --time sets pw.x's max_seconds (90 % of the time).
+# do not write them here, nor --output / --error: the log points to SLURM's
+# default slurm-<job>_<task>.out. #SBATCH --time sets pw.x's max_seconds (90 % of the time).
 # Everything else is up to you: XBulk does not check it.
 # Example: leonardo (CINECA), GPU partition, QE 7.4.1.
 cluster: |

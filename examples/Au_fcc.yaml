@@ -25,6 +25,7 @@ thresholds:
 qe:
   control: {disk_io: nowf}               # do not save the wavefunctions at all
   system: {occupations: smearing, smearing: gauss, degauss: 0.02}
+outdir: $SCRATCH/xbulk                  # pw.x's files, one folder per calculation
 cluster: |
   #!/bin/bash
   #SBATCH --account=MY_ACCOUNT

@@ -32,13 +32,15 @@ sweep(s) of the lost parameter are done again at that geometry, in the same
 folder, starting from the chosen value. At most MAX_PASSES passes of 3 and of
 4-5, so that a run never submits jobs for ever.
 
-Each calculation lives in <run folder>/<phase>/<name>/ (<name>.pwi, <name>.pwo,
-pw.x's outdir ./tmp, removed once the output is good); <name> is
-qe_input.calculation_name. Every event goes to the global log (log.Log).
+Each calculation lives in <run folder>/<phase>/<name>/ (<name>.pwi, <name>.pwo);
+its pw.x outdir is <outdir>/<prefix>/<phase>/<name>/ (Replay.outdir: the user's
+outdir, e.g. on $SCRATCH), created at submission and NEVER removed by XBulk
+(decision of 2026-12-14: the scratch filesystem cleans itself, and the files
+stay there for the user, e.g. for a later calculation from a .save folder);
+<name> is qe_input.calculation_name. Every event goes to the global log (log.Log).
 Used by daemon.beat.
 """
 
-import shutil
 import subprocess
 from dataclasses import dataclass, replace
 
@@ -119,6 +121,13 @@ class Replay:
 
     # ----------------------------------------------------- one group of calculations
 
+    def outdir(self, phase, name):
+        """pw.x's outdir of a calculation: <outdir>/<prefix>/<phase>/<name>
+        (config.Config.scratch_folder). One folder per calculation, as in the
+        run folder: two calculations never share pw.x's files. XBulk creates it
+        and never removes anything in it. Used by _submit."""
+        return self.config.scratch_folder / phase / name
+
     def name(self, calc):
         """The calculation's name (qe_input.calculation_name), at its structure."""
         return calculation_name(replace(self.config, structure=calc.structure), calc.kind,
@@ -129,7 +138,7 @@ class Replay:
 
         For each calculation, from its files, the log and the queue:
           in the queue                 -> wait (RUNNING written once);
-          good .pwo                    -> its output (OK written once, ./tmp removed);
+          good .pwo                    -> its output (OK written once);
           never submitted, or submitted
           before the last RUN START    -> (re)submitted with the others missing,
                                           at most 1 + max_extra times in all;
@@ -154,7 +163,6 @@ class Replay:
             if output is not None and output.ok:
                 if last != "OK":
                     self.log.write(self.config, phase, name, "OK")
-                    shutil.rmtree(folder / "tmp", ignore_errors=True)
                 outputs[name] = output
             elif submit is None or submit[0] < self.log.last_start(prefix):
                 # submitted again only up to max_extra times (decision of
@@ -186,9 +194,14 @@ class Replay:
             folder = self.folder / phase / name
             folder.mkdir(parents=True, exist_ok=True)
             (folder / f"{name}.pwo").unlink(missing_ok=True)     # an old, failed output
+            # pw.x's outdir: created here (pw.x may not create missing parents).
+            # Nothing in it is removed: a resubmission starts from scratch anyway
+            # (restart_mode = 'from_scratch') and overwrites pw.x's files.
+            outdir = self.outdir(phase, name)
+            outdir.mkdir(parents=True, exist_ok=True)
             config = replace(self.config, structure=calc.structure)
             (folder / f"{name}.pwi").write_text(pw_input(config, calc.ecut, calc.kpoints,
-                                                         calc.kind, outdir="./tmp"))
+                                                         calc.kind, outdir=outdir))
             names.append(name)
         job = slurm.submit(self.folder / slurm.JOB_SCRIPT, self.folder / phase,
                            f"XB_{self.config.prefix}_{phase}", names, run=self.run)

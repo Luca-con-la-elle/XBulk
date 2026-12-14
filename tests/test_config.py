@@ -20,6 +20,7 @@ BASE = {
     "convergence": {"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
                     "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3}},
     "cluster": "#!/bin/bash\n#SBATCH --time=01:00:00\npw.x -in $XBULK_NAME.pwi > $XBULK_NAME.pwo\n",
+    "outdir": "scratch",
 }
 
 
@@ -53,7 +54,7 @@ def test_base_input_and_defaults(write):
 
 
 @pytest.mark.parametrize("missing", ["structure", "pseudos", "dual", "spin", "mode",
-                                     "convergence", "cluster"])
+                                     "convergence", "outdir", "cluster"])
 def test_required_entries(write, missing):
     data = {k: v for k, v in BASE.items() if k != missing}
     with pytest.raises(ConfigError, match=missing):
@@ -140,18 +141,26 @@ def filled_template():
     """input_template.yaml with its empty physics entries filled."""
     data = yaml.safe_load((ROOT / "input_template.yaml").read_text())
     data["structure"].update(bravais="fcc", a=4.08, positions_crystal=[["Au", 0, 0, 0]])
-    data.update(pseudo_dir=".", pseudos={"Au": "Au.upf"}, dual=4, spin="none", mode="scf")
+    data.update(pseudo_dir=".", pseudos={"Au": "Au.upf"}, dual=4, spin="none", mode="scf",
+                outdir="scratch")
     return data
 
 
 def test_template_as_written(write):
     """Empty, the template says what is missing; filled, it is a valid input."""
     empty = yaml.safe_load((ROOT / "input_template.yaml").read_text())
-    with pytest.raises(ConfigError, match="pseudo_dir, pseudos, dual, spin, mode"):
+    with pytest.raises(ConfigError, match="pseudo_dir, pseudos, dual, spin, mode, outdir"):
         load_config(write(empty))
     config = load_config(write(filled_template()))
     assert config.max_seconds == int(7200 * MAX_SECONDS_FRACTION)
     assert "$XBULK_NAME.pwi" in config.cluster
+
+
+def test_short_input_is_the_template(write):
+    """input_short.yaml has exactly the entries and values of input_template.yaml
+    (only the comments differ): a change to one must be made in the other."""
+    short = yaml.safe_load((ROOT / "input_short.yaml").read_text())
+    assert short == yaml.safe_load((ROOT / "input_template.yaml").read_text())
 
 
 def test_template_shows_the_defaults(write):

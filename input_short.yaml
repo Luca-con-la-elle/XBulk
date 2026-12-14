@@ -1,0 +1,97 @@
+# XBulk input, SHORT version: the same entries as input_template.yaml, which
+# explains each one in full. Fill the empty ones; R = required, O = optional.
+# Run:  XBulk run <this file>.yaml
+
+prefix:                            # O  name of the run; default: file name without .yaml
+
+structure:                         # R  bravais + parameters, OR cell_vectors
+  bravais:                         #    sc bcc fcc tet bct ortho ortho_c ortho_bc ortho_fc hex rhombo mono mono_c tric
+  a:                               #    Angstrom (conventional cell)
+  b:
+  c:
+  alpha:                           #    degrees
+  beta:
+  gamma:
+  cell_vectors:                    #    3 rows [x, y, z], Angstrom
+  positions_crystal:               #    rows [Element, x, y, z], crystal coordinates; OR:
+  positions_angstrom:              #    rows [Element, x, y, z], Angstrom
+
+pseudo_dir:                        # R  folder of the UPF files
+pseudos:                           # R  {Element: file, ...}
+dual:                              # R  ecutrho / ecutwfc: 4 NC, 8-12 US/PAW
+spin:                              # R  none | collinear | noncollinear (with spin-orbit)
+starting_magnetization:            # O  {Element: -1..1}
+
+mode:                              # R  scf | relax+scf | vc-relax | vc-relax+relax
+
+convergence:                       # R
+  ecutwfc:
+    start: 50                      #    Ry
+    step: 10                       #    Ry
+    nstep: 5                       #    nstep + 1 cutoffs
+  kpoints:
+    start: [8, 8, 8]               #    no shift; must respect the lattice symmetry
+    step: 2                        #    added to all three
+    nstep: 5                       #    nstep + 1 grids
+  energy_meV_atom: 1.0             # O  tolerance, meV/atom
+  pressure_kbar: 0.5               # O  tolerance, kbar
+  max_extra: 10                    # O  points that may be added to a sweep
+
+eos:                               # O
+  n_points: 9                      #    volumes of the E(V)
+  volume_range: 0.05               #    from 0.95 to 1.05 x the centre
+
+thresholds:                        # O  pw.x thresholds (defaults shown)
+  scf:
+    conv_thr: 1.0e-10              #    Ry
+  relax:
+    etot_conv_thr: 1.0e-4          #    Ry
+    forc_conv_thr: 1.0e-3          #    Ry/bohr
+  vc_relax:
+    press_conv_thr: 0.5            #    kbar
+
+qe:                                # O  any pw.x setting, by namelist, as it is (defaults shown)
+  control:
+    disk_io: low
+    tstress: true                  #    needed by XBulk
+    tprnfor: true
+    nstep: 200
+  system:
+    occupations: smearing
+    smearing: gauss
+    degauss: 0.02                  #    Ry
+    # vdw_corr: dft-d3
+    # dftd3_version: 4
+    # dftd3_threebody: true
+  electrons:
+    diagonalization: david
+    electron_maxstep: 200
+    mixing_mode: local-TF
+    mixing_beta: 0.33
+  ions:
+    ion_dynamics: bfgs
+  cell:
+    cell_dynamics: bfgs
+
+run_dir:                           # O  parent of the run folder; default: folder of this file
+outdir:                            # R  pw.x's files, e.g. $SCRATCH/xbulk; never removed by XBulk
+
+# R  the whole job script. The pw.x line must read $XBULK_NAME.pwi and write
+#    $XBULK_NAME.pwo; no --job-name, --chdir, --array, --output, --error.
+#    max_seconds = 90 % of --time.
+cluster: |
+  #!/bin/bash
+  #SBATCH --account=MY_ACCOUNT
+  #SBATCH --partition=boost_usr_prod
+  #SBATCH --time=02:00:00
+  #SBATCH --nodes=1
+  #SBATCH --ntasks-per-node=1
+  #SBATCH --cpus-per-task=8
+  #SBATCH --gres=gpu:1
+  export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+  export OMP_PLACES=cores
+  export OMP_PROC_BIND=close
+  module purge
+  module load profile/chem-phys
+  module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas
+  mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1 -in $XBULK_NAME.pwi > $XBULK_NAME.pwo

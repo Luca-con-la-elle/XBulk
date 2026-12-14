@@ -20,6 +20,7 @@ convergence:
   ecutwfc: {start: 50, step: 10, nstep: 5}           # Ry
   kpoints: {start: [16, 16, 6], step: 1, nstep: 8}   # hex: n1 = n2
 eos: {n_points: 9, volume_range: 0.05}
+outdir: $SCRATCH/xbulk                  # pw.x's files, one folder per calculation
 cluster: |
   #!/bin/bash
   #SBATCH --account=MY_ACCOUNT

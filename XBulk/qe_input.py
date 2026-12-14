@@ -78,10 +78,11 @@ THRESHOLD_PLACE = {
 ONLY_FOR = {"ions": ("relax", "vc-relax"), "cell": ("vc-relax",)}
 
 
-def _settings(config, ecutwfc, calculation, prefix, outdir="./tmp"):
+def _settings(config, ecutwfc, calculation, prefix, outdir):
     """Return the pw.x settings, grouped by namelist. Used by pw_input.
 
-    outdir: where pw.x keeps its files.
+    outdir: where pw.x keeps its files (workflow.Replay.outdir: in the user's
+    outdir, config.Config.scratch_folder).
     Later steps win: DEFAULTS, then max_seconds (Config.max_seconds: the time
     of the job script times config.MAX_SECONDS_FRACTION), then the "qe" section,
     then the "thresholds" section, then XBulk's own keys (calculation, prefix,
@@ -179,7 +180,9 @@ def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0, out
     kpoints:       (n1, n2, n3)
     calculation:   one of CALCULATIONS
     volume_factor: volume / starting volume (see structure.build_atoms)
-    outdir:        pw.x's outdir
+    outdir:        pw.x's outdir; the workflow always gives the calculation's
+                   folder in the user's outdir (workflow.Replay.outdir); the
+                   default "./tmp" is only for inputs written by hand or by tests
     The pw.x prefix is calculation_name(...) with the same arguments.
     """
     prefix = calculation_name(config, calculation, ecutwfc, kpoints, volume_factor)

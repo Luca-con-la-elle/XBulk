@@ -62,6 +62,27 @@ def test_scf_run(make_config, cluster):
     assert "DONE" in Log().entries[-1][3]
 
 
+def test_pw_outdir_in_the_users_outdir(make_config, cluster, tmp_path):
+    """pw.x's outdir: <outdir>/<prefix>/<phase>/<name>, absolute in the .pwi,
+    created at submission and never emptied by XBulk (decision of 2026-12-14:
+    the scratch cleans itself); the run folder holds no pw.x files."""
+    config = make_config()
+    advance(config, Log(), dict(cluster.queue), run=cluster)      # submits 1_ecut
+    _, names = cluster.submitted[0]
+    scratch = tmp_path / "scratch" / "Au" / "1_ecut"
+    assert config.scratch_folder == tmp_path / "scratch" / "Au"
+    for name in names:
+        assert (scratch / name).is_dir()
+        pwi = (config.run_folder / "1_ecut" / name / f"{name}.pwi").read_text()
+        assert f"outdir           = '{scratch / name}'" in pwi
+    for name in names:                                            # pw.x's files
+        (scratch / name / f"{name}.save").mkdir()
+    cluster.finish(Model(v0=17.0), build_atoms(config.structure).cell.array)
+    advance(config, Log(), dict(cluster.queue), run=cluster)      # reads them: OK
+    assert all((scratch / name / f"{name}.save").is_dir() for name in names)
+    assert not any(p.name == "tmp" for p in config.run_folder.rglob("*"))
+
+
 def test_every_calculation_submitted_once(make_config, cluster):
     """The replay never submits a calculation twice, and a beat with nothing
     new to do submits nothing."""

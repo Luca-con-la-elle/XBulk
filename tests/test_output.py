@@ -9,7 +9,19 @@ from XBulk.output import results_path, upf_note
 
 from conftest import Model, run_to_end
 
-PSEUDOPOTS = Path(__file__).parents[2] / "pseudopots"
+# The user's pseudopotentials: on leonardo all in one folder (XBulk is cloned in
+# the home there, apart from TESI); on the PC next to the XBulk folder
+# (TESI/pseudopots, PAW files in its subfolder paw/).
+PSEUDOPOTS = (Path("/leonardo/home/userexternal/lpezone0/TESI/pseudopots"),
+              Path(__file__).parents[2] / "pseudopots")
+PAW_H = "H.pbe-kjpaw_psl.1.0.0.UPF"
+
+
+def pseudo(name):
+    """The first file `name` found in a folder of PSEUDOPOTS or in its paw/;
+    None if there is none (test_upf_note_on_real_files is then skipped)."""
+    return next((folder / sub / name for folder in PSEUDOPOTS for sub in ("", "paw")
+                 if (folder / sub / name).is_file()), None)
 
 
 def test_results_file(make_config, cluster):
@@ -48,8 +60,9 @@ def test_upf_note_from_text(tmp_path):
     assert "not readable" in upf_note(tmp_path / "missing.upf")
 
 
-@pytest.mark.skipif(not (PSEUDOPOTS / "paw").is_dir(), reason="the user's pseudopotentials")
+@pytest.mark.skipif(pseudo("Au.upf") is None or pseudo(PAW_H) is None,
+                    reason="the user's pseudopotentials")
 def test_upf_note_on_real_files():
-    assert upf_note(PSEUDOPOTS / "Au.upf").startswith("Au.upf: NC (usual dual 4)")
-    note = upf_note(PSEUDOPOTS / "paw" / "H.pbe-kjpaw_psl.1.0.0.UPF")
+    assert upf_note(pseudo("Au.upf")).startswith("Au.upf: NC (usual dual 4)")
+    note = upf_note(pseudo(PAW_H))
     assert "PAW" in note and "suggested ecutwfc 46 Ry, ecutrho 221 Ry" in note

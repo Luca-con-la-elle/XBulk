@@ -26,6 +26,10 @@ responsibility of the input to the user.
 - **No state file**: the daemon REPLAYS the whole sequence at every beat from the files of the
   calculations, the global log and one squeue. Same files → same walk: a daemon that restarts
   goes on by itself.
+- **pw.x's files in the user's `outdir`** (decision of 2026-12-14; required entry, e.g. `$SCRATCH`):
+  `<outdir>/<prefix>/<phase>/<name>/` per calculation (`config.Config.scratch_folder`,
+  `workflow.Replay.outdir`), created at submission, never removed by XBulk (the scratch cleans
+  itself); the run folder keeps only `.pwi`, `.pwo` and SLURM's output.
 - **Only two outputs** besides the calculations: `<prefix>_results.txt` and the global log
   `~/.xbulk/xbulk.log` (one line per event, runs identified by prefix, elements,
   pseudopotentials, phase and calculation; it is also the list of active runs).
