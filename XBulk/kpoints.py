@@ -12,7 +12,7 @@ The idea in three steps:
 Who uses this module:
 - qe_input.pw_input calls check_grid, so no input is written with a bad grid
 - config.load_config calls check_sweep
-- spacings: written in the results file (planned: output.py)
+- spacings: written in the results file (output.py)
 """
 
 import itertools
@@ -129,7 +129,7 @@ def spacings(cell, grid):
 
     check_grid cannot see a grid that is symmetric but too coarse along one axis.
     These three numbers help the user: they should be similar.
-    Written in the results file (planned: output.py).
+    Written in the results file (output.py).
     """
     # axis=1: length of each row, i.e. of each reciprocal vector
     return np.linalg.norm(reciprocal_vectors(cell), axis=1) / np.array(grid)

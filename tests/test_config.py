@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from XBulk.config import (MAX_SECONDS_MARGIN, MODES, THRESHOLDS, ConfigError, load_config,
+from XBulk.config import (MAX_SECONDS_FRACTION, MODES, THRESHOLDS, ConfigError, load_config,
                           walltime_seconds)
 from XBulk.qe_input import CALCULATIONS, DEFAULTS
 
@@ -47,7 +47,7 @@ def test_base_input_and_defaults(write):
     assert config.thresholds == THRESHOLDS
     assert config.qe == {} and config.starting_magnetization == {}
     assert config.run_folder == write(BASE).parent / "Au"
-    assert config.max_seconds == 3600 - MAX_SECONDS_MARGIN
+    assert config.max_seconds == int(3600 * MAX_SECONDS_FRACTION)
     assert config.volume_factors[4] == pytest.approx(1.0)
     assert config.volume_factors[0] == pytest.approx(0.95)
 
@@ -150,7 +150,7 @@ def test_template_as_written(write):
     with pytest.raises(ConfigError, match="pseudo_dir, pseudos, dual, spin, mode"):
         load_config(write(empty))
     config = load_config(write(filled_template()))
-    assert config.max_seconds == 7200 - MAX_SECONDS_MARGIN
+    assert config.max_seconds == int(7200 * MAX_SECONDS_FRACTION)
     assert "$XBULK_NAME.pwi" in config.cluster
 
 

@@ -27,7 +27,7 @@ qe:
   system: {occupations: smearing, smearing: gauss, degauss: 0.02}
 cluster: |
   #!/bin/bash
-  #SBATCH --account=AIFAC_S07_172
+  #SBATCH --account=MY_ACCOUNT
   #SBATCH --partition=boost_usr_prod
   #SBATCH --time=02:00:00
   #SBATCH --nodes=1

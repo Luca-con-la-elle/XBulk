@@ -6,7 +6,7 @@ It is the only file XBulk keeps besides the runs' own folders (decision of
     2026-12-12 10:00:00 | Au | Au | Au.upf | 1_ecut | Au_ecut_50_a_4.0800_k_6_6_6 | SUBMIT 1000_0
     time                | prefix | elements | pseudopotentials | phase | point | event
 
-- run events have phase and point "-": "RUN START <yaml>", "DONE", "FAILED <why>",
+- run events have phase and point "-": "RUN START <yaml>", "DONE <results file>", "FAILED <why>",
   "STOP"; the latest one says whether the run is active (active_runs: the
   daemon's list of runs, daemon.beat);
 - calculation events: "SUBMIT <job>_<task>", "RUNNING", "OK", "FAILED <why>";
@@ -79,7 +79,7 @@ class Log:
         self.write(_NO_RUN, "daemon", NO_POINT, text)
 
     def run_event(self, config, event):
-        """A run event: "RUN START <yaml>", "DONE", "FAILED <why>", "STOP"."""
+        """A run event: "RUN START <yaml>", "DONE <results file>", "FAILED <why>", "STOP"."""
         self.write(config, NO_POINT, NO_POINT, event)
 
     # ------------------------------------------------------------- reading
@@ -108,6 +108,12 @@ class Log:
             return None
         job, _, task = event.split()[1].partition("_")
         return i, job, int(task)
+
+    def submissions(self, prefix, phase, point):
+        """How many times a calculation has been submitted (SUBMIT lines).
+        Used by workflow.Replay.group: at most 1 + max_extra."""
+        return sum(1 for p, ph, pt, event in self.entries
+                   if p == prefix and ph == phase and pt == point and event.startswith("SUBMIT "))
 
     def active_runs(self):
         """{prefix: yaml path} of the runs whose last run event is RUN START."""

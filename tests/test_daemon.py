@@ -31,7 +31,7 @@ def test_beat_moves_active_runs_to_the_end(make_config, cluster):
             break
         cluster.finish(Model(), reference)
     assert daemon.beat(run=cluster) == {}                     # no longer active
-    assert Log().entries[-1][1:] == ("-", "-", "DONE")
+    assert Log().entries[-1][1:3] == ("-", "-") and Log().entries[-1][3].startswith("DONE ")
     assert Log().active_runs() == {}
 
 

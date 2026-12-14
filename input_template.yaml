@@ -295,7 +295,7 @@ thresholds:
 # &IONS is written only in relax / vc-relax, &CELL only in vc-relax.
 # XBulk sets by itself: calculation, prefix, outdir, pseudo_dir, ecutwfc,
 # ecutrho, the spin keys, cell_dofree, ibrav = 0 and the cards; max_seconds is
-# the time of the job (cluster, #SBATCH --time) minus 900 s, unless you write it
+# 90 % of the time of the job (cluster, #SBATCH --time), unless you write it
 # in qe.control. A value of the "thresholds" section wins over the same key here.
 #
 # van der Waals: none by default. It is a choice of the functional, not something
@@ -360,12 +360,12 @@ run_dir:
 #     cd <its folder>
 # So the pw.x line must read  $XBULK_NAME.pwi  and write  $XBULK_NAME.pwo,
 # as in the example. XBulk also gives sbatch --job-name, --chdir and --array:
-# do not write them here. #SBATCH --time sets pw.x's max_seconds (time - 900 s).
+# do not write them here. #SBATCH --time sets pw.x's max_seconds (90 % of the time).
 # Everything else is up to you: XBulk does not check it.
 # Example: leonardo (CINECA), GPU partition, QE 7.4.1.
 cluster: |
   #!/bin/bash
-  #SBATCH --account=AIFAC_S07_172
+  #SBATCH --account=MY_ACCOUNT
   #SBATCH --partition=boost_usr_prod
   #SBATCH --time=02:00:00
   #SBATCH --nodes=1

@@ -1,7 +1,6 @@
 """XBulk: bulk structure optimization with Quantum ESPRESSO on SLURM.
 
-How the modules work together (PLAN.md; README.md for the user). The
-modules marked "planned" do not exist yet (slim rewrite of 2026-12-12).
+How the modules work together (PLAN.md; README.md for the user).
 
     config.py       load_config: reads the YAML -> Config (only checks that what
                     is needed is there, and the k-point grids: kpoints.check_sweep)
@@ -18,6 +17,6 @@ modules marked "planned" do not exist yet (slim rewrite of 2026-12-12).
     workflow.py     the sequence of the calculations, replayed from the
                     files and the log at every beat of the daemon
     daemon.py       the background process: a beat every 120 s on every active run
-    output.py       (planned) the results file
+    output.py       the results file <run folder>/<prefix>_results.txt
     cli.py          the XBulk command (run, stop, status, daemon)
 """

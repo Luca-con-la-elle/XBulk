@@ -22,7 +22,7 @@ The sequence (PLAN.md; config.MODES says which calculations each mode uses):
   5. at V0 (mode): vc-relax 'shape' and/or relax                            5_v0_p<n>
      then the recheck at V0                                                 5_check_p<n>
      (lost -> new sweeps from the chosen values, then 4 again, same volumes)
-  -> Result (the results file: planned, output.py)
+  -> Result, written by output.write in <run folder>/<prefix>_results.txt
 
 The recheck (Replay.recheck): at the new geometry, scf at (E*, K*) compared
 with (Emax, K*) and with (E*, Kmax), where E*, K* are the chosen values and
@@ -44,7 +44,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from . import slurm
+from . import output, slurm
 from .config import MODES
 from .convergence import converged_index, next_step
 from .eos import EosError, fit_eos, pressure_deviation, shape_at_volume
@@ -77,8 +77,7 @@ class Calc:
 
 @dataclass(frozen=True)
 class Result:
-    """What the run found. Made by Replay.walk; written by the results file
-    (planned: output.py)."""
+    """What the run found. Made by Replay.walk; written by output.write."""
     ecut: float                    # chosen cutoff, Ry
     kpoints: tuple                 # chosen grid
     ecut_max: float                # most converged cutoff computed
@@ -132,7 +131,8 @@ class Replay:
           in the queue                 -> wait (RUNNING written once);
           good .pwo                    -> its output (OK written once, ./tmp removed);
           never submitted, or submitted
-          before the last RUN START    -> (re)submitted with the others missing;
+          before the last RUN START    -> (re)submitted with the others missing,
+                                          at most 1 + max_extra times in all;
           else (ended without a good output) -> FAILED, the run stops.
         Missing calculations are written (<name>.pwi) and submitted as one
         job array; then Wait."""
@@ -157,6 +157,13 @@ class Replay:
                     shutil.rmtree(folder / "tmp", ignore_errors=True)
                 outputs[name] = output
             elif submit is None or submit[0] < self.log.last_start(prefix):
+                # submitted again only up to max_extra times (decision of
+                # 2026-12-12; the error handling, later, will retry a few
+                # times by itself before stopping the run)
+                times = self.log.submissions(prefix, phase, name)
+                if times > self.config.max_extra:
+                    raise Failed(f"{phase}/{name}: submitted {times} times "
+                                 f"(at most 1 + max_extra = {1 + self.config.max_extra})")
                 missing.append((calc, name))
             else:
                 why = "; ".join(output.problems) if output else \
@@ -321,7 +328,8 @@ class Replay:
 def advance(config, log, states, run=subprocess.run):
     """One beat for one run: replay its sequence and act. Returns
     ("running", None), ("failed", why) or ("done", Result); on failed / done
-    the run event (FAILED <why> / DONE) is written in the log.
+    the run event (FAILED <why> / DONE <results file>) is written in the log,
+    on done after the results file (output.write).
     states: slurm.queue() of this beat (one squeue for all runs).
     Used by daemon.beat."""
     replay = Replay(config, log, states, run)
@@ -332,5 +340,6 @@ def advance(config, log, states, run=subprocess.run):
     except Failed as failure:
         log.run_event(config, f"FAILED {failure}")
         return "failed", str(failure)
-    log.run_event(config, "DONE")
+    path = output.write(config, result)              # before DONE: a failure here is retried
+    log.run_event(config, f"DONE {path}")
     return "done", result

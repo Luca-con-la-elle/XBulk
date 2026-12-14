@@ -172,7 +172,7 @@ def test_failed_calculation_stops_the_run_and_restart_resubmits(make_config, clu
     assert status == "failed" and reason in why and "Au_ecut_60" in why
     failed = [e for e in Log().entries if e[3].startswith("FAILED")]
     assert len(failed) == 2                      # the calculation, then the run
-    # "XBulk run" again (planned: cli.py): RUN START, the failed one is submitted again
+    # "XBulk run" again (cli.cmd_run): RUN START, the failed one is submitted again
     Log().run_event(config, "RUN START Au.yaml")
     before = len(cluster.submitted)
     status, result, _ = run_to_end(config, cluster, Model(offset=converging))
@@ -207,3 +207,18 @@ def test_max_passes(make_config, cluster, monkeypatch):
     config = make_config()
     status, why, _ = run_to_end(config, cluster, Model(v0=16.0, offset=converging))
     assert status == "failed" and "1 passes" in why
+
+
+def test_resubmissions_stop_at_max_extra(make_config, cluster):
+    """A calculation that keeps failing is submitted again at every restart, but
+    at most 1 + max_extra times in all: then the run fails even if restarted."""
+    config = make_config(convergence={"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
+                                      "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3},
+                                      "max_extra": 1})
+    bad = lambda folder: "error" if folder.name.startswith("Au_ecut_60") else "ok"  # noqa: E731
+    for attempt in range(2):                     # the first run and one restart
+        status, why, _ = run_to_end(config, cluster, Model(), kind=bad)
+        assert status == "failed" and "pw.x error" in why
+        Log().run_event(config, "RUN START Au.yaml")
+    status, why, _ = run_to_end(config, cluster, Model(), kind=bad)
+    assert status == "failed" and "submitted 2 times" in why

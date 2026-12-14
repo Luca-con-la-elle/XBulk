@@ -23,7 +23,7 @@ per atom); B0 is computed in eV/Angstrom^3 and given in GPa; pressures in kbar
 (as pw.x prints them). 1 GPa = 10 kbar.
 
 Used by workflow.py (E(V) fit, cell at V0) and the results file
-(planned: output.py).
+(output.py).
 Tests: tests/test_eos.py (synthetic data with noise, ASE's own fit, the real
 Au data of Au_Interface/step_1).
 """
@@ -63,7 +63,7 @@ def birch_murnaghan_pressure(volume, v0, b0, b0_prime):
 class EosFit:
     """The result of fit_eos. Values with their standard errors (sigma, from the
     covariance matrix of the fit). Made by fit_eos; used by the workflow and the
-    results file (workflow.Result; planned: output.py)."""
+    results file (workflow.Result; output.py)."""
     e0: float               # eV
     v0: float               # Angstrom^3
     b0: float               # GPa
@@ -151,7 +151,7 @@ def pressure_deviation(fit, volumes, pressures):
     P_fit = -dE/dV must agree with the pressure pw.x computes from the stress
     tensor. A large, systematic deviation points to an unconverged cutoff
     (Pulay stress) or to a bad fit. Its largest value is compared with the
-    pressure tolerance in the results file (planned: output.py); computed
+    pressure tolerance in the results file (output.py); computed
     by workflow.Replay.walk (Result.deviation).
     """
     volumes = np.asarray(volumes, dtype=float)
@@ -166,7 +166,7 @@ def scaled_parameters(parameters, volume_start, volume):
     are made exactly like this (Config.volume_factors); for a vc-relax-shape
     sweep see shape_at_volume.
     parameters: e.g. {"a": 4.08} or {"a": 2.9, "c": 4.7}; lengths Angstrom, angles degrees.
-    Used by the results file (planned: output.py), mode scf."""
+    Used by the results file (output.py), mode scf."""
     s = (volume / volume_start) ** (1 / 3)
     return {k: (v if k in ANGLES else v * s) for k, v in parameters.items()}
 

@@ -22,7 +22,7 @@ convergence:
 eos: {n_points: 9, volume_range: 0.05}
 cluster: |
   #!/bin/bash
-  #SBATCH --account=AIFAC_S07_172
+  #SBATCH --account=MY_ACCOUNT
   #SBATCH --partition=boost_usr_prod
   #SBATCH --time=06:00:00
   #SBATCH --nodes=1

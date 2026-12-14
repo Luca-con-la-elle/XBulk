@@ -133,10 +133,10 @@ def test_calculations(kind, pw, dofree):
 
 
 # qe_input.DEFAULTS and config.THRESHOLDS: written in every calculation, scf included
-# (max_seconds = 2 h - 900 s, from the job script of make_config). No vdW.
+# (max_seconds = 90 % of 2 h, from the job script of make_config). No vdW.
 EVERY = {
     "CONTROL": ["restart_mode     = 'from_scratch'", "disk_io          = 'low'",
-                "max_seconds      = 6300", "tstress          = .true."],
+                "max_seconds      = 6480", "tstress          = .true."],
     "SYSTEM": ["occupations      = 'smearing'", "smearing         = 'gauss'",
                "degauss          = 0.02"],
     "ELECTRONS": ["diagonalization  = 'david'", "electron_maxstep = 200",
@@ -246,10 +246,12 @@ def test_prefix_in_input_is_the_name():
 
 # ---------------------------------------------------- max_seconds from the time
 
-# max_seconds = time of the job script - 900 s (config.walltime_seconds)
+# max_seconds = 90 % of the time of the job script (config.walltime_seconds),
+# also for jobs shorter than 15 min (the old "time - 900 s" was negative there)
 @pytest.mark.parametrize("line, seconds", [
-    ("#SBATCH --time=02:00:00", 6300), ("#SBATCH --time 1-00:00:00", 85500),
-    ("#SBATCH -t 90", 4500), ('#SBATCH --time="06:00:00"', 20700)])
+    ("#SBATCH --time=02:00:00", 6480), ("#SBATCH --time 1-00:00:00", 77760),
+    ("#SBATCH -t 90", 4860), ('#SBATCH --time="06:00:00"', 19440),
+    ("#SBATCH --time=00:10:00", 540), ("#SBATCH -t 1", 54)])
 def test_max_seconds_from_time(line, seconds):
     config = make_config(HCP, {"Ni": 0.5}, cluster=f"#!/bin/bash\n{line}\npw.x\n")
     for kind in ("scf", "vc-relax"):

@@ -83,7 +83,7 @@ def _settings(config, ecutwfc, calculation, prefix, outdir="./tmp"):
 
     outdir: where pw.x keeps its files.
     Later steps win: DEFAULTS, then max_seconds (Config.max_seconds: the time
-    of the job script minus config.MAX_SECONDS_MARGIN), then the "qe" section,
+    of the job script times config.MAX_SECONDS_FRACTION), then the "qe" section,
     then the "thresholds" section, then XBulk's own keys (calculation, prefix,
     outdir, pseudo_dir, ecutwfc, ecutrho, spin, cell_dofree). &IONS and &CELL
     get values only in the calculations that move atoms / cell (ONLY_FOR).

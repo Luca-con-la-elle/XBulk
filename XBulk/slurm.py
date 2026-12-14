@@ -28,6 +28,7 @@ per beat for all runs) and cli.py (write_job_script, queue and cancel).
 
 import getpass
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -40,6 +41,10 @@ TASK_LINES = ('XBULK_NAME=$(echo "$XBULK_NAMES" | cut -d: -f$((SLURM_ARRAY_TASK_
 
 # Seconds a SLURM command may take before it counts as failed.
 TIMEOUT = 60
+
+# The line of "sbatch --parsable" with the job id: "<id>" or "<id>;<cluster>".
+# re.M: ^ and $ match at every line. Used by submit.
+JOB_ID = re.compile(r"^\s*(\d+)(?:;\S*)?\s*$", re.M)
 
 
 class SlurmError(RuntimeError):
@@ -99,13 +104,22 @@ def submit(script, folder, job_name, names, run=subprocess.run):
     names:    calculation names (qe_input.calculation_name): letters, digits,
               "_", "-", ".", so ":" can separate them and "," (the separator
               of --export) never appears
-    --parsable makes sbatch print only "<id>" (or "<id>;<cluster>").
+    --parsable makes sbatch print "<id>" (or "<id>;<cluster>"). Some clusters
+    print more: leonardo (CINECA) adds "sbatch: no partition specified, using
+    default partition ..." and "sbatch: no gres/tmpfs specified ..." (on stderr
+    in principle, but a wrapper may put them on stdout). So the id is the LAST
+    line that is only a number (JOB_ID); none: SlurmError with what sbatch
+    printed, never a wrong id (squeue would never find it and the task would
+    look ended).
     """
     names = list(names)
     output = _call(["sbatch", "--parsable", f"--array=0-{len(names) - 1}",
                     f"--job-name={job_name}", f"--chdir={folder}",
                     f"--export=ALL,XBULK_NAMES={':'.join(names)}", str(script)], run)
-    return output.strip().split(";")[0]
+    ids = JOB_ID.findall(output)
+    if not ids:
+        raise SlurmError(f"sbatch gave no job id: {output.strip()!r}")
+    return ids[-1]
 
 
 def queue(run=subprocess.run, user=None):

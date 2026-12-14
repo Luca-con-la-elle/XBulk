@@ -77,6 +77,21 @@ def test_submit():
                              "/run/Au/job.sh"]]
 
 
+@pytest.mark.parametrize("stdout", [
+    # what leonardo printed (2026-12-14), if it all ends on stdout
+    "sbatch: no partition specified, using default partition lrd_all_serial\n"
+    "sbatch: no gres/tmpfs specified, using default: gres/tmpfs:10g\n67019485\n",
+    "67019485\n", "67019485;leonardo\n", "  67019485  \n"])
+def test_submit_reads_the_id_among_other_lines(stdout):
+    assert submit("job.sh", "/f", "j", ["a"], run=FakeRun(stdout)) == "67019485"
+
+
+def test_submit_without_an_id_is_an_error():
+    """A wrong id would never be in squeue: the task would look ended."""
+    with pytest.raises(SlurmError, match="no job id"):
+        submit("job.sh", "/f", "j", ["a"], run=FakeRun("sbatch: something else\n"))
+
+
 def test_refused_submission():
     with pytest.raises(SlurmError, match="Invalid account"):
         submit("job.sh", "/f", "j", ["a"], run=FakeRun(code=1, stderr="Invalid account"))

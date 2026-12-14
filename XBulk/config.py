@@ -90,9 +90,12 @@ THRESHOLDS = {
     "vc_relax": {"press_conv_thr": 0.5},                           # kbar, &CELL
 }
 
-# pw.x stops MAX_SECONDS_MARGIN seconds before SLURM kills the job (Config.max_seconds),
-# so that it writes its files and its output ends cleanly.
-MAX_SECONDS_MARGIN = 900
+# pw.x's max_seconds is this fraction of the time of the job (Config.max_seconds):
+# pw.x stops before SLURM kills the job, so that it writes its files and its
+# output ends cleanly. A fraction, not a fixed margin (user's choice, 2026-12-14):
+# a fixed "time - 900 s" was negative for jobs shorter than 15 min, a fraction
+# is always positive and grows with the job (10 % of a 30 min job = 3 min).
+MAX_SECONDS_FRACTION = 0.9
 
 
 class ConfigError(ValueError):
@@ -199,11 +202,12 @@ class Config:
     @property
     def max_seconds(self):
         """pw.x's max_seconds: the time of the job (the "#SBATCH --time" or
-        "-t" line of the job script, walltime_seconds) minus MAX_SECONDS_MARGIN;
-        None if the script gives no time. Used by qe_input._settings, where
-        the user's own control.max_seconds wins."""
+        "-t" line of the job script, walltime_seconds) times MAX_SECONDS_FRACTION,
+        in whole seconds (pw.x reads a number; int() rounds down, so pw.x
+        stops a little earlier, never later); None if the script gives no time.
+        Used by qe_input._settings, where the user's own control.max_seconds wins."""
         seconds = walltime_seconds(self.cluster)
-        return None if seconds is None else seconds - MAX_SECONDS_MARGIN
+        return None if seconds is None else int(seconds * MAX_SECONDS_FRACTION)
 
 
 # --------------------------------------------------------------------- helpers

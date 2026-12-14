@@ -1,0 +1,55 @@
+"""Tests of XBulk/output.py: the results file of a whole run on the fake
+cluster (conftest.py), and the note on dual read from UPF files."""
+
+from pathlib import Path
+
+import pytest
+
+from XBulk.output import results_path, upf_note
+
+from conftest import Model, run_to_end
+
+PSEUDOPOTS = Path(__file__).parents[2] / "pseudopots"
+
+
+def test_results_file(make_config, cluster):
+    config = make_config(qe={"system": {"degauss": 0.01}})
+    status, result, _ = run_to_end(config, cluster, Model(v0=17.0))
+    assert status == "done"
+    text = results_path(config).read_text()
+    for expected in ("mode: scf", "Au Au.upf", f"V0  = {result.fit.v0:.4f}",
+                     f"B0  = {result.fit.b0:.2f}", "bravais fcc: a = ",
+                     "rms of E - E_fit:", "largest |P_pw - P_fit|:", "within",
+                     f"ecutwfc  = {result.ecut:g} Ry", "ecutrho  = 200 Ry   (dual = 4",
+                     "note: Au.upf: ?; no suggested cutoffs",       # the fake file says nothing
+                     "k-points = 4 4 4, no shift", "spacings at V0:",
+                     "scf: conv_thr = 1e-10", "vc_relax: press_conv_thr = 0.5",
+                     "passes: relax 0, E(V) 1", "qe settings: system: degauss = 0.01"):
+        assert expected in text, expected
+    # one line per E(V) point
+    assert sum(1 for line in text.splitlines()
+               if line.strip() and line.split()[0].replace(".", "").isdigit()) >= 7
+    # the a of the file is the one of V0: a^3 / 4 = V0 (fcc, one atom)
+    a = float(text.split("bravais fcc: a = ")[1].split()[0])
+    assert a ** 3 / 4 == pytest.approx(result.fit.v0, rel=1e-4)
+
+
+def test_upf_note_from_text(tmp_path):
+    paw = tmp_path / "H.UPF"
+    paw.write_text("<PP_INFO>\n    Suggested minimum cutoff for wavefunctions:  46. Ry\n"
+                   "    Suggested minimum cutoff for charge density: 221. Ry\n</PP_INFO>\n"
+                   '<PP_HEADER pseudo_type="PAW" wfc_cutoff="4.5e1" rho_cutoff="2.2e2"/>\n')
+    assert upf_note(paw) == ("H.UPF: PAW (usual dual 8-12); suggested ecutwfc 46 Ry, "
+                             "ecutrho 221 Ry (dual 4.8)")
+    nc = tmp_path / "Au.upf"
+    nc.write_text('<PP_HEADER\npseudo_type="NC"\nrho_cutoff="   1.35500000000E+01"\n/>\n')
+    # an ONCVPSP file: rho_cutoff without wfc_cutoff is not a suggestion
+    assert upf_note(nc) == "Au.upf: NC (usual dual 4); no suggested cutoffs in the file"
+    assert "not readable" in upf_note(tmp_path / "missing.upf")
+
+
+@pytest.mark.skipif(not (PSEUDOPOTS / "paw").is_dir(), reason="the user's pseudopotentials")
+def test_upf_note_on_real_files():
+    assert upf_note(PSEUDOPOTS / "Au.upf").startswith("Au.upf: NC (usual dual 4)")
+    note = upf_note(PSEUDOPOTS / "paw" / "H.pbe-kjpaw_psl.1.0.0.UPF")
+    assert "PAW" in note and "suggested ecutwfc 46 Ry, ecutrho 221 Ry" in note
