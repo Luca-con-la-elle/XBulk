@@ -4,8 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from XBulk.convergence import (converged_index, next_step, pressure_tolerance,
-                               probe_modulus)
+from XBulk.convergence import converged_index, next_step, pressure_tolerance
 from XBulk.parser import read_output
 
 # Same folder as in test_parser.py: the old Au calculations, if present
@@ -111,7 +110,7 @@ def test_au_kpoint_sweep():
     assert simulate(points, start=4) == (19, 22)
 
 
-# ------------------------------------------------- B of the probe, tolerance in P
+# ------------------------------------------------- tolerance in P, energy only
 
 @pytest.mark.parametrize("b, percent, kbar", [(165, 0.1, 1.65), (10, 0.1, 0.1), (100, 0.5, 5.0)])
 def test_pressure_tolerance(b, percent, kbar):
@@ -119,28 +118,30 @@ def test_pressure_tolerance(b, percent, kbar):
     assert pressure_tolerance(b, percent) == pytest.approx(kbar)
 
 
-def test_probe_modulus_on_birch_murnaghan():
-    """Two points at V0 (1 -+ 1 %) of a Birch-Murnaghan P(V) give B0 within
-    0.1 %, and a constant offset of P (a Pulay stress) changes nothing."""
-    from ase.units import GPa
-    from XBulk.eos import birch_murnaghan_pressure
-    v0, b0 = 17.0, 166.0
-    p = lambda v: birch_murnaghan_pressure(v, v0, b0 * GPa, 5.8) / (GPa / 10)  # noqa: E731
-    vm, vp = v0 * 0.99, v0 * 1.01
-    assert probe_modulus(vm, p(vm), vp, p(vp)) == pytest.approx(b0, rel=1e-3)
-    assert probe_modulus(vm, p(vm) + 7.0, vp, p(vp) + 7.0) == pytest.approx(b0, rel=1e-3)
+# The cutoff sweep of prove_XBulk/graphite_novdw_v2, 5_check_p1 (graphite without
+# van der Waals at V0, k 14 14 6): 90, 100, ..., 250 Ry. Energies in meV/atom
+# from -163917 meV/atom, pressures in kbar, from the real outputs.
+GRAPHITE_E = [-0.532, -0.559, -0.606, -0.647, -0.657, -0.662, -0.681, -0.711, -0.736,
+              -0.749, -0.752, -0.753, -0.761, -0.777, -0.801, -0.829, -0.855]
+GRAPHITE_P = [-0.23, -0.15, -0.18, -0.15, -0.12, -0.14, -0.16, -0.17, -0.16,
+              -0.14, -0.13, -0.14, -0.15, -0.18, -0.19, -0.20, -0.19]
 
 
-@pytest.mark.skipif(not OLD.is_dir(), reason="old calculations not available")
-def test_probe_modulus_on_real_au():
-    """The real Au E(V) of Au_Interface/step_1 (ecut 100, k 16): two neighbouring
-    points give B close to the fit's (~ 165-175 GPa with these settings)."""
-    outputs = sorted((read_output(p) for p in (OLD / "step_1").glob("*.pwo")),
-                     key=lambda o: o.volume or 0)
-    outputs = [o for o in outputs if o.volume and o.pressure is not None]
-    if len({round(o.volume, 3) for o in outputs}) < 2:
-        pytest.skip("no E(V) in step_1")
-    a, b = outputs[len(outputs) // 2 - 1], outputs[len(outputs) // 2]
-    if abs(b.volume - a.volume) < 1e-6:
-        pytest.skip("same volume")
-    assert 100 < probe_modulus(a.volume, a.pressure, b.volume, b.pressure) < 250
+def test_energy_only_on_real_graphite():
+    """Without a pressure tolerance (float("inf"): before the fit, or no
+    volume_percent; workflow.Replay.pressure_tol) the energy decides: 90 Ry,
+    whose pressure is within 0.11 kbar of every later point."""
+    energies = GRAPHITE_E                                         # meV/atom
+    assert converged_index(energies, GRAPHITE_P, 1.0, float("inf")) == 0
+    assert max(GRAPHITE_P) - min(GRAPHITE_P) == pytest.approx(0.11)
+
+
+def test_small_b0_makes_the_pressure_impossible_on_real_graphite():
+    """The same points with the tolerance of the run: B0 = 1.97 GPa (fit of its
+    4_eos_p1) and 0.1 % give 0.0197 kbar, the size of the noise of the pressure
+    (pw.x prints it with 2 decimals; 0.01-0.08 kbar from one cutoff to the
+    next): no point converges, the failure of graphite_novdw_v2 (why
+    volume_percent is optional, decision of 2026-12-15)."""
+    tolerance = pressure_tolerance(1.97, 0.1)
+    assert tolerance == pytest.approx(0.0197)
+    assert converged_index(GRAPHITE_E, GRAPHITE_P, 1.0, tolerance) is None

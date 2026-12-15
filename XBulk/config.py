@@ -84,8 +84,13 @@ MODES = {
 # give them (the values of the user's hand-written inputs). qe_input._settings
 # puts each one in its namelist and only in the calculations it concerns:
 # scf -> every calculation; relax -> relax and both vc-relax; vc_relax -> both vc-relax.
+# conv_thr 1e-8 (user's decision, 2026-12-15; was 1e-10, a few orders stricter
+# than needed): the energy error is quadratic in the error of the density, so
+# 1e-8 Ry is ~4 orders below 1 meV/atom; the stress is linear in it, and the
+# pressure is only judged at the end (workflow.Replay.pressure_tol). The same
+# value for every calculation, the isolated atoms included.
 THRESHOLDS = {
-    "scf": {"conv_thr": 1.0e-10},                                  # Ry, &ELECTRONS
+    "scf": {"conv_thr": 1.0e-8},                                   # Ry, &ELECTRONS
     "relax": {"etot_conv_thr": 1.0e-4, "forc_conv_thr": 1.0e-3},   # Ry, Ry/bohr, &CONTROL
     "vc_relax": {"press_conv_thr": 0.5},                           # kbar, &CELL
 }
@@ -97,10 +102,12 @@ THRESHOLDS = {
 # is always positive and grows with the job (10 % of a 30 min job = 3 min).
 MAX_SECONDS_FRACTION = 0.9
 
-# Default box of the isolated atoms (Angstrom): the shortest edge of the
-# orthorhombic box where each element is computed alone for the cohesive energy
-# (structure.isolated_atom, workflow.Replay.isolated_atoms).
-ATOM_BOX = 15.0
+
+# Default number of restarts of a calculation stopped by max_seconds, per
+# "XBulk run" (Config.max_restarts, workflow.Replay.group): the user's
+# scripts/true_restart.sh (2026-12-15) and XSurf use 20. With 2-hour jobs that
+# is up to ~40 hours of one calculation before the run stops.
+DEFAULT_MAX_RESTARTS = 20
 
 
 class ConfigError(ValueError):
@@ -174,8 +181,10 @@ class Config:
     ecutwfc: CutoffSweep
     kpoints: KpointSweep
     energy_tol: float              # meV/atom, convergence rule (convergence.converged_index)
-    volume_tol: float              # percent: |dV0/V0| tolerated (convergence.pressure_tolerance)
+    volume_tol: float | None       # percent: |dV0/V0| tolerated at V0 (convergence.pressure_tolerance);
+                                   # None: the pressure is only reported (workflow.Replay.pressure_tol)
     max_extra: int                 # points that may be added to a sweep (convergence.next_step)
+    max_restarts: int              # restarts of a calculation stopped by max_seconds (workflow.Replay.group)
     eos_points: int                # number of volumes of the E(V)
     volume_range: float            # 0.05: volumes from 0.95 to 1.05 x the centre
     thresholds: dict               # {"scf": {...}, "relax": {...}, "vc_relax": {...}}, see THRESHOLDS
@@ -186,7 +195,8 @@ class Config:
     atom_start: dict               # element -> starting_magnetization of its isolated atom (-1..1)
     atom_moment: dict              # element -> tot_magnetization of its isolated atom (Bohr
                                    # magnetons), only the elements given; {} = moments free
-    atom_box: float = ATOM_BOX     # Angstrom, shortest edge of the box of an isolated atom
+    atom_volume: float             # the box of an isolated atom = the bulk cell at V0 with its
+                                   # volume times this (structure.isolated_atom)
     source: Path | None = None     # the YAML file that was read
 
     @property
@@ -324,13 +334,15 @@ def load_config(path):
     start from the folder of the YAML (pseudo_dir, outdir, run_dir; outdir is not
     checked nor created here: workflow.Replay creates each calculation's folder in it).
     Required inside the sections: the two sweeps in convergence, the
-    starting_magnetization of every element in isolated_atoms (cohesive
-    energy, workflow.Replay.calc_config).
+    starting_magnetization of every element and the volume_factor of the box
+    in isolated_atoms (cohesive energy, workflow.Replay.calc_config,
+    structure.isolated_atom).
     Optional entries get their default:
-    prefix (file name), starting_magnetization ({}), tolerances (1 meV/atom,
-    0.1 % of the volume), max_extra (10), eos (9 points, 0.05), thresholds
-    (THRESHOLDS), qe ({}), run_dir (the YAML's folder), isolated_atoms:
-    tot_magnetization ({}: moments free) and box_angstrom (ATOM_BOX).
+    prefix (file name), starting_magnetization ({}), energy tolerance
+    (1 meV/atom), volume_percent (None: the pressure is only reported),
+    max_extra (10), max_restarts (DEFAULT_MAX_RESTARTS), eos (9 points, 0.05),
+    thresholds (THRESHOLDS), qe ({}), run_dir (the YAML's folder),
+    isolated_atoms: tot_magnetization ({}: moments free).
     """
     path = Path(path).resolve()
     base = path.parent
@@ -362,7 +374,7 @@ def load_config(path):
     # isolated atoms (cohesive energy): the starting magnetization of each one is
     # the user's guess (as for the crystal); the moment may also be fixed
     atoms = _given(data["isolated_atoms"])
-    _need(atoms, ("starting_magnetization",), "isolated_atoms")
+    _need(atoms, ("starting_magnetization", "volume_factor"), "isolated_atoms")
     start = _given(atoms["starting_magnetization"])
     _need(start, elements, "isolated_atoms.starting_magnetization")
     moment = _given(atoms.get("tot_magnetization"))
@@ -387,8 +399,9 @@ def load_config(path):
         kpoints=KpointSweep(tuple(int(n) for n in kpts["start"]), int(kpts["step"]),
                             int(kpts["nstep"])),
         energy_tol=float(conv.get("energy_meV_atom", 1.0)),
-        volume_tol=float(conv.get("volume_percent", 0.1)),
+        volume_tol=float(conv["volume_percent"]) if "volume_percent" in conv else None,
         max_extra=int(conv.get("max_extra", 10)),
+        max_restarts=int(data.get("max_restarts", DEFAULT_MAX_RESTARTS)),
         eos_points=int(eos.get("n_points", 9)),
         volume_range=float(eos.get("volume_range", 0.05)),
         thresholds=thresholds,
@@ -398,7 +411,7 @@ def load_config(path):
         outdir=_folder(data["outdir"], base),
         atom_start={element: start[element] for element in elements},
         atom_moment=moment,
-        atom_box=float(atoms.get("box_angstrom", ATOM_BOX)),
+        atom_volume=float(atoms["volume_factor"]),
         source=path,
     )
     # The k-point grids must respect the symmetry of the lattice. Imported

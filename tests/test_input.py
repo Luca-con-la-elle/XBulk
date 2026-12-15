@@ -21,10 +21,11 @@ def make_config(positions, magnetization, structure=None, spin="collinear", pref
         structure=structure, prefix=prefix, spin=spin, pseudo_dir=Path("/pp"),
         pseudos={"Ni": "Ni.upf", "Au": "Au.upf"}, dual=4.0,
         starting_magnetization=magnetization, mode="scf", ecutwfc=CutoffSweep(50, 10, 1),
-        kpoints=KpointSweep((8, 8, 4), 1, 1), energy_tol=1.0, volume_tol=0.1, max_extra=10,
+        kpoints=KpointSweep((8, 8, 4), 1, 1), energy_tol=1.0, volume_tol=None, max_extra=10,
+        max_restarts=20,
         eos_points=9, volume_range=0.05, thresholds=THRESHOLDS, qe={},
         cluster=cluster, run_dir=Path("/runs"), outdir=Path("/scratch"),
-        atom_start={"Ni": 0.5, "Au": 0.2}, atom_moment={})
+        atom_start={"Ni": 0.5, "Au": 0.2}, atom_moment={}, atom_volume=125.0)
 
 
 # ------------------------------------------------------------------ lattice.py
@@ -142,7 +143,7 @@ EVERY = {
                "degauss          = 0.02"],
     "ELECTRONS": ["diagonalization  = 'david'", "electron_maxstep = 200",
                   "mixing_mode      = 'local-TF'", "mixing_beta      = 0.33",
-                  "conv_thr         = 1e-10"],
+                  "conv_thr         = 1e-08"],
 }
 # (namelist, line) and the kinds that must have it
 ONLY = [

@@ -78,11 +78,13 @@ THRESHOLD_PLACE = {
 ONLY_FOR = {"ions": ("relax", "vc-relax"), "cell": ("vc-relax",)}
 
 
-def _settings(config, ecutwfc, calculation, prefix, outdir):
+def _settings(config, ecutwfc, calculation, prefix, outdir, restart=False):
     """Return the pw.x settings, grouped by namelist. Used by pw_input.
 
     outdir: where pw.x keeps its files (workflow.Replay.outdir: in the user's
     outdir, config.Config.scratch_folder).
+    restart: restart_mode = 'restart' (a calculation stopped by max_seconds,
+    workflow.Replay.group), after everything else: it wins over the "qe" section.
     Later steps win: DEFAULTS, then max_seconds (Config.max_seconds: the time
     of the job script times config.MAX_SECONDS_FRACTION), then the "qe" section,
     then the "thresholds" section, then XBulk's own keys (calculation, prefix,
@@ -105,6 +107,8 @@ def _settings(config, ecutwfc, calculation, prefix, outdir):
             settings[namelist] = {}
     settings["control"].update(calculation=pw_calculation, prefix=prefix, outdir=str(outdir),
                                pseudo_dir=str(config.pseudo_dir))
+    if restart:
+        settings["control"]["restart_mode"] = "restart"
     settings["system"].update(ecutwfc=ecutwfc, ecutrho=config.dual * ecutwfc)   # Ry
     # none: nothing; collinear: nspin = 2; noncollinear: noncolin + lspinorb
     settings["system"].update(SPIN[config.spin])
@@ -172,7 +176,8 @@ def calculation_name(config, calculation, ecutwfc, kpoints, volume_factor=1.0):
     return f"{config.prefix}_ecut_{ecutwfc:g}_{cell}_k_{grid}{suffix}"
 
 
-def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0, outdir="./tmp"):
+def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0, outdir="./tmp",
+             restart=False):
     """Return the text of one pw.x input file.
 
     config:        from config.load_config
@@ -183,6 +188,9 @@ def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0, out
     outdir:        pw.x's outdir; the workflow always gives the calculation's
                    folder in the user's outdir (workflow.Replay.outdir); the
                    default "./tmp" is only for inputs written by hand or by tests
+    restart:       restart_mode = 'restart': pw.x goes on from the files it left
+                   in outdir when max_seconds stopped it (workflow.Replay._submit;
+                   the input is otherwise the same as the first one)
     The pw.x prefix is calculation_name(...) with the same arguments.
     """
     prefix = calculation_name(config, calculation, ecutwfc, kpoints, volume_factor)
@@ -195,7 +203,7 @@ def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0, out
     buffer = io.StringIO()
     write_espresso_in(
         buffer, atoms,
-        input_data=_settings(config, ecutwfc, calculation, prefix, outdir),
+        input_data=_settings(config, ecutwfc, calculation, prefix, outdir, restart),
         pseudopotentials=config.pseudos,
         kpts=kpoints, koffset=(0, 0, 0),     # no shift: the grid contains Gamma
         crystal_coordinates=True)

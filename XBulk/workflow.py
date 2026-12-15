@@ -11,10 +11,10 @@ that restarts goes on by itself.
 
 The sequence (PLAN.md; config.MODES says which calculations each mode uses):
   1. cutoff sweep, scf at the input cell, middle grid of the k-point sweep   1_ecut
-     + the probe of B: two scf at V (1 -+ 1 %), largest initial cutoff
   2. k-point sweep, scf at the chosen cutoff                                2_kpoints
      (each sweep: convergence.converged_index; a point added with the same
-     step while no point has 3 converged ones after it, at most max_extra)
+     step while no point has 3 converged ones after it, at most max_extra;
+     energy only: B is not known before the fit, Replay.pressure_tol)
   3. after the sweeps (mode): vc-relax 'all' and/or relax, in order       3_relax_p<n>
      (the vc-relax 'all' repeated from its result while its final scf has
      |P| > press_conv_thr, at most MAX_VC_REPEATS times: Replay.repeat_vc_relax)
@@ -25,15 +25,18 @@ The sequence (PLAN.md; config.MODES says which calculations each mode uses):
   5. at V0 (mode): vc-relax 'shape' and/or relax                            5_v0_p<n>
      then the recheck at V0                                                 5_check_p<n>
      (lost -> new sweeps from the chosen values, then 4 again, same volumes)
-  6. isolated atoms: one scf per element, alone in a box, at the chosen     6_atoms
-     cutoff and at the most converged one -> cohesive energy (Result.cohesive)
+  6. isolated atoms: one scf per element, alone in the bulk cell at V0     6_atoms
+     scaled by isolated_atoms.volume_factor (structure.isolated_atom), at
+     Gamma, at the chosen cutoff and at the most converged one
+     -> cohesive energy (Result.cohesive)
   -> Result, written by output.write in <run folder>/<prefix>_results.txt
 
 The recheck (Replay.recheck): at the new geometry, scf at (E*, K*) compared
 with (Emax, K*) and with (E*, Kmax), where E*, K* are the chosen values and
 Emax, Kmax the most converged points computed (the last of each sweep). A
-difference above energy_meV_atom or the pressure tolerance (Replay.pressure_tol,
-from volume_percent and the measured B) = convergence lost; the
+difference above energy_meV_atom, or (only at V0 and only if the user gives
+volume_percent) above the pressure tolerance (Replay.pressure_tol, from
+volume_percent and B0 of the fit) = convergence lost; the
 sweep(s) of the lost parameter are done again at that geometry, in the same
 folder, starting from the chosen value. At most MAX_PASSES passes of 3 and of
 4-5, so that a run never submits jobs for ever.
@@ -45,6 +48,24 @@ outdir, e.g. on $SCRATCH), created at submission and NEVER removed by XBulk
 stay there for the user, e.g. for a later calculation from a .save folder);
 <name> is qe_input.calculation_name. Every event goes to the global log (log.Log)
 and to the run's own <run folder>/<prefix>.log (log.run_log_path).
+
+Restarts (as XSurf and the user's scripts/true_restart.sh, 2026-12-15: short
+jobs wait little in the queue, a long calculation is done in pieces): a
+calculation that pw.x stopped at max_seconds ("Maximum CPU time exceeded",
+every scf converged so far, and for a relax / vc-relax no "bfgs converged") is
+submitted again with the same input and restart_mode = 'restart', so that pw.x
+goes on from the files it left in its outdir (one per calculation, never
+removed). The output of each stopped part is kept as <name>.part<k>.pwo. The
+log says "SUBMIT <job>_<task> restart <k>": at most config.Config.max_restarts
+restarts per start of the run (log.Log.restarts); then the run stops, and a new
+"XBulk run" (e.g. with more time in the job script) goes on restarting the same
+calculation from where it is. Restarts do not count in the 1 + max_extra
+submissions from scratch. Every kind is restarted (scf included: pw.x restarts
+it from its charge density and wavefunctions). A calculation stopped by
+max_seconds with "convergence NOT achieved" in its output is not restarted:
+going on would only repeat the same scf (Replay.group, FAILED at once). An scf
+that stagnates and is cut by max_seconds in the middle prints no such line: it
+cannot be told from a slow one, and it is restarted.
 Used by daemon.beat.
 """
 
@@ -56,7 +77,7 @@ import numpy as np
 
 from . import output, slurm
 from .config import MODES
-from .convergence import PROBE, converged_index, next_step, pressure_tolerance, probe_modulus
+from .convergence import converged_index, next_step, pressure_tolerance
 from .eos import EosError, fit_eos, pressure_deviation, shape_at_volume
 from .lattice import volume as cell_volume
 from .parser import read_output
@@ -108,9 +129,10 @@ class Result:
     structure: object              # config.Structure at V0 (after the calculations at V0)
     relax_passes: int              # passes of step 3 (0: the mode has no relax)
     eos_passes: int                # passes of steps 4-5
-    probe_modulus: float           # GPa, B of the probe (Replay.sweep), before the fit
     bulk_energies: tuple           # eV per cell, scf at `structure` (the last recheck):
                                    # (ecut, kpoints), (ecut_max, kpoints), (ecut, kpoints_max)
+    bulk_pressures: tuple          # kbar, the same three scf: their differences are
+                                   # reported as volume errors (output.text)
     atom_energies: dict            # element -> (eV at ecut, eV at ecut_max), isolated atom
     atom_magnetizations: dict      # element -> total magnetization found by pw.x (Bohr mag.)
 
@@ -142,6 +164,15 @@ class Result:
                 (self.bulk_energies[2] - self.bulk_energies[0]) / sum(self.composition.values()))
 
 
+def restartable(output):
+    """True if pw.x stopped this calculation at max_seconds and a restart can
+    go on from where it is: "Maximum CPU time exceeded", no pw.x error, no
+    "convergence NOT achieved" (that scf would only stagnate again), and
+    for a relax / vc-relax no "bfgs converged" yet. Used by Replay.group."""
+    return (output.time_limit and output.error is None and output.scf_converged
+            and not output.relax_converged)
+
+
 def scaled(structure, factor):
     """The structure with its volume times factor (same shape, same crystal
     coordinates), as a new config.Structure (positions in crystal coordinates)."""
@@ -161,20 +192,27 @@ class Replay:
 
     config: config.Config; log: log.Log; states: slurm.queue() of this beat;
     run: subprocess.run (the tests give a fake cluster).
-    bulk_modulus: GPa, the B of the pressure tolerance (pressure_tol): None at
-    the start, the probe's after the cutoff sweep (sweep), B0 of the fit after
-    each E(V) (walk). Rebuilt at every replay from the same files: no state."""
+    bulk_modulus: GPa, the B of the pressure tolerance (pressure_tol): None
+    until the first fit, then B0 of the fit after each E(V) (walk). Rebuilt
+    at every replay from the same files: no state."""
 
     def __init__(self, config, log, states, run=subprocess.run):
         self.config, self.log, self.states, self.run = config, log, states, run
         self.folder = config.run_folder
         self.bulk_modulus = None
-        self.probe = None                  # GPa, B of the probe (Result.probe_modulus)
 
     @property
     def pressure_tol(self):
-        """kbar: the pressure tolerance equivalent to volume_percent with the
-        current bulk_modulus (convergence.pressure_tolerance). Used by sweep and recheck."""
+        """kbar: the pressure tolerance equivalent to volume_percent with B0 of
+        the last fit (convergence.pressure_tolerance), or infinite, so that only
+        the energy decides: before the first fit (no B yet: the sweeps and the
+        recheck after step 3), and always if the user gives no volume_percent
+        (decision of 2026-12-15: a B guessed before the fit, the old probe, and
+        a small B0, e.g. graphite without van der Waals, made the pressure
+        criterion unstable; the energy alone already converges the pressure
+        within ~0.1 kbar on the real runs). Used by sweep and recheck."""
+        if self.bulk_modulus is None or self.config.volume_tol is None:
+            return float("inf")
         return pressure_tolerance(self.bulk_modulus, self.config.volume_tol)
 
     # ----------------------------------------------------- one group of calculations
@@ -201,7 +239,11 @@ class Replay:
               it is, whatever the spin (pw.x says if it does not accept it);
           nosym = .true.: pw.x uses no symmetry at all, the density of the atom
               is free to take any shape (the box, structure.isolated_atom, has
-              already fewer symmetries than a cube, but still 8; with nosym none).
+              the symmetry of the bulk lattice). Why not the spherical atom: with
+              the approximate functionals an open shell (C 3P) is LOWER in energy
+              with a non-spherical density and integer occupations of its p (or
+              d) orbitals; that symmetry-broken atom is the usual reference of
+              cohesive energies. An s shell (Au 6s1) is spherical anyway.
         Every other setting (qe, smearing, vdW, thresholds) is the crystal's.
         Used by name and _submit."""
         config = replace(self.config, structure=calc.structure)
@@ -227,6 +269,8 @@ class Replay:
         For each calculation, from its files, the log and the queue:
           in the queue                 -> wait (RUNNING written once);
           good .pwo                    -> its output (OK written once);
+          stopped by max_seconds       -> restarted (module docstring, restartable),
+                                          at most max_restarts times per start;
           never submitted, or submitted
           before the last RUN START    -> (re)submitted with the others missing,
                                           at most 1 + max_extra times in all;
@@ -235,6 +279,7 @@ class Replay:
         job array; then Wait."""
         prefix = self.config.prefix
         outputs, missing, waiting = {}, [], False
+        restarts = set()                   # names of the calculations to restart
         for calc in calcs:
             name = self.name(calc)
             folder = self.folder / phase / name
@@ -252,6 +297,15 @@ class Replay:
                 if last != "OK":
                     self.log.write(self.config, phase, name, "OK")
                 outputs[name] = output
+            elif output is not None and restartable(output):
+                done = self.log.restarts(prefix, phase, name, self.log.last_start(prefix))
+                if done >= self.config.max_restarts:
+                    why = f"stopped by max_seconds after {done} restarts (max_restarts)"
+                    if not (last or "").startswith("FAILED"):
+                        self.log.write(self.config, phase, name, f"FAILED {why}")
+                    raise Failed(f"{phase}/{name}: {why}")
+                restarts.add(name)
+                missing.append((calc, name))
             elif submit is None or submit[0] < self.log.last_start(prefix):
                 # submitted again only up to max_extra times (decision of
                 # 2026-12-12; the error handling, later, will retry a few
@@ -268,50 +322,64 @@ class Replay:
                     self.log.write(self.config, phase, name, f"FAILED {why}")
                 raise Failed(f"{phase}/{name}: {why}")
         if missing:
-            self._submit(phase, missing)
+            self._submit(phase, missing, restarts)
             waiting = True
         if waiting:
             raise Wait
         return [outputs[self.name(calc)] for calc in calcs]
 
-    def _submit(self, phase, missing):
+    def parts(self, phase, name):
+        """How many stopped parts of a calculation are kept (<name>.part<k>.pwo):
+        the restarts already made. Used by _submit."""
+        folder = self.folder / phase / name
+        return sum(1 for _ in folder.glob(f"{name}.part*.pwo")) if folder.exists() else 0
+
+    def _submit(self, phase, missing, restarts=()):
         """Write the inputs of the missing calculations and submit them as one
-        job array; SUBMIT <job>_<task> in the log for each. Used by group."""
-        names = []
+        job array; SUBMIT <job>_<task> in the log for each. Used by group.
+        restarts: names of calculations stopped by max_seconds: their output
+        becomes <name>.part<k>.pwo and their input gets restart_mode = 'restart'
+        (log: "SUBMIT <job>_<task> restart <k>"). The others start from scratch:
+        an old output and old parts are removed (a new start, e.g. after a
+        FAILED and a new "XBulk run")."""
+        names, notes = [], []
         for calc, name in missing:
             folder = self.folder / phase / name
             folder.mkdir(parents=True, exist_ok=True)
-            (folder / f"{name}.pwo").unlink(missing_ok=True)     # an old, failed output
+            pwo = folder / f"{name}.pwo"
+            restart = name in restarts
+            if restart:
+                part = self.parts(phase, name) + 1
+                pwo.rename(folder / f"{name}.part{part}.pwo")
+                notes.append(f" restart {part}")
+            else:
+                pwo.unlink(missing_ok=True)                      # an old, failed output
+                for old in folder.glob(f"{name}.part*.pwo"):
+                    old.unlink()
+                notes.append("")
             # pw.x's outdir: created here (pw.x may not create missing parents).
-            # Nothing in it is removed: a resubmission starts from scratch anyway
-            # (restart_mode = 'from_scratch') and overwrites pw.x's files.
+            # Nothing in it is removed: a restart needs its files, and a new
+            # start (restart_mode = 'from_scratch') overwrites them.
             outdir = self.outdir(phase, name)
             outdir.mkdir(parents=True, exist_ok=True)
             text = pw_input(self.calc_config(calc), calc.ecut, calc.kpoints, calc.kind,
-                            outdir=outdir)
+                            outdir=outdir, restart=restart)
             (folder / f"{name}.pwi").write_text(text)
             names.append(name)
         job = slurm.submit(self.folder / slurm.JOB_SCRIPT, self.folder / phase,
                            f"XB_{self.config.prefix}_{phase}", names, run=self.run)
-        for task, name in enumerate(names):
-            self.log.write(self.config, phase, name, f"SUBMIT {job}_{task}")
+        for task, (name, note) in enumerate(zip(names, notes)):
+            self.log.write(self.config, phase, name, f"SUBMIT {job}_{task}{note}")
 
     # ----------------------------------------------------------------- the sweeps
 
-    def sweep(self, phase, parameter, structure, start, fixed, probe=False):
+    def sweep(self, phase, parameter, structure, start, fixed):
         """A convergence sweep of `parameter` ("ecut" or "kpoints") from `start`,
         with the other parameter `fixed`. Returns (chosen value, most converged
         value computed). Points: start + i * step (same step as the input,
         config.CutoffSweep / KpointSweep), first nstep + 1 of them, then one
-        more at a time (convergence.next_step) while none is converged.
-
-        probe (only the first cutoff sweep, walk): two more scf in the same job
-        array, at the structure scaled to V (1 - PROBE) and V (1 + PROBE), at
-        the largest cutoff of the initial sweep (the best one known before any
-        result) and the same grid; convergence.probe_modulus gives B from their
-        pressures, and B sets the pressure tolerance (pressure_tol) of this
-        sweep and of the following ones until the first fit. Decision of
-        2026-12-15: B is measured, not asked to the user."""
+        more at a time (convergence.next_step) while none is converged. The
+        pressure counts only after a fit and with volume_percent (pressure_tol)."""
         config = self.config
         if parameter == "ecut":
             sweep = replace(config.ecutwfc, start=start)
@@ -322,19 +390,8 @@ class Replay:
             calc = lambda i: Calc("scf", fixed, sweep.grid(i), structure)    # noqa: E731
             value = sweep.grid
         n_initial = n = sweep.nstep + 1
-        probes = [Calc("scf", value(sweep.nstep), fixed, scaled(structure, 1 + s * PROBE))
-                  for s in (-1, 1)] if probe else []
         while True:
-            # the probes go after the points: the array's first tasks are the sweep
-            outputs = self.group(phase, [calc(i) for i in range(n)] + probes)
-            if probes:
-                minus, plus = outputs[n:]
-                outputs = outputs[:n]
-                self.probe = self.bulk_modulus = probe_modulus(
-                    minus.volume, minus.pressure, plus.volume, plus.pressure)
-                if not self.bulk_modulus > 0:
-                    raise Failed(f"{phase}: the probe gave B = {self.bulk_modulus:.3g} GPa "
-                                 "(P does not decrease with V): check the probe calculations")
+            outputs = self.group(phase, [calc(i) for i in range(n)])
             energies = [o.energy_per_atom * 1000 for o in outputs]           # meV/atom
             pressures = [o.pressure for o in outputs]
             index = converged_index(energies, pressures, config.energy_tol, self.pressure_tol)
@@ -347,8 +404,9 @@ class Replay:
 
     def recheck(self, phase, structure, ecut, kpoints, ecut_max, kpoints_max):
         """Is the convergence kept at this structure? Computes (E*, K*), (Emax, K*)
-        and (E*, Kmax); returns (cutoff lost, grid lost, their three energies in
-        eV per cell, in that order: the last recheck's are Result.bulk_energies)."""
+        and (E*, Kmax); returns (cutoff lost, grid lost, their three outputs, in
+        that order: the last recheck's give Result.bulk_energies / bulk_pressures).
+        The pressure counts only after a fit and with volume_percent (pressure_tol)."""
         calcs = [Calc("scf", ecut, kpoints, structure),
                  Calc("scf", ecut_max, kpoints, structure),
                  Calc("scf", ecut, kpoints_max, structure)]
@@ -357,29 +415,35 @@ class Replay:
         def lost(a, b):
             return (abs(a.energy_per_atom - b.energy_per_atom) * 1000 > self.config.energy_tol
                     or abs(a.pressure - b.pressure) > self.pressure_tol)
-        energies = (chosen.energy, best_ecut.energy, best_k.energy)
-        return lost(chosen, best_ecut), lost(chosen, best_k), energies
+        return lost(chosen, best_ecut), lost(chosen, best_k), (chosen, best_ecut, best_k)
 
     def reconverge(self, phase, structure, values):
         """After a recheck: (cutoff lost, grid lost) -> new values, swept again at
         this structure from the chosen ones, in the recheck's folder (its points
-        are reused). Returns (values, changed?, the recheck's energies)."""
+        are reused). Returns (values, changed?, the recheck's three outputs)."""
         ecut, kpoints, ecut_max, kpoints_max = values
-        ecut_lost, k_lost, energies = self.recheck(phase, structure, *values)
+        ecut_lost, k_lost, checked = self.recheck(phase, structure, *values)
         if ecut_lost:
             ecut, ecut_max = self.sweep(phase, "ecut", structure, ecut, kpoints)
         if k_lost:
             kpoints, kpoints_max = self.sweep(phase, "kpoints", structure, kpoints, ecut)
-        return (ecut, kpoints, ecut_max, kpoints_max), ecut_lost or k_lost, energies
+        return (ecut, kpoints, ecut_max, kpoints_max), ecut_lost or k_lost, checked
 
-    def isolated_atoms(self, ecut, ecut_max):
-        """Step 6: every element alone in a box (structure.isolated_atom, edge
-        config.Config.atom_box), scf at Gamma only (a molecule-like system has no
-        dispersion: one k-point is exact), at the chosen cutoff and at the most
-        converged one; spin as in calc_config. One job array, folder 6_atoms.
+    def isolated_atoms(self, structure, ecut, ecut_max):
+        """Step 6: every element alone in a box: the bulk cell `structure` (at V0)
+        with its volume times config.Config.atom_volume (structure.isolated_atom;
+        the user's choice of 2026-12-15: the same cell as the bulk, only larger),
+        at the chosen cutoff and at the most converged one, as the crystal.
+        Gamma only (user's decision, 2026-12-15): an atom in a large box has no
+        dispersion, every grid gives the energy of Gamma, so the bulk's grid
+        would only multiply the cost (14x14x14 without symmetry = 2744 k-points);
+        Gamma is also the bulk's k-point density in a box s times larger, n/s,
+        in the limit of a large box. The k-point error is the crystal's alone
+        (Result.cohesive). Spin as in calc_config. One job array, folder 6_atoms.
         Returns ({element: (eV at ecut, eV at ecut_max)}, {element: magnetization})."""
         config = self.config
-        calcs = [Calc("scf", e, (1, 1, 1), isolated_atom(element, config.atom_box), atom=element)
+        calcs = [Calc("scf", e, (1, 1, 1),
+                      isolated_atom(element, structure, config.atom_volume), atom=element)
                  for element in config.elements for e in (ecut, ecut_max)]
         outputs = self.group("6_atoms", calcs)
         # outputs come in the order of calcs: two per element
@@ -450,8 +514,7 @@ class Replay:
 
         # 1-2. convergence sweeps at the input cell
         middle = config.kpoints.grid(config.kpoints.nstep // 2)
-        ecut, ecut_max = self.sweep("1_ecut", "ecut", structure, config.ecutwfc.start, middle,
-                                    probe=True)
+        ecut, ecut_max = self.sweep("1_ecut", "ecut", structure, config.ecutwfc.start, middle)
         kpoints, kpoints_max = self.sweep("2_kpoints", "kpoints", structure,
                                           config.kpoints.start, ecut)
         values = (ecut, kpoints, ecut_max, kpoints_max)
@@ -482,20 +545,21 @@ class Replay:
                 fit = fit_eos(volumes, energies)
             except EosError as error:
                 raise Failed(f"4_eos_p{eos_passes}: {error}") from None
-            # from here on the pressure tolerance uses B0 of the fit (at V0, and
-            # for the shape relaxed in the vc-relax modes): better than the probe's
+            # from here on the pressure counts (pressure_tol), with B0 of the fit,
+            # if the user gives volume_percent: recheck at V0, new sweeps there
             self.bulk_modulus = fit.b0
             at = self.start_at_v0(centre, outputs, fit.v0, point_kind)
             at = self.relaxations(f"5_v0_p{eos_passes}", at_v0, at, *values[:2])
-            values, changed, bulk = self.reconverge(f"5_check_p{eos_passes}", at, values)
+            values, changed, checked = self.reconverge(f"5_check_p{eos_passes}", at, values)
             if not changed:
                 break
         else:
             raise Failed(f"convergence lost at V0 every time ({MAX_PASSES} passes)")
 
-        # 6. isolated atoms at the final values: the cohesive energy. `bulk` is
-        #    the last recheck, which kept the convergence: its values are final
-        atom_energies, moments = self.isolated_atoms(values[0], values[2])
+        # 6. isolated atoms at the final values, in the bulk cell at V0 made
+        #    larger: the cohesive energy. `checked` is the last recheck, which
+        #    kept the convergence: its values are final
+        atom_energies, moments = self.isolated_atoms(at, values[0], values[2])
 
         return Result(
             ecut=values[0], kpoints=tuple(values[1]), ecut_max=values[2],
@@ -503,8 +567,8 @@ class Replay:
             volumes=tuple(volumes), energies=tuple(energies), pressures=tuple(pressures),
             deviation=tuple(pressure_deviation(fit, volumes, pressures).tolist()),
             structure=at, relax_passes=relax_passes, eos_passes=eos_passes,
-            probe_modulus=self.probe,
-            bulk_energies=bulk, atom_energies=atom_energies, atom_magnetizations=moments)
+            bulk_energies=tuple(o.energy for o in checked),
+            bulk_pressures=tuple(o.pressure for o in checked), atom_energies=atom_energies, atom_magnetizations=moments)
 
     def start_at_v0(self, centre, outputs, v0, point_kind):
         """The structure at V0 where the calculations at V0 start: with vc-relax

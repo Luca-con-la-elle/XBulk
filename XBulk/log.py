@@ -15,7 +15,8 @@ One line per event:
 - run events have phase and point "-": "RUN START <yaml>", "DONE <results file>", "FAILED <why>",
   "STOP"; the latest one says whether the run is active (active_runs: the
   daemon's list of runs, daemon.beat);
-- calculation events: "SUBMIT <job>_<task>", "RUNNING", "OK", "FAILED <why>";
+- calculation events: "SUBMIT <job>_<task>" ("SUBMIT <job>_<task> restart <k>" for
+  the k-th restart of a calculation stopped by max_seconds), "RUNNING", "OK", "FAILED <why>";
   the phase is the folder of the calculation (workflow.py), the point its name;
 - "ERROR <why>": a run that cannot be advanced (e.g. its YAML cannot be read),
   written once by the daemon; the run stays active and is tried at every beat;
@@ -128,10 +129,20 @@ class Log:
         return i, job, int(task)
 
     def submissions(self, prefix, phase, point):
-        """How many times a calculation has been submitted (SUBMIT lines).
+        """How many times a calculation has been submitted from scratch (SUBMIT
+        lines, the restarts excluded: they have their own limit, max_restarts).
         Used by workflow.Replay.group: at most 1 + max_extra."""
         return sum(1 for p, ph, pt, event in self.entries
-                   if p == prefix and ph == phase and pt == point and event.startswith("SUBMIT "))
+                   if p == prefix and ph == phase and pt == point
+                   and event.startswith("SUBMIT ") and " restart " not in event)
+
+    def restarts(self, prefix, phase, point, since=-1):
+        """How many restarts of a calculation were submitted after the entry
+        `since` (Log.last_start: the current start of the run). Used by
+        workflow.Replay.group: at most max_restarts per start."""
+        return sum(1 for i, (p, ph, pt, event) in enumerate(self.entries)
+                   if i > since and p == prefix and ph == phase and pt == point
+                   and event.startswith("SUBMIT ") and " restart " in event)
 
     def active_runs(self):
         """{prefix: yaml path} of the runs whose last run event is RUN START."""

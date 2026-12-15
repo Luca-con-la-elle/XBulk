@@ -57,7 +57,7 @@ def test_status(make_config, cluster, capsys):
     main(["status", str(config.source), "-n", "2"], run=cluster)
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 2 and all(" | Au | " in line for line in lines)
-    assert lines[-1].endswith("SUBMIT 1000_5")          # 4 cutoffs + 2 probes
+    assert lines[-1].endswith("SUBMIT 1000_3")          # 4 cutoffs
 
 
 def test_daemon_commands(capsys):

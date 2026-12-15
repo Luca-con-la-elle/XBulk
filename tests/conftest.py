@@ -13,6 +13,10 @@ cutoff, the grid and the volume: it decides where the sweeps converge.
 An isolated atom of step 6 (its prefix has "_atom_") gets the energy
 Model.e_atom plus the same offset, zero pressure, and the magnetization of
 its input (tot_magnetization, or 0.4 if only starting_magnetization is set).
+A calculation stopped by max_seconds (kind "timeout", any kind of calculation):
+only "Maximum CPU time exceeded" and "JOB DONE.", as pw.x at max_seconds before
+the end of its first scf; kind "stagnating": the same, plus "convergence NOT
+achieved" (an scf that did not converge before the time ran out).
 """
 
 import re
@@ -39,8 +43,9 @@ RUN_YAML = {
     "pseudo_dir": ".", "pseudos": {"Au": "Au.upf"}, "dual": 4, "spin": "none", "mode": "scf",
     "convergence": {"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
                     "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3},
-                    "volume_percent": 0.03},    # x B of the probe (~166 GPa): ~0.5 kbar
-    "isolated_atoms": {"starting_magnetization": {"Au": 0.5}},     # moment free
+                    "volume_percent": 0.03},    # x B0 of the fit (~166 GPa): ~0.5 kbar, at V0
+    # moment free; box = the fcc cell (17 A^3) x 100 (det > 100 A^3: split_offset)
+    "isolated_atoms": {"starting_magnetization": {"Au": 0.5}, "volume_factor": 100},
     "eos": {"n_points": 7, "volume_range": 0.06},
     "cluster": "#!/bin/bash\n#SBATCH --time=02:00:00\npw.x -in $XBULK_NAME.pwi > $XBULK_NAME.pwo\n",
     "run_dir": "runs",
@@ -114,9 +119,16 @@ def read_input(path):
 def fake_output(model, inp, reference, kind="ok"):
     """Text of a pw.x output for the input inp, following model.
     reference: the starting cell (its orientation and shape, for a vc-relax).
-    kind: "ok", or "error" (a pw.x error, tests/data/input_error.pwo)."""
+    kind: "ok", "error" (a pw.x error, tests/data/input_error.pwo), "timeout"
+    or "stagnating" (stopped by max_seconds, module docstring)."""
     if kind == "error":
         return (DATA / "input_error.pwo").read_text()
+    if kind in ("timeout", "stagnating"):
+        lines = [f"     number of atoms/cell      =            {len(inp['atoms'])}",
+                 "     Maximum CPU time exceeded", "   JOB DONE."]
+        if kind == "stagnating":
+            lines.insert(1, "     convergence NOT achieved after 150 iterations: stopping")
+        return "\n".join(lines) + "\n"
     if "_atom_" in inp["prefix"]:                       # an isolated atom (step 6)
         offset = model.offset(inp["ecutwfc"], inp["kpoints"], abs(np.linalg.det(inp["cell"])))
         lines = ["     number of atoms/cell      =            1",
@@ -211,8 +223,9 @@ class FakeCluster:
         return _answer(f"{job}\n")
 
     def finish(self, model, reference, kind=lambda folder: "ok"):
-        """Run every task in the queue: kind(folder) -> "ok" | "error" | "lost"
-        (no output at all, as a node that died)."""
+        """Run every task in the queue: kind(folder) -> "ok" | "error" |
+        "timeout" | "stagnating" (fake_output) | "lost" (no output at all, as a
+        node that died)."""
         for key in list(self.queue):
             folder = self.tasks[key]
             what = kind(folder)

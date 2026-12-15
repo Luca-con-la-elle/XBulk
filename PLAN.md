@@ -47,12 +47,23 @@ responsibility of the input to the user.
 - **Failures** stop the run (`FAILED` in the log). `XBulk run` restarts it: good calculations
   kept, failed ones submitted again, each calculation at most 1 + `max_extra` times in all.
   The handling of errors (automatic retries, a few, then stop) is a later phase.
+- **Restarts after max_seconds** (2026-12-15, as XSurf and the user's `scripts/true_restart.sh`):
+  a calculation stopped by pw.x at `max_seconds` (`workflow.restartable`: "Maximum CPU time
+  exceeded", no pw.x error, every scf converged so far, no "bfgs converged") is submitted
+  again with the same input and `restart_mode = 'restart'`, same name and outdir; its stopped
+  output kept as `<name>.part<k>.pwo`; log `SUBMIT <job>_<task> restart <k>`; at most
+  `max_restarts` (default 20) per `XBulk run` (`log.Log.restarts`), not counted in `max_extra`;
+  after a FAILED for too many restarts, `XBulk run` goes on restarting. Every kind (scf too).
+  A stop with "convergence NOT achieved" in the output is not restarted. NOTE: an scf that
+  stagnates and is cut by max_seconds in the middle (`prove_XBulk/Au_fcc_vdw_v2`, isolated Au
+  atom at 160 Ry: 181 iterations at ~5e-7 Ry) does not print it, so it IS restarted; it ends
+  at electron_maxstep, if pw.x keeps the iteration count across a restart (to check on the cluster).
 
 ## 2. The sequence (`workflow.py`)
 
 | step | folder | calculations |
 |---|---|---|
-| 1 | `1_ecut` | cutoff sweep, scf at the input cell, middle grid of the k-point sweep; probe of B |
+| 1 | `1_ecut` | cutoff sweep, scf at the input cell, middle grid of the k-point sweep |
 | 2 | `2_kpoints` | k-point sweep, scf at the chosen cutoff |
 | 3 | `3_relax_pN`, `3_check_pN` | the mode's calculations after the sweeps, one after the other; recheck |
 | 4 | `4_eos_pN` | E(V): the centre cell scaled isotropically, `n_points` volumes in ±`volume_range` |
@@ -84,33 +95,33 @@ responsibility of the input to the user.
 
 ### Convergence rule (`convergence.py`)
 A point is converged if at least **3 later points** have been computed and the point and *all*
-later ones agree: spread of the energy per atom < `energy_meV_atom`, spread of the pressure <
-the pressure tolerance (`workflow.Replay.pressure_tol`, below). The first converged point is chosen. Otherwise one point is added with the same
+later ones agree: spread of the energy per atom < `energy_meV_atom` and, only at V₀ and only with
+`volume_percent`, spread of the pressure < the pressure tolerance (`workflow.Replay.pressure_tol`,
+below; otherwise it is infinite). The first converged point is chosen. Otherwise one point is added with the same
 step, at most `max_extra`. Why not neighbours: in the Au data (`Au_Interface/step_2`) the pressure
 changes by 0.05 kbar from k = 16 to 18 but is still 0.59 kbar away from k = 32 (tests/test_convergence.py).
 
-### Pressure tolerance from the volume (decision of 2026-12-15)
+### Pressure: energy-only sweeps, optional criterion at V₀ (decisions of 2026-12-15)
 An absolute tolerance on P means different things for different materials. From B = −V dP/dV,
 a pressure error moves the volume by ΔV/V = −ΔP/B, so |ΔV/V| < τ ⇔ |ΔP| < B τ
-(`convergence.pressure_tolerance`). In the YAML only `volume_percent` (default 0.1 %);
-ΔP_tol [kbar] = 10 · B [GPa] · τ = B · `volume_percent` / 10. Au: 165 GPa → 1.65 kbar (k = 16
-instead of 20 with the old 0.5 kbar, Δa ≈ 0.00025 Å, `prove_XBulk/Au_fcc_smoke_long_vdw`);
-B = 10 GPa → 0.1 kbar. `pressure_kbar` was removed.
+(`convergence.pressure_tolerance`): ΔP_tol [kbar] = 10 · B [GPa] · τ = B · `volume_percent` / 10.
+Au: 165 GPa, 0.1 % → 1.65 kbar. `pressure_kbar` was removed. B is never asked to the user.
 
-**B is measured, never asked** (the user's decision, 2026-12-15: an estimate of B given to judge
-the convergence is not good practice; in the user's original method B came from E(V) fits at
-each cutoff). The probe (`workflow.Replay.sweep` with probe, `convergence.probe_modulus`): two
-scf at the input cell scaled to V(1 ∓ `convergence.PROBE`), PROBE = 1 %, at the largest cutoff of
-the initial sweep and the middle grid, in the same array as the cutoff sweep (no extra wait);
-B = −V (P₊ − P₋)/(V₊ − V₋), central difference, error O(PROBE²); the Pulay stress, almost the
-same at the two volumes, cancels. Equivalent, to first order, to converging V₀ ≈ V(1 + P/B)
-directly, at +2 scf instead of an E(V) per point (the alternative, 3 volumes per point, ~3× the
-cost, was not chosen). B of the probe is used by the sweeps and by the recheck after step 3;
-after each fit `Replay.bulk_modulus` = B₀ (recheck at V₀, new sweeps there, the fit's pressure
-check). Limits: the probe is at the input cell (B(V) ≈ B₀ + B₀′P, a few % off if the cell is far
-from V₀) and at fixed shape (B ≥ B_relaxed for non-cubic crystals: a slightly looser tolerance
-until the fit). Literature: SSSP (Prandini et al. 2018) converts the residual pressure into a
-volume error in the same way.
+First version (same day): B measured by a "probe" (2 scf at V(1 ∓ 1 %) in the cutoff array),
+then B₀ of the fit; the pressure was part of every sweep. **Revised** (user's decision, after the
+v2 runs): `prove_XBulk/graphite_novdw_v2` failed in `5_check_p1` because B₀ = 1.97 GPa (graphite
+without vdW) gives 0.02 kbar, the size of the numerical noise of P (pw.x's 2 decimals; 0.01-0.08
+kbar between neighbouring cutoffs): no point could converge (tests/test_convergence.py). Now:
+- the sweeps before the fit (steps 1-2, the recheck after step 3 and its sweeps) use the
+  **energy alone** (`Replay.pressure_tol` = ∞ while `Replay.bulk_modulus` is None); the probe
+  is gone. On the real runs the energy alone already brings P within ~0.1 kbar (Au fcc 100 Ry,
+  graphite 90 Ry, Au hex 80 Ry; k: Au 16, 0.74 kbar = 0.045 % of V);
+- after each fit B₀ is known; the pressure counts at V₀ (recheck, sweeps redone there) **only if
+  the user gives `volume_percent`** (optional, default none);
+- the results file always gives the pressure differences of the recheck at V₀ (cutoff, k) and
+  the largest |P_pw − P_fit| as volume errors ΔP/B₀ (`output.text`), judged only with
+  `volume_percent`. Literature: SSSP (Prandini et al. 2018) converts the residual pressure into a
+  volume error in the same way.
 
 ### Recheck (`workflow.Replay.recheck`, `reconverge`)
 After step 3 and at V₀: scf at (E*, K*), (Emax, K*), (E*, Kmax) at the new geometry, with E*, K*
@@ -128,11 +139,20 @@ vc-relax far from the input cell) is exactly what the recheck catches.
 E_coh = (E_bulk − Σᵢ nᵢ E_atom,i)/N, eV/atom, negative for a bound crystal (the user's sign).
 - E_bulk: the scf (E*, K*) of the last recheck at V₀ (the user's choice, not E₀ of the fit: the
   same kind of calculation and the same basis as the atoms; E₀ of the fit is shown next to it).
-- Atoms: step 6, after the walk, folder `6_atoms`, one array; each element alone in an orthorhombic
-  box `box_angstrom` × (1, 1.03, 1.06) (`structure.isolated_atom`: three different edges, 8
-  symmetries instead of 48) and `nosym = .true.` (none at all: an open shell takes its own shape;
-  the user's wish to lose every symmetry, 2026-12-15), Γ only, same pseudopotential, dual, `qe`.
-  Names `<prefix>_atom_<El>_ecut_..._k_1_1_1`.
+- Atoms: step 6, after the walk, folder `6_atoms`, one array; each element alone in the cell of
+  the crystal at V₀ with its volume × `isolated_atoms.volume_factor` (REQUIRED; user's decision,
+  2026-12-15, replacing an orthorhombic box `box_angstrom`; `structure.isolated_atom`): same
+  cutoffs as the crystal, same shape; the images form the bulk lattice (fcc: the densest
+  packing, the largest distance for a given volume; an elongated cell wastes volume: graphite
+  ×100 → 11.4 Å). The results file gives the shortest distance to an image
+  (`structure.image_distance`). `nosym = .true.`: an open shell (C ³P) is lower in energy with a
+  non-spherical density and integer occupations (approximate functionals), the usual reference
+  of cohesive energies; Au 6s¹ is spherical anyway. Γ only (user's decision, 2026-12-15, instead
+  of the bulk grid): no dispersion in a large box, every grid gives the energy of Γ; the bulk
+  grid without symmetry would be 2744 k-points for 14×14×14; Γ is also the bulk's k density
+  n/s in a box s times larger. Same pseudopotential, dual, `qe`, thresholds (conv_thr 1e-8),
+  mixing (local-TF kept, user's decision: it is meant for inhomogeneous systems).
+  Names `<prefix>_atom_<El>_ecut_<e>_<scaled cell>_k_1_1_1`.
 - Spin (`workflow.Replay.calc_config`, user's decision of 2026-12-15: as for the crystal, the
   guess is the user's): always polarized, nspin = 2 (spin none / collinear) or noncollinear +
   spin-orbit as the crystal; `isolated_atoms.starting_magnetization` REQUIRED per element, written
@@ -141,7 +161,7 @@ E_coh = (E_bulk − Σᵢ nᵢ E_atom,i)/N, eV/atom, negative for a bound crysta
   used for the atoms. The results file shows the moment pw.x found (`parser.PwOutput.magnetization`).
 - Errors, free from the recheck: cutoff = E_coh with crystal and atoms at Emax − E_coh; k = (E_bulk(E*, Kmax)
   − E_bulk(E*, K*))/N (the atom has no k error).
-- Not converged: the box (the user changes `box_angstrom`; same prefix → only the atoms run again).
+- Not converged: the box (the user changes `volume_factor`; same prefix → only the atoms run again).
   The smearing is the crystal's (one smearing throughout, decision of 2026-12-15); with a fixed
   moment the occupations of a free atom are those of its two spin channels.
 
@@ -216,8 +236,18 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
 
 ### Additions of 2026-12-15 (written, awaiting the user's commit)
 
-- **Pressure tolerance relative to the volume** (section 2): `volume_percent` (0.1 %), B
-  measured by the probe then B₀ of the fit, `pressure_kbar` removed.
+- **Pressure tolerance relative to the volume** (section 2): `volume_percent`, B₀ of the fit;
+  revised the same day: sweeps on the energy alone, probe removed, `volume_percent` optional
+  (pressure criterion only at V₀).
+- **conv_thr default 1e-8** (was 1e-10, user's decision, 2026-12-15): the energy error is
+  quadratic in the density error, ~4 orders below 1 meV/atom; the same everywhere.
+- **Isolated atom in the bulk cell at V₀ × `volume_factor`**, Γ, nosym (section 2).
+- **Restarts after max_seconds** (section 1).
+- Failures of the v2 runs (2026-12-15): Au atom at 160 Ry (noncollinear, SCF stagnating at
+  ~5e-7 Ry, moment 1.00 → 0.05, cut by max_seconds), C atom at 120 Ry (stagnating at ~1e-9
+  against conv_thr 1e-10, 200 iterations), graphite_novdw_v2 (pressure tolerance, above).
+  To check with a real pw.x: the atoms with conv_thr 1e-8 in the new box; whether
+  electron_maxstep counts the iterations across an scf restart.
 - **Cohesive energy** (section 2): step 6 `6_atoms`, section `isolated_atoms` required.
 - **Repeated vc-relax `all`** (section 2): real case `prove_XBulk/graphite_novdw`, the vc-relax
   ended at P = 0.15 kbar in the BFGS and 2.54 kbar in the final scf (σ_zz = 5.6 kbar, c +14 %);

@@ -8,11 +8,13 @@ before "DONE" in the log). Plain text, for a person to read:
      (the result of the calculations at V0; for mode scf the input cell scaled);
   3. the cohesive energy (workflow.Result.cohesive) with its cutoff and k-point
      errors, and the isolated atoms (energies, magnetization found by pw.x);
-  4. the errors of the fit compared with the convergence tolerances: rms of
-     the energies (meV/atom) with energy_meV_atom, largest difference between
-     pw.x's pressure and the fit's with the pressure tolerance at B0
-     (convergence.pressure_tolerance), also as a volume error; B of the probe
-     against B0. Only reported: what to do with it is the user's choice;
+  4. the errors compared with the convergence tolerances: rms of the E(V)
+     energies (meV/atom) with energy_meV_atom; as volume errors dV/V = dP/B0
+     (convergence.pressure_tolerance), the largest difference between pw.x's
+     pressure and the fit's, and the pressure differences of the last recheck
+     at V0 (cutoff, k-points), compared with volume_percent only if the user
+     gives it (otherwise the pressure is only reported, decision of 2026-12-15).
+     What to do with them is the user's choice;
   5. the E(V) points;
   6. every convergence parameter: cutoff, ecutrho and dual (with what the
      pseudopotential files suggest: upf_note), grid and its spacings, the most
@@ -28,7 +30,7 @@ import time
 from .config import ANGLES
 from .convergence import pressure_tolerance
 from .kpoints import spacings
-from .structure import build_atoms, isolated_atom
+from .structure import build_atoms, image_distance, isolated_atom
 
 # Usual ecutrho / ecutwfc per kind of pseudopotential (UPF pseudo_type).
 USUAL_DUAL = {"NC": "4", "SL": "4", "US": "8-12", "PAW": "8-12"}
@@ -71,6 +73,16 @@ def upf_note(path):
 def _check(value, tolerance):
     """"within" or "ABOVE" a tolerance."""
     return "within" if abs(value) <= tolerance else "ABOVE"
+
+
+def _volume_error(dp, b0, volume_tol):
+    """A pressure difference dp (kbar) as a volume error dV/V = dP/B0 in %
+    (B0 in GPa, 1 GPa = 10 kbar; convergence.pressure_tolerance), with its
+    judgement against volume_tol (%) if the user gives it. Used by text."""
+    percent = abs(dp) / (10 * b0) * 100
+    note = "" if volume_tol is None else \
+        f"   tolerance {volume_tol:g} %   {_check(percent, volume_tol)}"
+    return f"{abs(dp):8.4f} kbar = {percent:.3f} % of V0{note}"
 
 
 def text(config, result):
@@ -117,11 +129,12 @@ def text(config, result):
     add(f"  k-point error: {k_error * 1000:+.2f} meV/atom   (crystal at {k_max})")
     add(f"  with E0 of the fit instead of the scf: "
         f"{result.cohesive_energy(fit.e0):.4f} eV/atom")
-    box = "x".join(f"{v:g}" for v in isolated_atom(config.elements[0],
-                                                     config.atom_box).parameters.values())
+    box = build_atoms(isolated_atom(config.elements[0], structure, config.atom_volume)).cell
     spin = "noncollinear" if config.spin == "noncollinear" else "nspin = 2"
-    add(f"isolated atoms: box {box} A, Gamma only, nosym, {spin}"
-        " (the box is NOT converged: try a larger box_angstrom to check)")
+    add(f"isolated atoms: the cell at V0 x {config.atom_volume:g} in volume "
+        f"({box.volume:.1f} A^3), shortest distance to an image "
+        f"{image_distance(box.array):.2f} A; Gamma only, nosym, {spin}")
+    add("  (the box is NOT converged: try a larger isolated_atoms.volume_factor to check)")
     for element in config.elements:
         e_chosen, e_max = result.atom_energies[element]
         moment = result.atom_magnetizations[element]
@@ -134,15 +147,20 @@ def text(config, result):
 
     rms = fit.rms / n
     deviation = max(abs(d) for d in result.deviation)
-    tolerance = pressure_tolerance(fit.b0, config.volume_tol)          # kbar, at B0
-    add("\n== Errors of the fit vs the convergence tolerances ==")
+    chosen, best_ecut, best_k = result.bulk_pressures
+    add("\n== Errors vs the convergence tolerances ==")
     add(f"rms of E - E_fit:        {rms:8.4f} meV/atom   tolerance {config.energy_tol:g}"
         f"   {_check(rms, config.energy_tol)}")
-    add(f"largest |P_pw - P_fit|:  {deviation:8.4f} kbar       tolerance "
-        f"{tolerance:.3g}   {_check(deviation, tolerance)}")
-    # dV/V = dP / B (convergence.pressure_tolerance), with B0 of the fit: 1 GPa = 10 kbar
-    add(f"  as a volume error with B0 of the fit: {deviation / (10 * fit.b0) * 100:.3f} %"
-        f"   (tolerance {config.volume_tol:g} %)")
+    add(f"pressure differences as volume errors, dV/V = dP / B0 (B0 = {fit.b0:.2f} GPa)"
+        + ("" if config.volume_tol is not None else
+           ": only reported (no volume_percent in the input)"))
+    grids = f"{' '.join(map(str, result.kpoints))} vs {' '.join(map(str, result.kpoints_max))}"
+    rows = [("largest |P_pw - P_fit|:", deviation),
+            (f"recheck at V0, cutoff {result.ecut:g} vs {result.ecut_max:g} Ry:", best_ecut - chosen),
+            (f"recheck at V0, k {grids}:", best_k - chosen)]
+    width = max(len(label) for label, _ in rows)
+    for label, dp in rows:                         # aligned labels
+        add(f"  {label:<{width}s} {_volume_error(dp, fit.b0, config.volume_tol)}")
 
     add("\n== E(V) points ==")
     add(f"{'V (A^3/cell)':>14s} {'E (eV/cell)':>16s} {'P (kbar)':>10s} {'P - P_fit':>10s}")
@@ -161,12 +179,13 @@ def text(config, result):
     add("  spacings at V0: " + ", ".join(f"{s:.4f}" for s in
                                          spacings(atoms.cell.array, result.kpoints))
         + " 1/A")
-    add(f"tolerances: {config.energy_tol:g} meV/atom, {config.volume_tol:g} % of V0;"
+    add(f"tolerances: {config.energy_tol:g} meV/atom (every sweep and recheck);"
         f"  max_extra = {config.max_extra}")
-    add(f"  pressure tolerance = B x {config.volume_tol:g} %:")
-    add(f"    {pressure_tolerance(result.probe_modulus, config.volume_tol):.3g} kbar with B of"
-        f" the probe = {result.probe_modulus:.1f} GPa (sweeps, recheck before the fit)")
-    add(f"    {tolerance:.3g} kbar with B0 of the fit = {fit.b0:.1f} GPa (at V0)")
+    if config.volume_tol is None:
+        add("  pressure: not a criterion (no volume_percent): only reported above")
+    else:
+        add(f"  pressure, at V0 only (recheck and sweeps there): {config.volume_tol:g} % of V0"
+            f" = {pressure_tolerance(fit.b0, config.volume_tol):.3g} kbar with B0 of the fit")
     add("pw.x thresholds: " + "; ".join(
         f"{group}: " + ", ".join(f"{k} = {v:g}" for k, v in values.items())
         for group, values in config.thresholds.items()))

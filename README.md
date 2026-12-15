@@ -52,10 +52,11 @@ Every entry of [input_template.yaml](input_template.yaml) is explained in the fi
 | `dual` | ecutrho / ecutwfc: usually 4 (norm-conserving), 8–12 (ultrasoft, PAW). The results file reminds you what the UPF files suggest |
 | `spin` | `none`, `collinear`, `noncollinear` (with spin-orbit); `starting_magnetization` if needed |
 | `mode` | what is computed, see below |
-| `convergence` | the two sweeps (start, step, nstep), tolerances (`energy_meV_atom`, `volume_percent`), `max_extra` |
+| `convergence` | the two sweeps (start, step, nstep), tolerances (`energy_meV_atom`; optional `volume_percent`), `max_extra` |
 | `eos` | number of volumes and their range around the centre |
-| `isolated_atoms` | for the cohesive energy: `starting_magnetization` of each free atom (your guess), optionally `tot_magnetization` to fix its moment; `box_angstrom` (default 15) |
+| `isolated_atoms` | for the cohesive energy: `starting_magnetization` of each free atom (your guess), optionally `tot_magnetization` to fix its moment; `volume_factor`: the box is the cell at V₀ with its volume times this |
 | `thresholds`, `qe` | pw.x settings: already written at XBulk's defaults; change what you need |
+| `max_restarts` | restarts of a calculation stopped by `max_seconds` (default 20), see section 3 |
 | `cluster` | your job script, see section 3 |
 
 Filled examples: [examples/Au_fcc.yaml](examples/Au_fcc.yaml) (mode scf) and
@@ -80,25 +81,29 @@ Filled examples: [examples/Au_fcc.yaml](examples/Au_fcc.yaml) (mode scf) and
 ### The convergence, in short
 
 - A point of a sweep is converged when at least 3 later points have been computed and the
-  point and all later ones agree within `energy_meV_atom` and the pressure tolerance. The
-  first converged point is chosen. Until there is one, points are added with the same step,
-  at most `max_extra`.
-- The pressure tolerance is a tolerance on the volume: a pressure error dP moves V₀ by
-  dV/V = dP / B, so the tolerance is B × `volume_percent` (default 0.1 %): 1.65 kbar for Au
-  (165 GPa), 0.1 kbar for a crystal with B = 10 GPa. The same meaning for every material,
-  where a fixed tolerance in kbar would be too strict for hard crystals and too loose for soft
-  ones. B is measured, not given: with the cutoff sweep, two more scf at 99 % and 101 % of the
-  volume (largest cutoff, middle grid) give B = −V dP/dV (the probe); after the E(V), B₀ of
-  the fit replaces it.
+  point and all later ones agree within `energy_meV_atom`. The first converged point is
+  chosen. Until there is one, points are added with the same step, at most `max_extra`.
+- The pressure: a pressure error dP moves V₀ by dV/V = dP / B₀, so a tolerance on the volume
+  is a tolerance on the pressure, B₀ × `volume_percent`: 1.65 kbar for Au (165 GPa) with
+  0.1 %, 0.02 kbar for graphite without van der Waals (B₀ ≈ 2 GPa), below the numerical
+  noise of the pressure. So the pressure is **optional**: B₀ is known only after the fit of
+  the E(V), and only if you give `volume_percent` it becomes a criterion, at V₀ (the recheck
+  there and the sweeps done again there). Without it, the results file still gives the
+  pressure differences of the recheck at V₀ as volume errors. The sweeps before the fit use
+  the energy alone, which on the real runs already brings the pressure within ~0.1 kbar.
 - After every relax / vc-relax and at V₀, the chosen cutoff and grid are compared again,
   at the new geometry, with the most converged ones computed. If they no longer agree, the
   sweep is done again there, and the relax (or the E(V)) is repeated with the new value.
 
 ### The cohesive energy
 
-At the end, every element is computed alone in a box (orthorhombic, edges `box_angstrom`,
-×1.03, ×1.06; `nosym`: no symmetry imposed; Γ only; same pseudopotential, dual and `qe`
-settings as the crystal), at the chosen cutoff and at the most converged one:
+At the end, every element is computed alone in a box: the cell of the crystal at V₀ with its
+volume times `isolated_atoms.volume_factor` (same shape; the distance to the images grows
+as its cube root: Au fcc × 125 → 14.4 Å; an elongated cell wastes volume along its long
+axis), `nosym` (no symmetry imposed: an open shell such as C 2p² takes a non-spherical shape,
+lower in energy, the usual reference), Γ only (an atom in a large box has no dispersion),
+same pseudopotential, dual and `qe` settings as the crystal, at the chosen cutoff and at the
+most converged one:
 
 E_coh = (E_bulk − Σᵢ nᵢ E_atom,i) / N   (eV/atom, negative for a bound crystal)
 
@@ -106,8 +111,9 @@ with E_bulk the scf of the crystal at V₀. The atom is always spin-polarized (n
 noncollinear with spin-orbit like the crystal) and starts from your
 `isolated_atoms.starting_magnetization`: pw.x finds its moment, unless you fix it with
 `isolated_atoms.tot_magnetization`. The results file gives the errors from the cutoff and
-from the k-points, and the moment pw.x found. The box is not converged:
-change `box_angstrom` and run again with the same prefix (only the atoms are recomputed).
+from the k-points, the moment pw.x found and the shortest distance to an image. The box is
+not converged: change `volume_factor` and run again with the same prefix (only the atoms are
+recomputed).
 
 ## 3. The job script (`cluster`)
 
@@ -134,6 +140,13 @@ cluster: |
   choose the calculation of the task and enter its folder.
 - `#SBATCH --time` also sets pw.x's `max_seconds` (90 % of the time), so that pw.x stops
   cleanly before SLURM kills it.
+- **Restarts**: a calculation that pw.x stops at `max_seconds` is submitted again by XBulk
+  with the same input and `restart_mode = 'restart'` (pw.x goes on from the files in its
+  outdir), up to `max_restarts` times (default 20) per `XBulk run`; the log says
+  `SUBMIT <job>_<task> restart <k>`, and each stopped output is kept as
+  `<name>.part<k>.pwo`. So keep jobs short (they wait less in the queue): a long vc-relax is
+  simply done in pieces. An output with "convergence NOT achieved" is NOT restarted (it
+  would stagnate again): the run stops and you change mixing or `conv_thr`.
 - The script is written to `<run folder>/job.sh`: look at it if a job does not start.
 
 ## 4. Run
@@ -172,7 +185,10 @@ A calculation that ends without a good output (pw.x error, not converged, killed
 output) stops the run: the log says which one and why (`FAILED ...`). Look at its `.pwo`
 and at `slurm-<job>_<task>.out` in its phase folder, fix what is needed (input, job script),
 then `XBulk run Si.yaml` again: the good calculations are kept, the failed ones are
-submitted again. A calculation is submitted at most 1 + `max_extra` times in all.
+submitted again. A calculation is submitted at most 1 + `max_extra` times in all (the
+restarts after `max_seconds` do not count). A calculation that FAILED after `max_restarts`
+restarts goes on from where it is at the next `XBulk run` (give more `--time` or a larger
+`max_restarts`).
 
 ## 5. What you get
 
@@ -180,11 +196,11 @@ Only these things besides the folders of the calculations:
 
 - **the results**: `<run_dir>/<prefix>/<prefix>_results.txt` — V₀, E₀, B₀, B₀′ with their
   errors; lattice parameters, primitive vectors and atoms at V₀; the cohesive energy with its
-  cutoff and k-point errors, the isolated atoms; the errors of the fit
-  compared with your tolerances (rms of the energies, largest difference between the
-  pressure of pw.x and the one of the fit, also as a volume error: "ABOVE" means the E(V)
-  points or the centre deserve a look); B of the probe and B₀ of the fit with the
-  pressure tolerances they gave; the E(V) points; cutoff, ecutrho, dual with what the UPF files suggest,
+  cutoff and k-point errors, the isolated atoms and their box; the errors compared with your
+  tolerances (rms of the energies of the fit; as volume errors dV/V = dP/B₀, the largest
+  difference between the pressure of pw.x and the one of the fit and the pressure
+  differences of the recheck at V₀, judged only if you give `volume_percent`: "ABOVE"
+  means the E(V) points or the centre deserve a look); the E(V) points; cutoff, ecutrho, dual with what the UPF files suggest,
   grid and its spacings, tolerances, pw.x thresholds, passes.
 - **the log**: `~/.xbulk/xbulk.log`, one file for all runs, one line per event:
 

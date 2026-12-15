@@ -35,22 +35,41 @@ def test_results_file(make_config, cluster):
                      f"ecutwfc  = {result.ecut:g} Ry", "ecutrho  = 200 Ry   (dual = 4",
                      "note: Au.upf: ?; no suggested cutoffs",       # the fake file says nothing
                      "k-points = 4 4 4, no shift", "spacings at V0:",
-                     "scf: conv_thr = 1e-10", "vc_relax: press_conv_thr = 0.5",
+                     "scf: conv_thr = 1e-08", "vc_relax: press_conv_thr = 0.5",
                      "passes: relax 0, E(V) 1", "qe settings: system: degauss = 0.01",
                      "== Cohesive energy ==", f"= {result.cohesive[0]:.4f} eV/atom",
-                     "box 15x15.45x15.9 A, Gamma only, nosym, nspin = 2",
+                     "the cell at V0 x 100 in volume", "Gamma only, nosym, nspin = 2",
                      "magnetization 0.40 Bohr mag (from your starting_magnetization 0.5)",
-                     "tolerances: 1 meV/atom, 0.03 % of V0;",
-                     f"kbar with B of the probe = {result.probe_modulus:.1f} GPa",
-                     f"kbar with B0 of the fit = {result.fit.b0:.1f} GPa",
-                     "as a volume error with B0 of the fit:"):
+                     "tolerances: 1 meV/atom (every sweep and recheck)",
+                     "pressure, at V0 only (recheck and sweeps there): 0.03 % of V0",
+                     f"kbar with B0 of the fit", "recheck at V0, cutoff 50 vs 80 Ry:",
+                     "recheck at V0, k 4 4 4 vs 10 10 10:", "tolerance 0.03 %   within"):
         assert expected in text, expected
+    # the box of the atom: the fcc cell at V0 x 100, nearest images at
+    # a / sqrt(2) x 100^(1/3), a from the file
+    a = float(text.split("bravais fcc: a = ")[1].split()[0])
+    distance = float(text.split("shortest distance to an image ")[1].split()[0])
+    assert distance == pytest.approx(a / 2 ** 0.5 * 100 ** (1 / 3), abs=0.01)
     # one line per E(V) point
     assert sum(1 for line in text.splitlines()
                if line.strip() and line.split()[0].replace(".", "").isdigit()) >= 7
     # the a of the file is the one of V0: a^3 / 4 = V0 (fcc, one atom)
     a = float(text.split("bravais fcc: a = ")[1].split()[0])
     assert a ** 3 / 4 == pytest.approx(result.fit.v0, rel=1e-4)
+
+
+def test_pressure_only_reported_without_volume_percent(make_config, cluster):
+    """No volume_percent: the pressure differences are given as volume errors,
+    without a judgement, and the tolerances say that the pressure is no criterion."""
+    from conftest import RUN_YAML
+    convergence = {k: v for k, v in RUN_YAML["convergence"].items() if k != "volume_percent"}
+    config = make_config(convergence=convergence)
+    status, _, _ = run_to_end(config, cluster, Model(v0=17.0))
+    assert status == "done"
+    text = results_path(config).read_text()
+    assert "only reported (no volume_percent in the input)" in text
+    assert "pressure: not a criterion (no volume_percent)" in text
+    assert "tolerance" not in text.split("recheck at V0, cutoff")[1].splitlines()[0]
 
 
 def test_upf_note_from_text(tmp_path):

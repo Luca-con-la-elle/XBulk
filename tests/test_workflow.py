@@ -53,8 +53,10 @@ def test_scf_run(make_config, cluster):
     # 3.2 kbar, the signal the results file compares with the pressure tolerance
     assert max(abs(d) for d in result.deviation) == pytest.approx(3.2, abs=0.1)
     assert list(phases(config)) == ["1_ecut", "2_kpoints", "4_eos_p1", "5_check_p1", "6_atoms"]
-    # isolated atom: at the chosen cutoff and at the most converged one
-    assert phases(config)["6_atoms"] == [f"Au_atom_Au_ecut_{e}_a_15.0000_b_15.4500_c_15.9000_k_1_1_1"
+    # isolated atom: at the chosen cutoff and at the most converged one, in the
+    # fcc cell at V0 x 100 (RUN_YAML): a = a(V0) x 100^(1/3)
+    big = f"{result.structure.parameters['a'] * 100 ** (1 / 3):.4f}"
+    assert phases(config)["6_atoms"] == [f"Au_atom_Au_ecut_{e}_a_{big}_k_1_1_1"
                                          for e in (100, 70)]
     assert len(phases(config)["4_eos_p1"]) == 7
     # mode scf: nothing at V0 but the recheck (3 scf)
@@ -101,12 +103,11 @@ def test_every_calculation_submitted_once(make_config, cluster):
 
 
 def test_one_array_per_group(make_config, cluster):
-    """All the points of a sweep go in one job array (the cutoff sweep with the
-    two calculations of the probe); an added point is alone."""
+    """All the points of a sweep go in one job array; an added point is alone."""
     config = make_config()
     run_to_end(config, cluster, Model(offset=converging))
     sizes = [(job, len(names)) for job, names in cluster.submitted]
-    assert sizes[:3] == [("XB_Au_1_ecut", 6), ("XB_Au_1_ecut", 1), ("XB_Au_1_ecut", 1)]
+    assert sizes[:3] == [("XB_Au_1_ecut", 4), ("XB_Au_1_ecut", 1), ("XB_Au_1_ecut", 1)]
     assert ("XB_Au_4_eos_p1", 7) in sizes
 
 
@@ -226,7 +227,7 @@ def test_sweep_that_never_converges(make_config, cluster):
     status, why, _ = run_to_end(config, cluster, model)
     assert status == "failed" and "1_ecut" in why and "max_extra = 2" in why
     assert Log().entries[-1][3].startswith("FAILED")
-    assert len(phases(config)["1_ecut"]) == 8          # 4 + 2 added + 2 probes
+    assert len(phases(config)["1_ecut"]) == 6          # 4 + 2 added
 
 
 @pytest.mark.parametrize("kind, reason", [("error", "pw.x error"), ("lost", "no output")])
@@ -261,7 +262,7 @@ def test_log_lines(make_config, cluster):
     cluster.queue = {k: "RUNNING" for k in cluster.queue}
     for _ in range(2):
         advance(config, Log(), dict(cluster.queue), run=cluster)
-    assert sum(e[3] == "RUNNING" for e in Log().entries) == 6      # 4 points + 2 probes
+    assert sum(e[3] == "RUNNING" for e in Log().entries) == 4      # the 4 points
     Log().run_event(config, "STOP")
     assert Log().active_runs() == {}
 
@@ -288,6 +289,108 @@ def test_resubmissions_stop_at_max_extra(make_config, cluster):
         Log().run_event(config, "RUN START Au.yaml")
     status, why, _ = run_to_end(config, cluster, Model(), kind=bad)
     assert status == "failed" and "submitted 2 times" in why
+
+
+# ------------------------------------------------- restarts after max_seconds
+
+def times_out(start, times, how="timeout"):
+    """kind() for the fake cluster: the calculations whose name starts with
+    `start` are stopped by max_seconds (`how`) the first `times` times (the
+    parts kept in their folder count them)."""
+    def kind(folder):
+        stopped = sum(1 for _ in folder.glob(f"{folder.name}.part*.pwo"))
+        return how if folder.name.startswith(start) and stopped < times else "ok"
+    return kind
+
+
+@pytest.mark.parametrize("mode, start, phase", [
+    ("scf", "Au_ecut_60", "1_ecut"),                        # an scf of the cutoff sweep
+    ("vc-relax", "Au_ecut_70_a_4.0800_k_8_8_8_vc-relax", "3_relax_p1"),   # the vc-relax 'all'
+])
+def test_restart_of_a_calculation_stopped_by_max_seconds(make_config, cluster, mode, start,
+                                                         phase):
+    """The user's true_restart.sh in the daemon (as XSurf): a calculation
+    stopped twice by max_seconds is submitted again with restart_mode =
+    'restart' (same name, same pw.x outdir), its stopped outputs are kept as
+    parts, and the run ends with the same result as without the stops."""
+    config = make_config(mode=mode)
+    model = Model(offset=converging)
+    status, result, _ = run_to_end(config, cluster, model, kind=times_out(start, 2))
+    assert status == "done"
+    folder = next((config.run_folder / phase).glob(f"{start}*"))
+    name = folder.name
+    assert sorted(f.name for f in folder.glob("*.pwo")) == [
+        f"{name}.part1.pwo", f"{name}.part2.pwo", f"{name}.pwo"]
+    assert "restart_mode     = 'restart'" in (folder / f"{name}.pwi").read_text()
+    submits = [e.split()[2:] for _, ph, n, e in Log().entries
+               if n == name and ph == phase and e.startswith("SUBMIT")]
+    assert submits == [[], ["restart", "1"], ["restart", "2"]]
+    assert Log().submissions("Au", phase, name) == 1            # restarts do not count
+    assert Log().restarts("Au", phase, name) == 2
+    # the same result as the same run without the stops (another prefix)
+    status, plain, _ = run_to_end(make_config(mode=mode, prefix="Bu"), cluster, model)
+    assert status == "done"
+    assert (result.ecut, result.kpoints) == (plain.ecut, plain.kpoints)
+    assert result.fit.v0 == pytest.approx(plain.fit.v0)
+
+
+def test_too_many_restarts(make_config, cluster):
+    config = make_config(max_restarts=2)
+    status, why, _ = run_to_end(config, cluster, Model(offset=converging),
+                                kind=times_out("Au_ecut_60", 10))
+    assert status == "failed" and "stopped by max_seconds after 2 restarts (max_restarts)" in why
+
+
+def test_new_start_goes_on_restarting(make_config, cluster):
+    """After a FAILED for too many restarts, a new "XBulk run" (e.g. with more
+    time in the job script) goes on restarting the same calculation from where
+    it is: its parts are kept and the count starts again."""
+    config = make_config(max_restarts=1)
+    model = Model(offset=converging)
+    status, _, _ = run_to_end(config, cluster, model, kind=times_out("Au_ecut_60", 2))
+    assert status == "failed"
+    Log().run_event(config, "RUN START again")
+    status, _, _ = run_to_end(config, cluster, model, kind=times_out("Au_ecut_60", 2))
+    assert status == "done"
+    folder = next((config.run_folder / "1_ecut").glob("Au_ecut_60*"))
+    assert len(list(folder.glob("*.part*.pwo"))) == 2
+
+
+def test_stagnating_scf_is_not_restarted(make_config, cluster):
+    """Stopped by max_seconds with "convergence NOT achieved" in the output:
+    a restart would only go on with the same scf, so the run fails at once,
+    without parts. (A stagnating scf cut by max_seconds in the middle, e.g. the
+    isolated Au atom of prove_XBulk/Au_fcc_vdw_v2, prints no such line and is
+    restarted: workflow.restartable cannot tell it from a slow one.)"""
+    config = make_config()
+    status, why, _ = run_to_end(config, cluster, Model(offset=converging),
+                                kind=times_out("Au_ecut_60", 10, "stagnating"))
+    assert status == "failed" and "an scf did not converge" in why
+    folder = next((config.run_folder / "1_ecut").glob("Au_ecut_60*"))
+    assert list(folder.glob("*.part*.pwo")) == []
+
+
+def test_new_start_after_a_failure_is_from_scratch(make_config, cluster):
+    """A calculation that FAILED for another reason (a pw.x error after a
+    restart) starts again from scratch at the new "XBulk run":
+    restart_mode from_scratch, old parts removed."""
+    config = make_config()
+    model = Model(offset=converging)
+    calls = {"n": 0}
+
+    def kind(folder):
+        if not folder.name.startswith("Au_ecut_60"):
+            return "ok"
+        calls["n"] += 1
+        return "timeout" if calls["n"] == 1 else "error"
+    status, _, _ = run_to_end(config, cluster, model, kind=kind)
+    assert status == "failed"
+    folder = next((config.run_folder / "1_ecut").glob("Au_ecut_60*"))
+    assert len(list(folder.glob("*.part*.pwo"))) == 1
+    Log().run_event(config, "RUN START again")
+    advance(config, Log(), dict(cluster.queue), run=cluster)
+    assert list(folder.glob("*.part*.pwo")) == []
+    assert "restart_mode     = 'from_scratch'" in (folder / f"{folder.name}.pwi").read_text()
 
 
 # ------------------------------------------------------ cohesive energy (step 6)
@@ -336,7 +439,7 @@ def test_isolated_atom_input(make_config, cluster, spin, moment, present, absent
     magnetization as it is, tot_magnetization only if given, nosym; the
     crystal's other settings (here degauss) are kept, its own
     starting_magnetization (0.1) is not used for the atom."""
-    atoms = {"starting_magnetization": {"Au": 0.3}}
+    atoms = {"starting_magnetization": {"Au": 0.3}, "volume_factor": 100}
     if moment is not None:
         atoms["tot_magnetization"] = {"Au": moment}
     config = make_config(spin=spin, starting_magnetization={"Au": 0.1}, isolated_atoms=atoms,
@@ -353,30 +456,34 @@ def test_isolated_atom_input(make_config, cluster, spin, moment, present, absent
         assert text not in pwi, text
 
 
-# ------------------------------------------------- B of the probe (step 1)
+# ------------------------------------------- the pressure: only at V0, optional
 
-def test_probe_sets_the_pressure_tolerance(make_config, cluster):
-    """The probe (two scf at V (1 -+ 1 %), largest initial cutoff, middle grid,
-    in 1_ecut) measures B of the model, and the pressure tolerance follows it.
-    The same error below 80 Ry, 4 meV/atom = 0.4 kbar in the fake pw.x, with
-    volume_percent 0.1:
-      soft crystal, B = 20 GPa:  tolerance 0.2 kbar < 0.4 -> the cutoff must reach 80;
-      hard crystal, B = 400 GPa: tolerance 4 kbar   > 0.4 -> 50 Ry is enough
-    (energy_meV_atom 10: only the pressure decides)."""
-    def pressure_error(ecut, kpoints, volume):
-        return 4.0 if ecut < 80 else 0.0     # meV/atom: 0.4 kbar in the fake pw.x
+def pressure_error(ecut, kpoints, volume):
+    """meV/atom: 4 below 80 Ry (0.4 kbar in the fake pw.x), 0 above."""
+    return 4.0 if ecut < 80 else 0.0
 
+
+@pytest.mark.parametrize("b0, volume_percent, ecut, passes", [
+    (20.0, None, 50, 1),      # no volume_percent: the energy alone, 50 Ry
+    (20.0, 0.1, 80, 2),       # soft: 0.2 kbar < 0.4 at V0 -> lost, 80 Ry, E(V) again
+    (400.0, 0.1, 50, 1),      # hard: 4 kbar > 0.4 -> 50 Ry is enough
+])
+def test_pressure_counts_only_at_v0_and_with_volume_percent(make_config, cluster, b0,
+                                                            volume_percent, ecut, passes):
+    """The sweeps before the fit use the energy alone (energy_meV_atom 10: the
+    4 meV/atom below 80 Ry do not count): 50 Ry. At V0, with volume_percent,
+    the pressure counts with B0 of the fit (Replay.pressure_tol): the recheck
+    50 vs 80 Ry differs by 0.4 kbar; for B0 = 20 GPa the tolerance is
+    0.2 kbar, the convergence is lost, the cutoff is swept again there (80 Ry)
+    and the E(V) done again. Without volume_percent never."""
     convergence = {"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
                    "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3},
-                   "energy_meV_atom": 10.0, "volume_percent": 0.1}
-    chosen = {}
-    for b0 in (20.0, 400.0):
-        config = make_config(convergence=convergence, prefix=f"Au_{b0:g}")
-        status, result, _ = run_to_end(config, cluster,
-                                       Model(v0=17.0, b0=b0, offset=pressure_error))
-        assert status == "done"
-        assert result.probe_modulus == pytest.approx(b0, rel=0.03)
-        chosen[b0] = result.ecut
-    assert chosen == {20.0: 80, 400.0: 50}
-    probes = [n for n in phases(config)["1_ecut"] if "ecut_80" in n]
-    assert len(probes) == 3                   # the sweep's 80 Ry and the two probes
+                   "energy_meV_atom": 10.0}
+    if volume_percent is not None:
+        convergence["volume_percent"] = volume_percent
+    config = make_config(convergence=convergence)
+    status, result, _ = run_to_end(config, cluster, Model(v0=17.0, b0=b0, offset=pressure_error))
+    assert status == "done"
+    assert (result.ecut, result.eos_passes) == (ecut, passes)
+    # the first cutoff sweep is always the energy's: 50 Ry, 4 points
+    assert len(phases(config)["1_ecut"]) == 4

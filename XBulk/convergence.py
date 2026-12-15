@@ -4,7 +4,7 @@ A point of a sweep is converged if:
 - at least `min_after` (3) later points have been computed, and
 - that point and ALL later ones agree: (largest - smallest) energy per atom
   is below energy_tol (meV/atom) and (largest - smallest) pressure is below
-  pressure_tol (kbar, pressure_tolerance).
+  pressure_tol (kbar, pressure_tolerance; infinite = energy only).
 The chosen value is the FIRST converged point. If there is none, one more
 point is added to the sweep (at most max_extra in total), and the rule is
 applied again when it has been computed.
@@ -15,21 +15,17 @@ k = 18, but at k = 18 it is still 0.59 kbar away from k = 32. On those data
 this rule chooses 80 Ry (stopping at 110 Ry) and k = 19 (stopping at k = 22):
 tests/test_convergence.py checks it.
 
-The pressure tolerance comes from a tolerance on the VOLUME (pressure_tolerance),
-with the bulk modulus measured by XBulk itself (probe_modulus): decision of
-2026-12-15, the user does not give B.
+The pressure tolerance comes from a tolerance on the VOLUME (pressure_tolerance)
+and B0 of the E(V) fit (decision of 2026-12-15, revised the same day): the
+sweeps before the fit use the energy alone (B is not known yet; a guess of B
+made the criterion unstable), the recheck at V0 and the sweeps after it also
+use the pressure, but only if the user gives volume_percent
+(workflow.Replay.pressure_tol). The user never gives B.
 
 Only pure functions (no files, no SLURM): workflow.Replay.sweep reads the outputs with parser.read_output, passes the numbers
 here, and acts on the answer of next_step (CutoffSweep.value / KpointSweep.grid give the value of an added
 point).
 """
-
-# Relative change of the volume of the two probe calculations (V (1 - PROBE),
-# V (1 + PROBE)): large enough that P changes much more than its noise (Au:
-# ~33 kbar against < 0.1 kbar), small enough that P(V) is still a straight
-# line (the central difference below has an error of order PROBE^2).
-PROBE = 0.01
-
 
 def converged_index(energies, pressures, energy_tol, pressure_tol, min_after=3):
     """Index of the first converged point of a sweep, or None.
@@ -38,7 +34,8 @@ def converged_index(energies, pressures, energy_tol, pressure_tol, min_after=3):
                   zero: only differences matter), in the order of the sweep
     pressures:    pressure of each point, kbar, same order
     energy_tol:   meV/atom (config.energy_tol)
-    pressure_tol: kbar (workflow.Replay.pressure_tol, from pressure_tolerance)
+    pressure_tol: kbar (workflow.Replay.pressure_tol, from pressure_tolerance);
+                  float("inf"): only the energy decides
     min_after:    later points required after a converged one
 
     Used by workflow.Replay.sweep.
@@ -81,23 +78,6 @@ def next_step(index, n_points, n_initial, max_extra):
                       "widen the sweep or relax the tolerances")
 
 
-def probe_modulus(volume_minus, pressure_minus, volume_plus, pressure_plus):
-    """Bulk modulus (GPa) from two scf at volumes a little below and above V.
-
-    Derivation:
-      1. B = -V dP/dV (definition);
-      2. central difference at the mean volume V = (V- + V+) / 2:
-         dP/dV ~ (P+ - P-) / (V+ - V-), error of order ((V+ - V-) / V)^2;
-      3. B ~ -V (P+ - P-) / (V+ - V-), in kbar; / 10 -> GPa (1 GPa = 10 kbar).
-    Why the pressure and not the curvature of E: one derivative less, so two
-    points are enough. The Pulay stress of an unconverged cutoff is almost the
-    same at the two volumes (same basis size per volume) and cancels in P+ - P-.
-    volumes in Angstrom^3 (any common amount of matter), pressures in kbar.
-    Used by workflow.Replay.sweep (the probe of the cutoff sweep)."""
-    volume = (volume_minus + volume_plus) / 2
-    return -volume * (pressure_plus - pressure_minus) / (volume_plus - volume_minus) / 10
-
-
 def pressure_tolerance(bulk_modulus, volume_percent):
     """Pressure tolerance (kbar) equivalent to a tolerance on the volume.
 
@@ -108,6 +88,8 @@ def pressure_tolerance(bulk_modulus, volume_percent):
       3. |dV0 / V0| < tau  <=>  |P2 - P1| < B tau.
     Units: B in GPa (x 10 -> kbar), tau = volume_percent / 100:
       tolerance [kbar] = 10 B tau = B * volume_percent / 10.
-    E.g. Au, 166 GPa, 0.1 %: 1.66 kbar; B = 10 GPa: 0.1 kbar.
-    Used by workflow.Replay.pressure_tol (B from probe_modulus, then B0 of the fit)."""
+    E.g. Au, 166 GPa, 0.1 %: 1.66 kbar; B = 10 GPa: 0.1 kbar; graphite
+    without van der Waals, B0 ~ 3 GPa: 0.03 kbar, below the numerical noise of
+    the pressure (prove_XBulk/graphite_novdw_v2): why volume_percent is optional.
+    Used by workflow.Replay.pressure_tol (B0 of the fit) and output.text."""
     return bulk_modulus * volume_percent / 10

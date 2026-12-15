@@ -5,6 +5,7 @@ Who uses this module:
 - workflow.py calls relaxed_structure after every
   relax / vc-relax: its result is the structure of the later calculations,
   and isolated_atom for the atoms of the cohesive energy
+- output.text calls image_distance (the box of the isolated atoms)
 """
 
 from dataclasses import replace
@@ -14,14 +15,6 @@ from ase import Atoms
 
 from .config import ConfigError, Structure
 from .lattice import parameters_from_vectors, primitive_vectors, volume
-
-# Edges of the box of an isolated atom, in units of its shortest edge (b and c
-# a little longer than a): an orthorhombic box with three DIFFERENT edges has
-# only 8 symmetry operations instead of the 48 of a cube, so even its lattice
-# does not favour a cubic density; pw.x then runs it with nosym = .true.
-# (workflow.Replay.calc_config), so no symmetry at all is imposed. An open shell
-# (p or d partly filled) can take its own, less symmetric, ground state.
-ATOM_BOX_SHAPE = (1.0, 1.03, 1.06)
 
 def build_atoms(structure, volume_factor=1.0):
     """Turn a config.Structure into an ASE Atoms object.
@@ -92,16 +85,37 @@ def relaxed_structure(structure, cell, positions):
     return replace(structure, positions=tuple(positions), units="crystal", **changes)
 
 
-def isolated_atom(element, box):
-    """config.Structure of one atom alone in an orthorhombic box, for the
-    cohesive energy (workflow.Replay.isolated_atoms).
+def isolated_atom(element, structure, volume_factor):
+    """config.Structure of one atom alone in a box, for the cohesive energy
+    (workflow.Replay.isolated_atoms).
 
-    box: the shortest edge, Angstrom (config.Config.atom_box); the others are
-    longer by ATOM_BOX_SHAPE. The atom sits at the origin: the box is periodic,
-    so any place is the same; what matters is the distance to its images (the
-    shortest edge), which must be large enough that the electron densities of
-    neighbouring images do not overlap (XBulk does not converge it: the user
-    chooses the box).
+    The box is the cell of the bulk `structure` (the one at V0) with its volume
+    times volume_factor (config.Config.atom_volume, the user's choice of
+    2026-12-15): same shape, lengths times volume_factor^(1/3). The atom sits at
+    the origin: the box is periodic, so any place is the same. What matters is
+    the distance to its images (image_distance), which must be large enough that
+    the electron densities of neighbouring images do not overlap; XBulk does not
+    converge it. The images form the bulk's own lattice: for an fcc crystal that
+    is the densest packing, the largest distance for a given volume; for a very
+    anisotropic cell (graphite, c/a ~ 2.7) the long axis wastes volume.
+    pw.x runs it with nosym = .true. (workflow.Replay.calc_config): the
+    density of an open shell is free to take its own, less symmetric shape.
     """
-    edges = {key: box * f for key, f in zip(("a", "b", "c"), ATOM_BOX_SHAPE)}
-    return Structure("ortho", edges, None, ((element, (0.0, 0.0, 0.0)),), "crystal")
+    if not volume_factor > 0:
+        raise ValueError(f"volume_factor must be > 0, got {volume_factor}")
+    cell = build_atoms(structure, volume_factor).cell.array
+    # the bulk's structure with only this atom, then given the scaled cell
+    # (relaxed_structure writes it as lattice parameters if the bulk has a name)
+    box = replace(structure, positions=((element, (0.0, 0.0, 0.0)),), units="crystal")
+    return relaxed_structure(box, cell, box.positions)
+
+
+def image_distance(cell):
+    """Shortest distance (Angstrom) between an atom and its periodic images:
+    the shortest nonzero vector of the lattice of cell (rows). The rows of a
+    Minkowski-reduced basis (ase.geometry.minkowski_reduce) contain a shortest
+    vector, whatever basis the cell is written in. Used by output.text for the
+    box of the isolated atoms."""
+    from ase.geometry import minkowski_reduce
+    reduced, _ = minkowski_reduce(np.asarray(cell, float))
+    return float(min(np.linalg.norm(reduced, axis=1)))
