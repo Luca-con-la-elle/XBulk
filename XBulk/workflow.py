@@ -26,7 +26,7 @@ The sequence (PLAN.md; config.MODES says which calculations each mode uses):
      then the recheck at V0                                                 5_check_p<n>
      (lost -> new sweeps from the chosen values, then 4 again, same volumes)
   6. isolated atoms: one scf per element, alone in the bulk cell at V0     6_atoms
-     scaled by isolated_atoms.volume_factor (structure.isolated_atom), at
+     scaled to isolated_atoms.image_distance (structure.isolated_atom), at
      Gamma, at the chosen cutoff and at the most converged one
      -> cohesive energy (Result.cohesive)
   -> Result, written by output.write in <run folder>/<prefix>_results.txt
@@ -86,6 +86,13 @@ from .structure import build_atoms, isolated_atom, relaxed_structure
 
 # Most passes of the relax (3) and of the E(V) + V0 (4-5) before the run stops.
 MAX_PASSES = 3
+
+# starting_magnetization written for an isolated atom whose fixed moment
+# (isolated_atoms.tot_magnetization) is not zero (Replay.calc_config). Its value
+# does not matter: the moment is fixed by tot_magnetization; it only has to be
+# non-zero, because with noncolin pw.x computes the magnetization only if some
+# starting_magnetization is (user's decision of 2026-12-15: not asked to the user).
+ATOM_START = 0.5
 
 # Most repetitions of a vc-relax 'all' whose final scf is above press_conv_thr
 # (Replay.repeat_vc_relax). 1-2 are normally enough: each starts closer to the
@@ -241,9 +248,9 @@ class Replay:
               different magnetic states. With the moment fixed, the state is the
               same at every cutoff. Written as it is, whatever the spin (pw.x
               says if it does not accept it, e.g. with noncolin);
-          starting_magnetization: the user's value (config.Config.atom_start),
-              as it is: the starting point; with noncolin pw.x computes the
-              magnetization only if it is not zero;
+          starting_magnetization: ATOM_START if the fixed moment is not zero,
+              none for a closed shell (moment 0): only the switch that makes
+              pw.x compute the magnetization with noncolin;
           nosym = .true.: pw.x uses no symmetry at all, the density of the atom
               is free to take any shape (the box, structure.isolated_atom, has
               the symmetry of the bulk lattice). Why not the spherical atom: with
@@ -260,9 +267,10 @@ class Replay:
         system = {**config.qe.get("system", {}), "nosym": True,
                   "tot_magnetization": config.atom_moment[element]}
         spin = "noncollinear" if config.spin == "noncollinear" else "collinear"
+        start = {element: ATOM_START} if config.atom_moment[element] else {}
         return replace(config, prefix=f"{config.prefix}_atom_{element}",
                        pseudos={element: config.pseudos[element]}, spin=spin,
-                       starting_magnetization={element: config.atom_start[element]},
+                       starting_magnetization=start,
                        qe={**config.qe, "system": system})
 
     def name(self, calc):
@@ -437,8 +445,9 @@ class Replay:
 
     def isolated_atoms(self, structure, ecut, ecut_max):
         """Step 6: every element alone in a box: the bulk cell `structure` (at V0)
-        with its volume times config.Config.atom_volume (structure.isolated_atom;
-        the user's choice of 2026-12-15: the same cell as the bulk, only larger),
+        scaled to the distance between images config.Config.atom_distance
+        (structure.isolated_atom; the user's choice of 2026-12-15: the same cell
+        as the bulk, only larger),
         at the chosen cutoff and at the most converged one, as the crystal.
         Gamma only (user's decision, 2026-12-15): an atom in a large box has no
         dispersion, every grid gives the energy of Gamma, so the bulk's grid
@@ -449,7 +458,7 @@ class Replay:
         Returns ({element: (eV at ecut, eV at ecut_max)}, {element: magnetization})."""
         config = self.config
         calcs = [Calc("scf", e, (1, 1, 1),
-                      isolated_atom(element, structure, config.atom_volume), atom=element)
+                      isolated_atom(element, structure, config.atom_distance), atom=element)
                  for element in config.elements for e in (ecut, ecut_max)]
         outputs = self.group("6_atoms", calcs)
         # outputs come in the order of calcs: two per element

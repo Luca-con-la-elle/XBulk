@@ -85,25 +85,30 @@ def relaxed_structure(structure, cell, positions):
     return replace(structure, positions=tuple(positions), units="crystal", **changes)
 
 
-def isolated_atom(element, structure, volume_factor):
+def isolated_atom(element, structure, distance):
     """config.Structure of one atom alone in a box, for the cohesive energy
     (workflow.Replay.isolated_atoms).
 
-    The box is the cell of the bulk `structure` (the one at V0) with its volume
-    times volume_factor (config.Config.atom_volume, the user's choice of
-    2026-12-15): same shape, lengths times volume_factor^(1/3). The atom sits at
-    the origin: the box is periodic, so any place is the same. What matters is
-    the distance to its images (image_distance), which must be large enough that
-    the electron densities of neighbouring images do not overlap; XBulk does not
-    converge it. The images form the bulk's own lattice: for an fcc crystal that
-    is the densest packing, the largest distance for a given volume; for a very
+    The box is the cell of the bulk `structure` (the one at V0) with the same
+    shape, scaled so that the shortest distance between the atom and its
+    images is `distance` (Angstrom, config.Config.atom_distance; the user's
+    choice of 2026-12-15: the physical quantity, instead of a factor on the
+    volume of the PRIMITIVE cell, easy to mistake for the conventional one:
+    Au fcc x 27 gives 8.7 A, not 12). Lengths times s = distance / d_bulk,
+    d_bulk = image_distance of the bulk cell (the shortest lattice vector);
+    the volume times s^3. The atom sits at the origin: the box is periodic, so
+    any place is the same. The distance must be large enough that the electron
+    densities of neighbouring images do not overlap; XBulk does not converge
+    it. The images form the bulk's own lattice: for an fcc crystal that is the
+    densest packing, the largest distance for a given volume; for a very
     anisotropic cell (graphite, c/a ~ 2.7) the long axis wastes volume.
     pw.x runs it with nosym = .true. (workflow.Replay.calc_config): the
     density of an open shell is free to take its own, less symmetric shape.
     """
-    if not volume_factor > 0:
-        raise ValueError(f"volume_factor must be > 0, got {volume_factor}")
-    cell = build_atoms(structure, volume_factor).cell.array
+    if not distance > 0:
+        raise ValueError(f"distance must be > 0, got {distance}")
+    scale = distance / image_distance(build_atoms(structure).cell.array)
+    cell = build_atoms(structure, scale ** 3).cell.array
     # the bulk's structure with only this atom, then given the scaled cell
     # (relaxed_structure writes it as lattice parameters if the bulk has a name)
     box = replace(structure, positions=((element, (0.0, 0.0, 0.0)),), units="crystal")

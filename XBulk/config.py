@@ -192,11 +192,11 @@ class Config:
     cluster: str                   # the job script, as written by the user
     run_dir: Path                  # parent of the run folder
     outdir: Path                   # parent of pw.x's outdirs (e.g. on $SCRATCH): see scratch_folder
-    atom_start: dict               # element -> starting_magnetization of its isolated atom (-1..1)
     atom_moment: dict              # element -> tot_magnetization of its isolated atom (Bohr
                                    # magnetons): the moment is FIXED, one per element (required)
-    atom_volume: float             # the box of an isolated atom = the bulk cell at V0 with its
-                                   # volume times this (structure.isolated_atom)
+    atom_distance: float           # Angstrom, shortest distance between an isolated atom and
+                                   # its images: the box is the bulk cell at V0 scaled to it
+                                   # (structure.isolated_atom)
     source: Path | None = None     # the YAML file that was read
 
     @property
@@ -334,8 +334,8 @@ def load_config(path):
     start from the folder of the YAML (pseudo_dir, outdir, run_dir; outdir is not
     checked nor created here: workflow.Replay creates each calculation's folder in it).
     Required inside the sections: the two sweeps in convergence, the
-    starting_magnetization and the tot_magnetization of every element and the
-    volume_factor of the box in isolated_atoms (cohesive energy,
+    tot_magnetization of every element and the image_distance of the box in
+    isolated_atoms (cohesive energy,
     workflow.Replay.calc_config, structure.isolated_atom).
     Optional entries get their default:
     prefix (file name), starting_magnetization ({}), energy tolerance
@@ -372,13 +372,10 @@ def load_config(path):
     eos = _given(data.get("eos"))
     # isolated atoms (cohesive energy): the moment of each one is FIXED by the
     # user (tot_magnetization, decision of 2026-12-15: a free moment collapsed
-    # in prove_XBulk/Au_fcc_vdw_v2), and a starting magnetization is needed too
-    # (noncollinear: pw.x computes the magnetization only if one is not zero)
+    # in prove_XBulk/Au_fcc_vdw_v2); its starting magnetization is written by
+    # XBulk (workflow.ATOM_START); the box from the distance between images
     atoms = _given(data["isolated_atoms"])
-    _need(atoms, ("starting_magnetization", "tot_magnetization", "volume_factor"),
-          "isolated_atoms")
-    start = _given(atoms["starting_magnetization"])
-    _need(start, elements, "isolated_atoms.starting_magnetization")
+    _need(atoms, ("tot_magnetization", "image_distance"), "isolated_atoms")
     moment = _given(atoms["tot_magnetization"])
     _need(moment, elements, "isolated_atoms.tot_magnetization")
 
@@ -412,9 +409,8 @@ def load_config(path):
         cluster=str(data["cluster"]),
         run_dir=_folder(data.get("run_dir", "."), base),
         outdir=_folder(data["outdir"], base),
-        atom_start={element: start[element] for element in elements},
         atom_moment={element: moment[element] for element in elements},
-        atom_volume=float(atoms["volume_factor"]),
+        atom_distance=float(atoms["image_distance"]),
         source=path,
     )
     # The k-point grids must respect the symmetry of the lattice. Imported

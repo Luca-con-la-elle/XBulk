@@ -55,7 +55,7 @@ Every entry of [input_template.yaml](input_template.yaml) is explained in the fi
 | `mode` | what is computed, see below |
 | `convergence` | the two sweeps (start, step, nstep), tolerances (`energy_meV_atom`; optional `volume_percent`), `max_extra` |
 | `eos` | number of volumes and their range around the centre |
-| `isolated_atoms` | for the cohesive energy: `tot_magnetization`, the fixed moment of each free atom (Hund's rule: Au 1, C 2), and its `starting_magnetization`; `volume_factor`: the box is the cell at V₀ with its volume times this |
+| `isolated_atoms` | for the cohesive energy: `tot_magnetization`, the fixed moment of each free atom (Hund's rule: Au 1, C 2); `image_distance` (Å): the box is the cell at V₀ scaled until the atom is that far from its images |
 | `thresholds`, `qe` | pw.x settings: already written at XBulk's defaults; change what you need |
 | `max_restarts` | restarts of a calculation stopped by `max_seconds` (default 20), see section 3 |
 | `cluster` | your job script, see section 3 |
@@ -98,10 +98,9 @@ Filled examples: [examples/Au_fcc.yaml](examples/Au_fcc.yaml) (mode scf) and
 
 ### The cohesive energy
 
-At the end, every element is computed alone in a box: the cell of the crystal at V₀ with its
-volume times `isolated_atoms.volume_factor` (same shape; the distance to the images grows
-as its cube root: Au fcc × 125 → 14.4 Å; an elongated cell wastes volume along its long
-axis), `nosym` (no symmetry imposed: an open shell such as C 2p² takes a non-spherical shape,
+At the end, every element is computed alone in a box: the cell of the crystal at V₀, same
+shape, scaled until the atom is `isolated_atoms.image_distance` Å from its periodic images
+(Au fcc, 12 Å: 1220 Å³; an elongated cell wastes volume along its long axis), `nosym` (no symmetry imposed: an open shell such as C 2p² takes a non-spherical shape,
 lower in energy, the usual reference), Γ only (an atom in a large box has no dispersion),
 same pseudopotential, dual and `qe` settings as the crystal, at the chosen cutoff and at the
 most converged one:
@@ -110,14 +109,15 @@ E_coh = (E_bulk − Σᵢ nᵢ E_atom,i) / N   (eV/atom, negative for a bound cr
 
 with E_bulk the scf of the crystal at V₀. The atom is always spin-polarized (nspin = 2, or
 noncollinear with spin-orbit like the crystal), with the moment you FIX in
-`isolated_atoms.tot_magnetization` (the free atom's unpaired electrons: Au 1, C 2), starting
-from `isolated_atoms.starting_magnetization` (not zero for a magnetic atom). A free moment
+`isolated_atoms.tot_magnetization` (the free atom's unpaired electrons: Au 1, C 2); XBulk
+writes `starting_magnetization` = 0.5 by itself (only the switch that makes pw.x compute the
+magnetization in noncollinear; nothing for a closed shell, moment 0). A free moment
 can collapse to another state at some cutoff (Au, noncollinear, 160 Ry: 1.00 → 0.05 Bohr
 magnetons), and the cutoff error of E_coh would then compare two different states. With
 spin noncollinear pw.x may refuse `tot_magnetization`: the run stops and the `.pwo` says
 why. The results file gives the errors from the cutoff and
 from the k-points, the moment pw.x found and the shortest distance to an image. The box is
-not converged: change `volume_factor` and run again with the same prefix (only the atoms are
+not converged: change `image_distance` and run again with the same prefix (only the atoms are
 recomputed).
 
 ## 3. The job script (`cluster`)

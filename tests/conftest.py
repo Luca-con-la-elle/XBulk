@@ -44,9 +44,9 @@ RUN_YAML = {
     "convergence": {"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
                     "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3},
                     "volume_percent": 0.03},    # x B0 of the fit (~166 GPa): ~0.5 kbar, at V0
-    # moment fixed at 1 (6s1); box = the fcc cell (17 A^3) x 100 (det > 100 A^3: split_offset)
-    "isolated_atoms": {"starting_magnetization": {"Au": 0.5}, "tot_magnetization": {"Au": 1},
-                       "volume_factor": 100},
+    # moment fixed at 1 (6s1); box = the fcc cell at V0 scaled to 12 A between the images
+    # (~1220 A^3: > 100 A^3, split_offset)
+    "isolated_atoms": {"tot_magnetization": {"Au": 1}, "image_distance": 12},
     "eos": {"n_points": 7, "volume_range": 0.06},
     "cluster": "#!/bin/bash\n#SBATCH --time=02:00:00\npw.x -in $XBULK_NAME.pwi > $XBULK_NAME.pwo\n",
     "run_dir": "runs",

@@ -54,8 +54,9 @@ def test_scf_run(make_config, cluster):
     assert max(abs(d) for d in result.deviation) == pytest.approx(3.2, abs=0.1)
     assert list(phases(config)) == ["1_ecut", "2_kpoints", "4_eos_p1", "5_check_p1", "6_atoms"]
     # isolated atom: at the chosen cutoff and at the most converged one, in the
-    # fcc cell at V0 x 100 (RUN_YAML): a = a(V0) x 100^(1/3)
-    big = f"{result.structure.parameters['a'] * 100 ** (1 / 3):.4f}"
+    # fcc cell at V0 scaled to 12 A between images (RUN_YAML): the nearest
+    # images of fcc are a / sqrt(2) apart, so a = 12 sqrt(2) whatever V0
+    big = f"{12 * 2 ** 0.5:.4f}"
     assert phases(config)["6_atoms"] == [f"Au_atom_Au_ecut_{e}_a_{big}_k_1_1_1"
                                          for e in (100, 70)]
     assert len(phases(config)["4_eos_p1"]) == 7
@@ -427,6 +428,15 @@ def test_cohesive_energy(make_config, cluster):
     assert ("XB_Au_6_atoms", 2) in [(job, len(names)) for job, names in cluster.submitted]
 
 
+def test_closed_shell_atom_has_no_starting_magnetization(make_config, cluster):
+    """A fixed moment 0 (a closed shell, e.g. Zn): tot_magnetization = 0 and no
+    starting_magnetization (workflow.ATOM_START only for a moment that is not 0)."""
+    config = make_config(isolated_atoms={"tot_magnetization": {"Au": 0}, "image_distance": 12})
+    run_to_end(config, cluster, Model(v0=17.0))
+    pwi = next((config.run_folder / "6_atoms").glob("*/*.pwi")).read_text()
+    assert "tot_magnetization = 0" in pwi and "starting_magnetization" not in pwi
+
+
 @pytest.mark.parametrize("spin, moment, present, absent", [
     ("none", 1, ["nspin            = 2", "tot_magnetization = 1"], ["noncolin"]),
     ("collinear", 2, ["nspin            = 2", "tot_magnetization = 2"], ["noncolin"]),
@@ -436,18 +446,18 @@ def test_cohesive_energy(make_config, cluster):
 def test_isolated_atom_input(make_config, cluster, spin, moment, present, absent):
     """The atom's spin (workflow.Replay.calc_config): always polarized (nspin = 2,
     or noncollinear with spin-orbit as the crystal), the user's starting
-    magnetization and fixed moment (tot_magnetization) as they are, nosym; the
-    crystal's other settings (here degauss) are kept, its own
-    starting_magnetization (0.1) is not used for the atom."""
-    atoms = {"starting_magnetization": {"Au": 0.3}, "tot_magnetization": {"Au": moment},
-             "volume_factor": 100}
+    fixed moment (tot_magnetization) as it is, starting_magnetization
+    workflow.ATOM_START (0.5) written by XBulk, nosym; the crystal's other
+    settings (here degauss) are kept, its own starting_magnetization (0.1) is
+    not used for the atom."""
+    atoms = {"tot_magnetization": {"Au": moment}, "image_distance": 12}
     config = make_config(spin=spin, starting_magnetization={"Au": 0.1}, isolated_atoms=atoms,
                          qe={"system": {"degauss": 0.01}})
     run_to_end(config, cluster, Model(v0=17.0))
     folder = config.run_folder / "6_atoms"
     pwi = next(folder.glob("*/*.pwi")).read_text()
     assert pwi.count("starting_magnetization") == 1
-    for text in present + ["starting_magnetization(1) = 0.3", "nosym            = .true.",
+    for text in present + ["starting_magnetization(1) = 0.5", "nosym            = .true.",
                            "degauss          = 0.01", "K_POINTS automatic\n1 1 1  0 0 0",
                            "prefix           = 'Au_atom_Au_ecut_"]:
         assert text in pwi, text

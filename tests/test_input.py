@@ -25,7 +25,7 @@ def make_config(positions, magnetization, structure=None, spin="collinear", pref
         max_restarts=20,
         eos_points=9, volume_range=0.05, thresholds=THRESHOLDS, qe={},
         cluster=cluster, run_dir=Path("/runs"), outdir=Path("/scratch"),
-        atom_start={"Ni": 0.5, "Au": 0.2}, atom_moment={}, atom_volume=125.0)
+        atom_moment={"Ni": 2, "Au": 1}, atom_distance=12.0)
 
 
 # ------------------------------------------------------------------ lattice.py

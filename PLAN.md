@@ -146,12 +146,13 @@ E_coh = (E_bulk − Σᵢ nᵢ E_atom,i)/N, eV/atom, negative for a bound crysta
 - E_bulk: the scf (E*, K*) of the last recheck at V₀ (the user's choice, not E₀ of the fit: the
   same kind of calculation and the same basis as the atoms; E₀ of the fit is shown next to it).
 - Atoms: step 6, after the walk, folder `6_atoms`, one array; each element alone in the cell of
-  the crystal at V₀ with its volume × `isolated_atoms.volume_factor` (REQUIRED; user's decision,
-  2026-12-15, replacing an orthorhombic box `box_angstrom`; `structure.isolated_atom`): same
-  cutoffs as the crystal, same shape; the images form the bulk lattice (fcc: the densest
-  packing, the largest distance for a given volume; an elongated cell wastes volume: graphite
-  ×100 → 11.4 Å). The results file gives the shortest distance to an image
-  (`structure.image_distance`). `nosym = .true.`: an open shell (C ³P) is lower in energy with a
+  the crystal at V₀, same shape, scaled until the atom is `isolated_atoms.image_distance` Å from
+  its images (REQUIRED; user's decisions of 2026-12-15: first an orthorhombic box `box_angstrom`,
+  then a `volume_factor` on the PRIMITIVE cell, replaced because it is easy to read on the
+  conventional one: Au fcc ×27 gives 8.7 Å, not 12; `structure.isolated_atom`, the scale is
+  distance / the shortest lattice vector of the bulk, `structure.image_distance`). Same cutoffs as
+  the crystal; the images form the bulk lattice (fcc: the densest packing, 12 Å in 1220 Å³; an
+  elongated cell wastes volume: graphite, 12 Å in the plane → c ≈ 33 Å, 4100 Å³). `nosym = .true.`: an open shell (C ³P) is lower in energy with a
   non-spherical density and integer occupations (approximate functionals), the usual reference
   of cohesive energies; Au 6s¹ is spherical anyway. Γ only (user's decision, 2026-12-15, instead
   of the bulk grid): no dispersion in a large box, every grid gives the energy of Γ; the bulk
@@ -169,12 +170,13 @@ E_coh = (E_bulk − Σᵢ nᵢ E_atom,i)/N, eV/atom, negative for a bound crysta
   state is the same at every cutoff (two Fermi energies, integer occupations of 6s↑ / 6s↓).
   Written as it is, also with noncolin: whether pw.x 7.4.1 accepts it there is TO CHECK (if not:
   `constrained_magnetization = 'total'` + `fixed_magnetization`, to verify in its documentation).
-  `isolated_atoms.starting_magnetization` REQUIRED per element: the start; with noncolin pw.x
-  computes the magnetization only if one is not zero. The crystal's starting_magnetization is not
-  used for the atoms. The results file shows the moment pw.x found (`parser.PwOutput.magnetization`).
+  `starting_magnetization` is NOT asked (user, 2026-12-15: redundant with the fixed moment):
+  XBulk writes `workflow.ATOM_START` = 0.5 for a moment ≠ 0 (with noncolin pw.x computes the
+  magnetization only if one is not zero), nothing for a closed shell. The crystal's
+  starting_magnetization is not used for the atoms. The results file shows the moment pw.x found (`parser.PwOutput.magnetization`).
 - Errors, free from the recheck: cutoff = E_coh with crystal and atoms at Emax − E_coh; k = (E_bulk(E*, Kmax)
   − E_bulk(E*, K*))/N (the atom has no k error).
-- Not converged: the box (the user changes `volume_factor`; same prefix → only the atoms run again).
+- Not converged: the box (the user changes `image_distance`; same prefix → only the atoms run again).
   The smearing is the crystal's (one smearing throughout, decision of 2026-12-15); with a fixed
   moment the occupations of a free atom are those of its two spin channels.
 
@@ -254,7 +256,8 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
   (pressure criterion only at V₀).
 - **conv_thr default 1e-8** (was 1e-10, user's decision, 2026-12-15): the energy error is
   quadratic in the density error, ~4 orders below 1 meV/atom; the same everywhere.
-- **Isolated atom in the bulk cell at V₀ × `volume_factor`**, Γ, nosym (section 2).
+- **Isolated atom in the bulk cell at V₀ scaled to `image_distance`**, Γ, nosym, fixed moment
+  (`tot_magnetization` only; section 2).
 - **Restarts after max_seconds** (section 1).
 - Failures of the v2 runs (2026-12-15): Au atom at 160 Ry (noncollinear, SCF stagnating at
   ~5e-7 Ry, moment 1.00 → 0.05, cut by max_seconds), C atom at 120 Ry (stagnating at ~1e-9

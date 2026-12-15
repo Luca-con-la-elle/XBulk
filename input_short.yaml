@@ -21,6 +21,9 @@ pseudos:                           # R  {Element: file, ...}
 dual:                              # R  ecutrho / ecutwfc: 4 NC, 8-12 US/PAW
 spin:                              # R  none | collinear | noncollinear (with spin-orbit)
 starting_magnetization:            # O  {Element: -1..1}
+isolated_atoms:                    # R  for the cohesive energy
+  tot_magnetization:               # R  {Element: Bohr magnetons}: FIXED moment (Hund), e.g. {Au: 1}
+  image_distance:                  # R  Angstrom between the atom and its images (box = cell at V0 scaled), e.g. 12
 
 mode:                              # R  scf | relax+scf | vc-relax | vc-relax+relax
 
@@ -40,11 +43,6 @@ convergence:                       # R
 eos:                               # O
   n_points: 9                      #    volumes of the E(V)
   volume_range: 0.05               #    from 0.95 to 1.05 x the centre
-
-isolated_atoms:                    # R  for the cohesive energy
-  starting_magnetization:          # R  {Element: -1..1}, start of the free atom, not 0 if magnetic, e.g. {Au: 0.5}
-  tot_magnetization:               # R  {Element: Bohr magnetons}: FIXED moment (Hund), e.g. {Au: 1}
-  volume_factor:                   # R  box = the cell at V0 x this in volume, e.g. 125 (Au fcc: 14.4 A to the images)
 
 thresholds:                        # O  pw.x thresholds (defaults shown)
   scf:

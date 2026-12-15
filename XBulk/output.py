@@ -134,12 +134,12 @@ def text(config, result):
     add(f"  k-point error: {k_error * 1000:+.2f} meV/atom   (crystal at {k_max})")
     add(f"  with E0 of the fit instead of the scf: "
         f"{result.cohesive_energy(fit.e0):.4f} eV/atom")
-    box = build_atoms(isolated_atom(config.elements[0], structure, config.atom_volume)).cell
+    box = build_atoms(isolated_atom(config.elements[0], structure, config.atom_distance)).cell
     spin = "noncollinear" if config.spin == "noncollinear" else "nspin = 2"
-    add(f"isolated atoms: the cell at V0 x {config.atom_volume:g} in volume "
-        f"({box.volume:.1f} A^3), shortest distance to an image "
-        f"{image_distance(box.array):.2f} A; Gamma only, nosym, {spin}")
-    add("  (the box is NOT converged: try a larger isolated_atoms.volume_factor to check)")
+    factor = box.volume / atoms.get_volume()
+    add(f"isolated atoms: the cell at V0 scaled to {image_distance(box.array):.2f} A between "
+        f"images ({box.volume:.1f} A^3, {factor:.1f} x the cell); Gamma only, nosym, {spin}")
+    add("  (the box is NOT converged: try a larger isolated_atoms.image_distance to check)")
     for element in config.elements:
         e_chosen, e_max = result.atom_energies[element]
         moment = result.atom_magnetizations[element]
