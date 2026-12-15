@@ -22,7 +22,7 @@ This is what makes input_template.yaml usable as it is.
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -94,6 +94,24 @@ THRESHOLDS = {
     "relax": {"etot_conv_thr": 1.0e-4, "forc_conv_thr": 1.0e-3},   # Ry, Ry/bohr, &CONTROL
     "vc_relax": {"press_conv_thr": 0.5},                           # kbar, &CELL
 }
+
+# The scf of the isolated atoms (step 6, workflow.Replay.calc_config): defaults of
+# the optional section isolated_atoms.electrons, written in the template, put on
+# top of the crystal's &ELECTRONS (qe.electrons and thresholds.scf). Decisions
+# of 2026-12-15 (user), from prove_XBulk/smearing_tests and mixing_tests_Ni:
+# - the atoms have integer occupations (occupations 'fixed', the physics, the same
+#   for every element); then a d shell with a small HOMO-LUMO gap (Ni: 66 meV)
+#   flips its occupations during the scf and stagnates at ~1e-7 Ry, while the
+#   crystal's conv_thr is 1e-8: no mixing setting fixed it;
+# - conv_thr 1e-6 Ry: stopping there changes the energy of the atom by <= 80
+#   micro-eV (Ni, Au), more than 10 times below a tolerance of 1 meV/atom;
+# - electron_maxstep: 500 for EVERY calculation (qe_input.DEFAULTS; user, 2026-12-15):
+#   Ni noncollinear crosses 1e-6 at iteration 205-266; a cap, not a cost (Ni
+#   collinear stops at 55), so no atom-specific value is needed.
+# A missing convergence of an atom is fixed by the user in that section, by the
+# algorithm only (mixing_beta, mixing_mode, diagonalization, ...), never by
+# changing the physics (user's principle, 2026-12-15).
+ATOM_ELECTRONS = {"conv_thr": 1.0e-6}
 
 # pw.x's max_seconds is this fraction of the time of the job (Config.max_seconds):
 # pw.x stops before SLURM kills the job, so that it writes its files and its
@@ -197,6 +215,9 @@ class Config:
     atom_distance: float           # Angstrom, shortest distance between an isolated atom and
                                    # its images: the box is the bulk cell at V0 scaled to it
                                    # (structure.isolated_atom)
+    # &ELECTRONS of the isolated atoms on top of the crystal's: ATOM_ELECTRONS
+    # with the user's isolated_atoms.electrons over it (workflow.Replay.calc_config)
+    atom_electrons: dict = field(default_factory=lambda: dict(ATOM_ELECTRONS))
     source: Path | None = None     # the YAML file that was read
 
     @property
@@ -341,7 +362,8 @@ def load_config(path):
     prefix (file name), starting_magnetization ({}), energy tolerance
     (1 meV/atom), volume_percent (None: the pressure is only reported),
     max_extra (10), max_restarts (DEFAULT_MAX_RESTARTS), eos (9 points, 0.05),
-    thresholds (THRESHOLDS), qe ({}), run_dir (the YAML's folder).
+    thresholds (THRESHOLDS), qe ({}), run_dir (the YAML's folder),
+    isolated_atoms.electrons (ATOM_ELECTRONS, the user's keys over it).
     """
     path = Path(path).resolve()
     base = path.parent
@@ -378,6 +400,9 @@ def load_config(path):
     _need(atoms, ("tot_magnetization", "image_distance"), "isolated_atoms")
     moment = _given(atoms["tot_magnetization"])
     _need(moment, elements, "isolated_atoms.tot_magnetization")
+    # the atoms' scf: ATOM_ELECTRONS with the user's isolated_atoms.electrons over it
+    atom_electrons = {**ATOM_ELECTRONS, **{str(k).lower(): _value(v)
+                                           for k, v in _given(atoms.get("electrons")).items()}}
 
     # thresholds: the user's values over THRESHOLDS, group by group
     user = _given(data.get("thresholds"))
@@ -411,6 +436,7 @@ def load_config(path):
         outdir=_folder(data["outdir"], base),
         atom_moment={element: moment[element] for element in elements},
         atom_distance=float(atoms["image_distance"]),
+        atom_electrons=atom_electrons,
         source=path,
     )
     # The k-point grids must respect the symmetry of the lattice. Imported

@@ -23,7 +23,7 @@
 #                      convergence; convergence lost -> new cutoff / grid and the
 #                      E(V) again
 #   7. isolated atoms  each element alone in the cell at V0 made larger
-#                      (isolated_atoms.volume_factor) -> cohesive energy
+#                      (isolated_atoms.image_distance) -> cohesive energy
 #   Output: <run_dir>/<prefix>/<prefix>_results.txt; every event in ~/.xbulk/xbulk.log
 #           and, for this run only, in <run_dir>/<prefix>/<prefix>.log
 #
@@ -207,7 +207,11 @@ starting_magnetization:                  # e.g. {Fe: 0.5}
 # crystal, Gamma only (an atom in a large box has no dispersion: every k-point
 # grid gives the energy of Gamma), nosym = .true. (pw.x imposes no symmetry: the
 # density of an open shell, e.g. C 2p2, takes its own, non-spherical shape, which
-# is lower in energy and is the usual reference of cohesive energies).
+# is lower in energy and is the usual reference of cohesive energies), and
+# INTEGER occupations (occupations = 'fixed', no smearing, for every element):
+# an atom has no Brillouin zone to integrate, and a smearing would keep an open
+# shell spherical with fractional occupations (C: 0.15 eV too high) and give
+# the free energy E - TS instead of E (prove_XBulk/smearing_tests).
 # The atom is always spin-polarized: nspin = 2 with spin none / collinear,
 # noncollinear with spin-orbit (as the crystal) with spin noncollinear. A free
 # atom is usually magnetic even when the crystal is not (Au 6s1: 1 Bohr magneton).
@@ -219,7 +223,7 @@ starting_magnetization:                  # e.g. {Fe: 0.5}
 #   noncollinear      the moment is FREE, started by XBulk; your value is the
 #                     EXPECTED one: the results file compares it with the moment
 #                     pw.x found and flags a difference above 0.25 Bohr magnetons
-#                     (the smearing makes it a bit smaller: Au 0.93 instead of 1;
+#                     (with integer occupations it is exact: Au 1.000, C 2.000;
 #                     a collapse, as Au 1.00 -> 0.05 in the old 15 A box, is flagged).
 # The results file gives E_coh with its cutoff and k-point errors, the moment
 # pw.x found for each atom, and the shortest distance between the atom and its
@@ -242,9 +246,24 @@ starting_magnetization:                  # e.g. {Fe: 0.5}
 #                  converged by XBulk: to check, change it and "XBulk run" again
 #                  with the same prefix: only the atoms are computed again (the
 #                  box is in their names).
+#   electrons      OPTIONAL, {key: value} of pw.x's &ELECTRONS for the atoms only,
+#                  on top of qe.electrons and thresholds.scf below. Default:
+#                  conv_thr 1e-6 Ry (the atoms' only default). Why: with integer
+#                  occupations a d shell with close levels (Ni: 66 meV between
+#                  the last occupied and the first empty one) flips them during
+#                  the scf and stagnates at ~1e-7 Ry, above the crystal's 1e-8;
+#                  stopping at 1e-6 changes the energy of the atom by < 0.1 meV
+#                  (prove_XBulk/mixing_tests_Ni). If an atom does not converge,
+#                  add here the ALGORITHM only: mixing_beta, mixing_mode,
+#                  mixing_ndim, diagonalization (the physics stays the same for
+#                  every element). The names of the atoms do not change: to
+#                  recompute them with new settings, delete the folder 6_atoms
+#                  of the run and "XBulk run" again with the same prefix.
 isolated_atoms:
   tot_magnetization:             # REQUIRED, e.g. {Au: 1}: fixed (collinear) / expected (noncollinear)
   image_distance:                # REQUIRED, e.g. 12 (Angstrom)
+  electrons:                     # OPTIONAL, the atoms' scf (default shown)
+    conv_thr: 1.0e-6             # Ry
 
 
 # #############################################################################
@@ -412,7 +431,7 @@ qe:
     # dftd3_threebody: true
   electrons:
     diagonalization: david
-    electron_maxstep: 200        # largest number of scf iterations
+    electron_maxstep: 500        # largest number of scf iterations: a cap, an scf stops when converged
     mixing_mode: local-TF        # plain | TF | local-TF
     mixing_beta: 0.33
   ions:

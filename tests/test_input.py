@@ -141,7 +141,7 @@ EVERY = {
                 "max_seconds      = 6480", "tstress          = .true."],
     "SYSTEM": ["occupations      = 'smearing'", "smearing         = 'gauss'",
                "degauss          = 0.02"],
-    "ELECTRONS": ["diagonalization  = 'david'", "electron_maxstep = 200",
+    "ELECTRONS": ["diagonalization  = 'david'", "electron_maxstep = 500",
                   "mixing_mode      = 'local-TF'", "mixing_beta      = 0.33",
                   "conv_thr         = 1e-08"],
 }

@@ -39,9 +39,10 @@ from .structure import build_atoms, image_distance, isolated_atom
 # (isolated_atoms.tot_magnetization) is flagged in the results file (text).
 MOMENT_TOLERANCE = 0.05
 # Bohr magnetons: in noncollinear the moment of an isolated atom is free
-# (workflow.Replay.calc_config) and the smearing makes it smaller than Hund's
-# value (Au: 0.92-0.93 instead of 1, prove_XBulk/spin_tests); a collapse to
-# another state (Au v2: 0.05) is far beyond this. Used by text.
+# (workflow.Replay.calc_config); with integer occupations it is Hund's value
+# (prove_XBulk/smearing_tests: Au 1.000, C 2.000; Ni 1.985-1.996 with spin-orbit;
+# with the old smearing Au was 0.93); a collapse to another state (Au v2: 0.05)
+# is far beyond this. Used by text.
 NONCOLLINEAR_TOLERANCE = 0.25
 
 # Bohr magnetons per cell: an absolute magnetization below this, after a start
@@ -186,6 +187,9 @@ def text(config, result):
     factor = box.volume / atoms.get_volume()
     add(f"isolated atoms: the cell at V0 scaled to {image_distance(box.array):.2f} A between "
         f"images ({box.volume:.1f} A^3, {factor:.1f} x the cell); Gamma only, nosym, {spin}")
+    scf = ", ".join(f"{k} = {v:g}" if isinstance(v, float) else f"{k} = {v}"
+                    for k, v in config.atom_electrons.items())
+    add(f"  integer occupations (occupations = 'fixed', no smearing); scf of the atoms: {scf}")
     add("  (the box is NOT converged: try a larger isolated_atoms.image_distance to check)")
     for element in config.elements:
         e_chosen, e_max = result.atom_energies[element]

@@ -39,6 +39,11 @@ user guide in README.md.
 - 2026-12-15 (later): magnetization rule "in doubt, start magnetic" (PLAN.md section 2, end);
   absolute magnetization of the crystal at V0 and a NOTE in the results file when it vanished
   (`output.magnetization_lines`, as in XSurf).
+- 2026-12-16: isolated atoms with integer occupations (occupations 'fixed'), optional
+  `isolated_atoms.electrons` (default conv_thr 1e-6, config.ATOM_ELECTRONS), electron_maxstep
+  500 for every calculation (PLAN.md section 2, cohesive energy; prove_XBulk/smearing_tests,
+  mixing_tests_Ni). Principle: physics the same for every element, non-convergence fixed only
+  by the scf algorithm.
 - Never run on a real cluster: next is the test cluster (README.md, PLAN.md section 6).
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries
   before stopping the run (today: a failure stops the run; `XBulk run` resubmits, at most

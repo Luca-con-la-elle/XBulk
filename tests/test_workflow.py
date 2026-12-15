@@ -445,26 +445,37 @@ def test_closed_shell_atom_has_no_starting_magnetization(make_config, cluster):
      ["tot_magnetization", "nspin"]),
 ])
 def test_isolated_atom_input(make_config, cluster, spin, moment, present, absent):
-    """The atom's spin (workflow.Replay.calc_config): always polarized (nspin = 2,
-    or noncollinear with spin-orbit as the crystal), the user's starting
-    fixed moment (tot_magnetization) as it is in collinear, not written in
-    noncollinear (free moment), starting_magnetization workflow.ATOM_START
-    (0.5) written by XBulk, nosym; the crystal's other
-    settings (here degauss) are kept, its own starting_magnetization (0.1) is
-    not used for the atom."""
-    atoms = {"tot_magnetization": {"Au": moment}, "image_distance": 12}
+    """The atom's input (workflow.Replay.calc_config): always polarized (nspin = 2,
+    or noncollinear with spin-orbit as the crystal), the user's fixed moment
+    (tot_magnetization) as it is in collinear, not written in noncollinear (free
+    moment), starting_magnetization workflow.ATOM_START (0.5) written by XBulk,
+    nosym; INTEGER occupations (occupations 'fixed': the crystal's smearing and
+    degauss are not written, prove_XBulk/smearing_tests); the scf of the atoms:
+    conv_thr 1e-6 (config.ATOM_ELECTRONS) instead of the crystal's 1e-8, and the
+    user's isolated_atoms.electrons (here mixing_beta 0.1) over the crystal's
+    qe.electrons (mixing_mode kept). The crystal's own starting_magnetization
+    (0.1) is not used for the atom; the crystal keeps its smearing."""
+    atoms = {"tot_magnetization": {"Au": moment}, "image_distance": 12,
+             "electrons": {"mixing_beta": 0.1}}
     config = make_config(spin=spin, starting_magnetization={"Au": 0.1}, isolated_atoms=atoms,
-                         qe={"system": {"degauss": 0.01}})
+                         qe={"system": {"degauss": 0.01}, "electrons": {"mixing_mode": "TF"}})
     run_to_end(config, cluster, Model(v0=17.0))
     folder = config.run_folder / "6_atoms"
     pwi = next(folder.glob("*/*.pwi")).read_text()
     assert pwi.count("starting_magnetization") == 1
     for text in present + ["starting_magnetization(1) = 0.5", "nosym            = .true.",
-                           "degauss          = 0.01", "K_POINTS automatic\n1 1 1  0 0 0",
+                           "occupations      = 'fixed'", "conv_thr         = 1e-06",
+                           "mixing_beta      = 0.1", "mixing_mode      = 'TF'",
+                           "electron_maxstep = 500", "K_POINTS automatic\n1 1 1  0 0 0",
                            "prefix           = 'Au_atom_Au_ecut_"]:
         assert text in pwi, text
-    for text in absent:
+    for text in absent + ["smearing", "degauss"]:
         assert text not in pwi, text
+    # the crystal is untouched: smearing, its degauss, conv_thr 1e-8, beta 0.33
+    crystal = next((config.run_folder / "1_ecut").glob("*/*.pwi")).read_text()
+    for text in ["occupations      = 'smearing'", "degauss          = 0.01",
+                 "conv_thr         = 1e-08", "mixing_beta      = 0.33"]:
+        assert text in crystal, text
 
 
 # ------------------------------------------- the pressure: only at V0, optional

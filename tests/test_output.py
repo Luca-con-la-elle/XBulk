@@ -39,6 +39,7 @@ def test_results_file(make_config, cluster):
                      "passes: relax 0, E(V) 1", "qe settings: system: degauss = 0.01",
                      "== Cohesive energy ==", f"= {result.cohesive[0]:.4f} eV/atom",
                      "the cell at V0 scaled to 12.00 A between images", "Gamma only, nosym, nspin = 2",
+                     "integer occupations (occupations = 'fixed', no smearing); scf of the atoms: conv_thr = 1e-06",
                      "magnetization 1.00 Bohr mag (fixed by your tot_magnetization 1)",
                      "tolerances: 1 meV/atom (every sweep and recheck)",
                      "pressure, at V0 only (recheck and sweeps there): 0.03 % of V0",

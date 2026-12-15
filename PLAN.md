@@ -178,17 +178,39 @@ E_coh = (E_bulk − Σᵢ nᵢ E_atom,i)/N, eV/atom, negative for a bound crysta
   the averaging of the spin-orbit part, the user's responsibility (use noncollinear; template
   note). So: nspin = 2 → `tot_magnetization` written, moment fixed; noncolin → not written, free
   from `workflow.ATOM_START`, the value is the expected moment, flagged in the results file
-  beyond `output.NONCOLLINEAR_TOLERANCE` = 0.25 µB (smearing: Au 0.93). Not used:
+  beyond `output.NONCOLLINEAR_TOLERANCE` = 0.25 µB (with the old smearing Au was 0.93; with integer occupations, 2026-12-16, the moment is exact). Not used:
   `constrained_magnetization = 'total'` (a penalty λ in the energy; only if the free moment fails).
   `starting_magnetization` is NOT asked (user, 2026-12-15: redundant with the fixed moment):
   XBulk writes `workflow.ATOM_START` = 0.5 for a moment ≠ 0 (with noncolin pw.x computes the
   magnetization only if one is not zero), nothing for a closed shell. The crystal's
   starting_magnetization is not used for the atoms. The results file shows the moment pw.x found (`parser.PwOutput.magnetization`).
+- **Integer occupations and the atoms' scf** (user's decisions of 2026-12-15, after
+  `prove_XBulk/smearing_tests` and `prove_XBulk/mixing_tests_Ni`): the atoms have
+  `occupations = 'fixed'` for every element and spin (the crystal keeps its smearing; "one
+  smearing throughout" is about systems with a Brillouin zone). With gauss 0.02 Ry the C and Si
+  atoms stayed spherical (2p 2/3 x 3; E is the same at degauss 0.02 / 0.005 / 0.001: the level is
+  pinned at E_F) and pw.x's F = E − TS was off by −63 / −149 meV from the integer, non-spherical
+  state (which is lower than the spherical one by 147 / 61 meV); Au (6s¹, a gap) equal to
+  'fixed' at degauss ≤ 0.005, −7.6 meV at 0.02. E = F + TS is NOT a correction (Au +41 meV).
+  pw.x 7.4.1 accepts 'fixed' with noncolin (Au 1.000, C 2.000 µB). The Ni atom stagnates at
+  ~1e-7 Ry with integer occupations (66 meV between the last occupied and the first empty level:
+  the order flips during the scf); no mixing setting fixed it (lower beta, plain, TF, ndim 16,
+  cg: worse or equal; the crystal's local-TF 0.33 is the best), but the energy is already
+  converged: stopping at 1e-6 changes it by ≤ 80 µeV. Hence `config.ATOM_ELECTRONS` =
+  {conv_thr: 1e-6}, the default of the optional `isolated_atoms.electrons`
+  (`config.Config.atom_electrons`; conv_thr goes into thresholds.scf, the other keys into
+  qe.electrons, `workflow.Replay.calc_config`), and `electron_maxstep` = 500 for every
+  calculation (`qe_input.DEFAULTS`; Ni noncollinear crosses 1e-6 at iteration 205-266; a cap,
+  not a cost). **The user's principle**: the physics is the same for every element; a missing
+  convergence is fixed only by the algorithm (mixing, diagonalization) in that section.
+  Ni noncollinear: different algorithms end in distinct integer solutions up to 0.87 meV
+  apart (near-degenerate d spinors with spin-orbit), below the tolerance of 1 meV/atom.
+  E_coh of the v3 runs with the atoms from 'fixed': Au −3.766 → −3.773, graphite D3 −7.834 →
+  −7.898, graphite no vdW ≈ −7.702 → −7.765 eV/atom.
 - Errors, free from the recheck: cutoff = E_coh with crystal and atoms at Emax − E_coh; k = (E_bulk(E*, Kmax)
   − E_bulk(E*, K*))/N (the atom has no k error).
 - Not converged: the box (the user changes `image_distance`; same prefix → only the atoms run again).
-  The smearing is the crystal's (one smearing throughout, decision of 2026-12-15); with a fixed
-  moment the occupations of a free atom are those of its two spin channels.
+  No smearing for the atoms (integer occupations, above); the crystal's smearing is its own.
 
 ### Fit (`eos.py`)
 Third-order Birch–Murnaghan, E(V) = E₀ + (9 V₀ B₀/16){[(V₀/V)^⅔ − 1]³ B₀′ + [(V₀/V)^⅔ − 1]²[6 − 4(V₀/V)^⅔]},
@@ -280,7 +302,12 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
   E = −295.45056554 Ry, P = 19.49 kbar), "Noncollinear calculation with spin-orbit" in the output
   with `spin: noncollinear`, the cost of a vc-relax `shape` at a volume that is already relaxed.
 
-### Additions of 2026-12-15 (written, awaiting the user's commit)
+### Additions of 2026-12-16 (written, awaiting the user's commit)
+
+- **Isolated atoms with integer occupations**, `isolated_atoms.electrons` (default conv_thr
+  1e-6), `electron_maxstep` 500 for every calculation (section 2, cohesive energy).
+
+### Additions of 2026-12-15
 
 - **Magnetization rule and note** (section 2, end): in doubt magnetic; absolute magnetization
   of the crystal at V0 and a NOTE in the results file when it vanished.

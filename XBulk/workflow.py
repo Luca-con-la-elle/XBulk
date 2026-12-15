@@ -260,6 +260,20 @@ class Replay:
               starting_magnetization: ATOM_START for a moment that is not zero
               (with noncolin pw.x computes the magnetization only if one is not
               zero), none for a closed shell (moment 0);
+          occupations = 'fixed' (decision of 2026-12-15, prove_XBulk/smearing_tests):
+              integer occupations, for every element and spin. In an atom there
+              is no Brillouin zone to integrate, so the crystal's smearing has no
+              physical role, and it changes the state: with gauss 0.02 Ry a
+              degenerate open shell stays spherical with fractional occupations
+              (C 2p-up 2/3 x 3: 147 meV above the integer state; Si 61 meV) and
+              pw.x's energy is the free energy F = E - TS (C: -TS = -0.21 eV);
+              with a gap (Au 6s1) a small smearing and 'fixed' agree exactly;
+          the scf (config.Config.atom_electrons = config.ATOM_ELECTRONS with the
+              user's isolated_atoms.electrons): conv_thr into thresholds.scf
+              (qe_input._settings applies the thresholds after qe, so a conv_thr
+              in qe.electrons alone would be overwritten), every other key into
+              qe.electrons, on top of the crystal's (e.g. mixing_beta for an atom
+              that does not converge: the algorithm, never the physics);
           nosym = .true.: pw.x uses no symmetry at all, the density of the atom
               is free to take any shape (the box, structure.isolated_atom, has
               the symmetry of the bulk lattice). Why not the spherical atom: with
@@ -267,21 +281,30 @@ class Replay:
               with a non-spherical density and integer occupations of its p (or
               d) orbitals; that symmetry-broken atom is the usual reference of
               cohesive energies. An s shell (Au 6s1) is spherical anyway.
-        Every other setting (qe, smearing, vdW, thresholds) is the crystal's.
+        Every other setting (qe, vdW, the other thresholds) is the crystal's.
         Used by name and _submit."""
         config = replace(self.config, structure=calc.structure)
         if calc.atom is None:
             return config
         element = calc.atom
         spin = "noncollinear" if config.spin == "noncollinear" else "collinear"
-        system = {**config.qe.get("system", {}), "nosym": True}
+        system = {k: v for k, v in config.qe.get("system", {}).items()
+                  if k not in ("smearing", "degauss")}
+        system.update(nosym=True, occupations="fixed")
         if spin == "collinear":                  # noncollinear: free, see above
             system["tot_magnetization"] = config.atom_moment[element]
         start = {element: ATOM_START} if config.atom_moment[element] else {}
+        # the atoms' scf: keys of thresholds.scf (conv_thr) there, the rest in qe.electrons
+        scf_keys = config.thresholds["scf"].keys()
+        thresholds = {**config.thresholds, "scf": {
+            **config.thresholds["scf"],
+            **{k: v for k, v in config.atom_electrons.items() if k in scf_keys}}}
+        electrons = {**config.qe.get("electrons", {}),
+                     **{k: v for k, v in config.atom_electrons.items() if k not in scf_keys}}
         return replace(config, prefix=f"{config.prefix}_atom_{element}",
                        pseudos={element: config.pseudos[element]}, spin=spin,
-                       starting_magnetization=start,
-                       qe={**config.qe, "system": system})
+                       starting_magnetization=start, thresholds=thresholds,
+                       qe={**config.qe, "system": system, "electrons": electrons})
 
     def name(self, calc):
         """The calculation's name (qe_input.calculation_name), at its structure."""

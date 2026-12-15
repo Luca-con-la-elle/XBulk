@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from XBulk.config import (MAX_SECONDS_FRACTION, MODES, THRESHOLDS, ConfigError, load_config,
+from XBulk.config import (ATOM_ELECTRONS, MAX_SECONDS_FRACTION, MODES, THRESHOLDS, ConfigError, load_config,
                           walltime_seconds)
 from XBulk.qe_input import CALCULATIONS, DEFAULTS
 
@@ -47,6 +47,7 @@ def test_base_input_and_defaults(write):
     assert (config.energy_tol, config.volume_tol, config.max_extra) == (1.0, None, 10)
     assert config.max_restarts == 20
     assert config.atom_moment == {"Au": 1} and config.atom_distance == 12
+    assert config.atom_electrons == ATOM_ELECTRONS        # isolated_atoms.electrons not given
     assert (config.eos_points, config.volume_range) == (9, 0.05)
     assert config.thresholds == THRESHOLDS
     assert config.qe == {} and config.starting_magnetization == {}
@@ -174,6 +175,14 @@ def test_template_as_written(write):
     assert "$XBULK_NAME.pwi" in config.cluster
 
 
+def test_atom_electrons(write):
+    """isolated_atoms.electrons: the user's keys over config.ATOM_ELECTRONS,
+    key names in lower case (as qe), numbers written as text read as numbers."""
+    atoms = {**BASE["isolated_atoms"], "electrons": {"Mixing_Beta": 0.1, "conv_thr": "1e-7"}}
+    config = load_config(write({**BASE, "isolated_atoms": atoms}))
+    assert config.atom_electrons == {"conv_thr": 1e-7, "mixing_beta": 0.1}
+
+
 def test_short_input_is_the_template(write):
     """input_short.yaml has exactly the entries and values of input_template.yaml
     (only the comments differ): a change to one must be made in the other."""
@@ -191,6 +200,7 @@ def test_template_shows_the_defaults(write):
     assert config.qe["control"] == without_restart
     for namelist in ("system", "electrons", "ions", "cell"):
         assert config.qe[namelist] == DEFAULTS[namelist], namelist
+    assert config.atom_electrons == ATOM_ELECTRONS          # isolated_atoms.electrons
 
 
 @pytest.mark.parametrize("name", ["Au_fcc.yaml", "Au_hex.yaml"])

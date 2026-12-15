@@ -102,8 +102,9 @@ At the end, every element is computed alone in a box: the cell of the crystal at
 shape, scaled until the atom is `isolated_atoms.image_distance` Å from its periodic images
 (Au fcc, 12 Å: 1220 Å³; an elongated cell wastes volume along its long axis), `nosym` (no symmetry imposed: an open shell such as C 2p² takes a non-spherical shape,
 lower in energy, the usual reference), Γ only (an atom in a large box has no dispersion),
-same pseudopotential, dual and `qe` settings as the crystal, at the chosen cutoff and at the
-most converged one:
+**integer occupations** (`occupations = 'fixed'`, no smearing: see below), same
+pseudopotential, dual and `qe` settings as the crystal, at the chosen cutoff and at the most
+converged one:
 
 E_coh = (E_bulk − Σᵢ nᵢ E_atom,i) / N   (eV/atom, negative for a bound crystal)
 
@@ -114,10 +115,23 @@ noncollinear with spin-orbit like the crystal). You give its moment in
   cutoff;
 - spin noncollinear: pw.x accepts `tot_magnetization` only with nspin = 2, so the moment is
   free and your value is the expected one; the results file flags a moment more than 0.25
-  Bohr magnetons away (the smearing makes it a bit smaller: Au 0.93; a collapse to another
-  state, as Au 1.00 → 0.05 in an old test, is flagged).
+  Bohr magnetons away (with integer occupations it is exact: Au 1.000, C 2.000; a collapse
+  to another state, as Au 1.00 → 0.05 in an old test, is flagged).
 
 XBulk writes `starting_magnetization` = 0.5 by itself (nothing for a closed shell, moment 0).
+
+**Why integer occupations, and the atoms' scf.** In an atom there is no Brillouin zone to
+integrate, so a smearing has no physical role, and it changes the result: with the crystal's
+gauss 0.02 Ry an open shell such as C 2p² stays spherical with fractional occupations (2/3 in
+each 2p level), 0.15 eV above the integer, non-spherical state (Si 0.06 eV), and pw.x's
+energy is E − TS instead of E (`prove_XBulk/smearing_tests`). With integer occupations a d shell
+with close levels (Ni) converges more slowly and stops improving at ~1e-7 Ry, so the atoms
+have their own `conv_thr` = 1e-6 Ry (an energy error below 0.1 meV,
+`prove_XBulk/mixing_tests_Ni`), written in the optional section `isolated_atoms.electrons`
+of the template. If an atom does not converge, add there the scf **algorithm** only
+(`mixing_beta`, `mixing_mode`, `mixing_ndim`, `diagonalization`): the physics stays the same
+for every element. These settings are not in the names of the atoms: to recompute them,
+delete the run's `6_atoms` folder and `XBulk run` again with the same prefix.
 
 **The crystal's `starting_magnetization`: in doubt, start magnetic.** With every value 0 a
 magnetic state can never appear (it is a constraint, not a guess); a magnetic start can lose its

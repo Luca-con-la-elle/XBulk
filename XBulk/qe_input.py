@@ -51,7 +51,9 @@ CALCULATIONS = tuple(PW_CALCULATION)
 # - system: smearing for metals (degauss in Ry). No van der Waals correction
 #   (decision of 2026-12-12): it is a choice of the functional, not needed by a
 #   bulk calculation as such; add vdw_corr in qe.system to use it.
-# - electrons: Davidson, at most 200 scf iterations, local-TF mixing, beta 0.33.
+# - electrons: Davidson, at most 500 scf iterations (a cap, not a cost: an scf
+#   stops when it converges; 500 after prove_XBulk/mixing_tests_Ni, where the Ni
+#   atom needed 205-266; user, 2026-12-15), local-TF mixing, beta 0.33.
 # - ions / cell: BFGS for the atoms and the cell; written only in the
 #   calculations that move them (_settings).
 # No dipole correction: a bulk cell is periodic in 3D and has no vacuum.
@@ -59,7 +61,7 @@ DEFAULTS = {
     "control": {"restart_mode": "from_scratch", "disk_io": "low", "tstress": True,
                 "tprnfor": True, "nstep": 200},
     "system": {"occupations": "smearing", "smearing": "gauss", "degauss": 0.02},
-    "electrons": {"diagonalization": "david", "electron_maxstep": 200,
+    "electrons": {"diagonalization": "david", "electron_maxstep": 500,
                   "mixing_mode": "local-TF", "mixing_beta": 0.33},
     "ions": {"ion_dynamics": "bfgs"},
     "cell": {"cell_dynamics": "bfgs"},
@@ -105,6 +107,12 @@ def _settings(config, ecutwfc, calculation, prefix, outdir, restart=False):
     for namelist, used_by in ONLY_FOR.items():
         if pw_calculation not in used_by:
             settings[namelist] = {}
+    # Integer occupations (the isolated atoms, workflow.Replay.calc_config): the
+    # smearing of DEFAULTS has no meaning there; pw.x would ignore it, but the
+    # input shows only what is used
+    if settings["system"].get("occupations") == "fixed":
+        settings["system"].pop("smearing", None)
+        settings["system"].pop("degauss", None)
     settings["control"].update(calculation=pw_calculation, prefix=prefix, outdir=str(outdir),
                                pseudo_dir=str(config.pseudo_dir))
     if restart:
