@@ -119,3 +119,35 @@ def test_upf_note_on_real_files():
     assert upf_note(pseudo("Au.upf")).startswith("Au.upf: NC (usual dual 4)")
     note = upf_note(pseudo(PAW_H))
     assert "PAW" in note and "suggested ecutwfc 46 Ry, ecutrho 221 Ry" in note
+
+
+def test_magnetization_note(make_config, cluster):
+    """The rule of PLAN.md (user, 2026-12-15) in the results file: spin none
+    says nothing; a magnetic start whose moment vanished gets the NOTE
+    (Au: non-magnetic); a real moment does not; every starting_magnetization 0
+    is non-magnetic by construction. Result.crystal_magnetization comes from
+    the scf at V0 (the fake pw.x prints Model.crystal_moment)."""
+    from dataclasses import replace
+    from XBulk.output import magnetization_lines, text
+    config = make_config()                                   # spin none
+    status, result, _ = run_to_end(config, cluster, Model(v0=17.0))
+    assert status == "done" and "magnetization of the crystal" not in text(config, result)
+
+    # another prefix: the names do not contain the spin, so the same prefix
+    # would reuse the outputs of the run above (computed once, PLAN.md)
+    config = make_config(prefix="Au_mag", spin="collinear", starting_magnetization={"Au": 0.1})
+    status, result, _ = run_to_end(config, cluster, Model(v0=17.0))
+    assert status == "done" and result.crystal_magnetization == 0.0
+    vanished = text(config, result)
+    assert "magnetization of the crystal at V0: absolute 0.00 Bohr mag per cell" in vanished
+    assert "NOTE: the magnetization vanished (absolute < 0.05)" in vanished
+    assert "spin: none (about 2x faster)" in vanished
+    magnetic = text(config, replace(result, crystal_magnetization=0.6))
+    assert "absolute 0.60" in magnetic and "vanished" not in magnetic
+
+    noncolin = magnetization_lines("noncollinear", {"Au": 0.1}, 0.0)
+    assert "starting_magnetization 0 (no magnetization density" in noncolin[1]
+    closed = magnetization_lines("noncollinear", {}, None)
+    assert closed == ["magnetization of the crystal: not computed (every starting_magnetization 0: "
+                      "non-magnetic by construction, a magnetic state cannot appear)"]
+    assert magnetization_lines("collinear", {"Au": 0.0}, 0.0)[0].endswith("cannot appear)")

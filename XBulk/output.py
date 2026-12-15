@@ -2,7 +2,8 @@
 
 Written once, when the walk of workflow.py reaches its end (workflow.advance,
 before "DONE" in the log). Plain text, for a person to read:
-  1. the run: mode, crystal, pseudopotentials;
+  1. the run: mode, crystal, pseudopotentials, and the magnetization of the
+     crystal at V0 with a note on the rule of PLAN.md (magnetization_lines);
   2. the equilibrium at V0, from the Birch-Murnaghan fit: V0, E0, B0, B0' with
      their errors, and the lattice parameters and atoms of the structure at V0
      (the result of the calculations at V0; for mode scf the input cell scaled);
@@ -42,6 +43,12 @@ MOMENT_TOLERANCE = 0.05
 # value (Au: 0.92-0.93 instead of 1, prove_XBulk/spin_tests); a collapse to
 # another state (Au v2: 0.05) is far beyond this. Used by text.
 NONCOLLINEAR_TOLERANCE = 0.25
+
+# Bohr magnetons per cell: an absolute magnetization below this, after a start
+# with some starting_magnetization, means that the moment vanished: the crystal
+# is non-magnetic with these settings (magnetization_lines; user, 2026-12-15).
+# The order of MOMENT_TOLERANCE; a real moment is tenths of a Bohr magneton or more.
+VANISHED_MOMENT = 0.05
 
 # Usual ecutrho / ecutwfc per kind of pseudopotential (UPF pseudo_type).
 USUAL_DUAL = {"NC": "4", "SL": "4", "US": "8-12", "PAW": "8-12"}
@@ -96,6 +103,37 @@ def _volume_error(dp, b0, volume_tol):
     return f"{abs(dp):8.4f} kbar = {percent:.3f} % of V0{note}"
 
 
+def magnetization_lines(spin, starting_magnetization, absolute, what="the crystal"):
+    """The lines on the magnetization of `what` for the results file: its
+    absolute magnetization and a note from the rule of PLAN.md (user,
+    2026-12-15). The rule: in doubt, start magnetic. A start with every
+    starting_magnetization 0 is not a starting point but a constraint (pw.x
+    then has no magnetization density in noncollinear, and in collinear the
+    two spins stay equal): a magnetic state can never appear. A magnetic start
+    can lose its moment; if it did, the system is non-magnetic with these
+    settings, and the same result comes faster without the magnetization.
+    spin: config.spin; absolute: Bohr mag. per cell or None (not computed).
+    [] for spin none. Used by text (and by XSurf's output, copied)."""
+    if spin == "none":
+        return []
+    started = any(value for value in starting_magnetization.values())
+    if not started:
+        return [f"magnetization of {what}: not computed (every starting_magnetization 0: "
+                "non-magnetic by construction, a magnetic state cannot appear)"]
+    if absolute is None:
+        return [f"magnetization of {what}: ? (not found in the pw.x output)"]
+    lines = [f"magnetization of {what}: absolute {absolute:.2f} Bohr mag per cell"]
+    if absolute < VANISHED_MOMENT:
+        faster = ("starting_magnetization 0 (no magnetization density, time reversal: "
+                  "~10x faster, and no scf noise of m(r) in a vacuum)"
+                  if spin == "noncollinear" else "spin: none (about 2x faster)")
+        lines.append(f"NOTE: the magnetization vanished (absolute < {VANISHED_MOMENT:g}): "
+                     f"{what} is non-magnetic with these settings. Starting magnetic was "
+                     f"right (in doubt, start magnetic); for this system {faster} gives the "
+                     "same result.")
+    return lines
+
+
 def text(config, result):
     """The text of the results file (see the module docstring). Used by write."""
     fit, n = result.fit, result.n_atoms
@@ -108,6 +146,9 @@ def text(config, result):
     add(f"mode: {config.mode}    spin: {config.spin}    atoms per cell: {n}")
     add("pseudopotentials: " + ", ".join(f"{e} {config.pseudos[e]}" for e in config.elements)
         + f"  (folder {config.pseudo_dir})")
+    for line in magnetization_lines(config.spin, config.starting_magnetization,
+                                    result.crystal_magnetization, "the crystal at V0"):
+        add(line)
 
     add("\n== Equilibrium (Birch-Murnaghan fit) ==")
     add(f"V0  = {fit.v0:.4f} +- {fit.v0_error:.4f} A^3 per cell"

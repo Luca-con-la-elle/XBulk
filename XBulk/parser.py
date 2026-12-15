@@ -53,6 +53,10 @@ SYMMETRIES = re.compile(r"(\d+)\s+Sym\. Ops\.")
 # "total magnetization = 1.00 Bohr mag/cell" (nspin = 2) or with three numbers,
 # the vector (noncollinear); printed at every scf iteration: the last is the final one
 MAGNETIZATION = re.compile(rf"total magnetization\s*=\s*((?:{NUMBER}\s+){{1,3}})Bohr mag/cell")
+# "absolute magnetization = 0.54 Bohr mag/cell": the integral of |m(r)|, at every
+# scf iteration (nspin = 2 and noncollinear with magnetization); 0 only if there
+# is no moment anywhere (the total is 0 also for an antiferromagnet)
+ABS_MAGNETIZATION = re.compile(rf"absolute magnetization\s*=\s*({NUMBER})\s*Bohr mag/cell")
 # celldm(1) is alat in bohr with 6 decimals ("lattice parameter (alat)" has only 4)
 ALAT = re.compile(rf"celldm\(1\)\s*=\s*({NUMBER})")
 # "a(1) = (  -0.500000   0.000000   0.500000 )", in units of alat
@@ -103,6 +107,11 @@ class PwOutput:
     magnetization: float | None = None  # last total magnetization, Bohr magnetons per cell
                                    # (the length of the vector if noncollinear); None
                                    # without spin. Shown for the isolated atoms (output.text)
+    abs_magnetization: float | None = None  # last absolute magnetization, Bohr magnetons
+                                   # per cell; None if pw.x computed no magnetization
+                                   # (nspin = 1, or noncollinear with every
+                                   # starting_magnetization 0). For workflow.Result and
+                                   # output.magnetization_lines (the rule of PLAN.md)
 
     @property
     def energy(self):
@@ -258,6 +267,7 @@ def parse_text(text, calculation="scf"):
         cell=cell,
         positions=positions,
         magnetization=magnetization,
+        abs_magnetization=_last(ABS_MAGNETIZATION, text),
     )
 
 

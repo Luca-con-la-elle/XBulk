@@ -223,3 +223,18 @@ def test_magnetization(lines, expected):
     """PwOutput.magnetization: the last total magnetization (output.text, isolated atoms)."""
     text = "\n".join(lines + ["!    total energy              =     -10.0 Ry", "   JOB DONE."])
     assert parse_text(text).magnetization == expected
+
+
+def test_absolute_magnetization():
+    """PwOutput.abs_magnetization: the last "absolute magnetization" (the
+    integral of |m|: 0 only without any moment, also for an antiferromagnet
+    whose total is 0); None if pw.x computed no magnetization. Lines of the
+    real noncollinear Au slab of prove_XSurf/debug_noncolin (A_reference)."""
+    lines = ["     total magnetization       =     0.00     0.00     0.45 Bohr mag/cell",
+             "     absolute magnetization    =     0.54 Bohr mag/cell",
+             "     total magnetization       =    -0.00     0.00    -0.00 Bohr mag/cell",
+             "     absolute magnetization    =     0.00 Bohr mag/cell"]
+    end = ["!    total energy              =     -10.0 Ry", "   JOB DONE."]
+    assert parse_text("\n".join(lines + end)).abs_magnetization == 0.0
+    assert parse_text("\n".join(lines[:2] + end)).abs_magnetization == 0.54
+    assert parse_text("\n".join(end)).abs_magnetization is None

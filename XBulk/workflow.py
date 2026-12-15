@@ -144,6 +144,10 @@ class Result:
                                    # reported as volume errors (output.text)
     atom_energies: dict            # element -> (eV at ecut, eV at ecut_max), isolated atom
     atom_magnetizations: dict      # element -> total magnetization found by pw.x (Bohr mag.)
+    crystal_magnetization: float | None = None   # absolute magnetization of the crystal at
+                                   # V0 (the scf of the last recheck at the chosen values,
+                                   # Bohr mag. per cell); None if pw.x computed none.
+                                   # For output.magnetization_lines
 
     @property
     def composition(self):
@@ -589,7 +593,8 @@ class Replay:
             deviation=tuple(pressure_deviation(fit, volumes, pressures).tolist()),
             structure=at, relax_passes=relax_passes, eos_passes=eos_passes,
             bulk_energies=tuple(o.energy for o in checked),
-            bulk_pressures=tuple(o.pressure for o in checked), atom_energies=atom_energies, atom_magnetizations=moments)
+            bulk_pressures=tuple(o.pressure for o in checked), atom_energies=atom_energies,
+            atom_magnetizations=moments, crystal_magnetization=checked[0].abs_magnetization)
 
     def start_at_v0(self, centre, outputs, v0, point_kind):
         """The structure at V0 where the calculations at V0 start: with vc-relax

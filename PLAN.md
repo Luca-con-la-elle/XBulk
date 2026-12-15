@@ -202,6 +202,27 @@ one, B_relaxed = V d²E(V, η*(V))/dV² = B_fixed − V (∂²E/∂V∂η)²/(�
 An scf E(V) gives B_fixed, too large when c/a (or free atomic positions) follow the volume; for
 cubic crystals with atoms fixed by symmetry the two are equal.
 
+### Magnetization: the rule (decision of 2026-12-15, the same in XSurf)
+
+- **In doubt, start magnetic.** A start with every `starting_magnetization` 0 is not a starting
+  point but a constraint: in noncollinear pw.x has no magnetization density m(r) at all
+  (domag = false), in collinear the two spins stay equal; a magnetic state can never appear. A
+  magnetic start can lose its moment (prove_XSurf/debug_noncolin: Au slab, 0.1 → 0, the same
+  energy as the non-magnetic one within 0.03 meV/atom). Non-magnetic starts only for systems
+  known to be non-magnetic (Au, closed-shell molecules); always magnetic where bonds may break
+  or open-shell species may form (dissociations, radicals, interfaces).
+- **The cost of a magnetic start** when the moment vanishes: ~10x in noncollinear (m(r) and no
+  time reversal: 4m20s vs 27s on the Au slab), ~2x in collinear; and with a vacuum, GGA and a
+  vanished m(r) an scf noise floor of ~2e-9 Ry (debug_noncolin: it needs all three), below
+  conv_thr 1e-8.
+- **The software does not decide**: no automatic switch (a surface or an interface may be
+  magnetic where the bulk is not: a hidden switch would give silently wrong energies). The
+  results file gives the absolute magnetization of the crystal at V0 (`parser.PwOutput.abs_magnetization`,
+  `workflow.Result.crystal_magnetization`) and `output.magnetization_lines`: a NOTE when a
+  magnetic start ended below `output.VANISHED_MOMENT` (0.05 Bohr mag per cell: the system is
+  non-magnetic with these settings, next time a non-magnetic start gives the same result,
+  faster), and "non-magnetic by construction" when every starting_magnetization is 0.
+
 ## 3. Conventions
 
 - Internal units Å and eV; ecutwfc, ecutrho, degauss in Ry; pressure kbar; B₀ GPa.
@@ -260,6 +281,9 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
   with `spin: noncollinear`, the cost of a vc-relax `shape` at a volume that is already relaxed.
 
 ### Additions of 2026-12-15 (written, awaiting the user's commit)
+
+- **Magnetization rule and note** (section 2, end): in doubt magnetic; absolute magnetization
+  of the crystal at V0 and a NOTE in the results file when it vanished.
 
 - **Pressure tolerance relative to the volume** (section 2): `volume_percent`, B₀ of the fit;
   revised the same day: sweeps on the energy alone, probe removed, `volume_percent` optional

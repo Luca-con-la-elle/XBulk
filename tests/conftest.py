@@ -13,6 +13,8 @@ cutoff, the grid and the volume: it decides where the sweeps converge.
 An isolated atom of step 6 (its prefix has "_atom_") gets the energy
 Model.e_atom plus the same offset, zero pressure, and the magnetization of
 its input (tot_magnetization, or 0.4 if only starting_magnetization is set).
+A crystal whose input has a starting_magnetization prints an absolute
+magnetization: Model.crystal_moment (0: a non-magnetic crystal, as Au).
 A calculation stopped by max_seconds (kind "timeout", any kind of calculation):
 only "Maximum CPU time exceeded" and "JOB DONE.", as pw.x at max_seconds before
 the end of its first scf; kind "stagnating": the same, plus "convergence NOT
@@ -83,14 +85,17 @@ class Model:
     pulay(v_in, v_out): kbar added to the final pressure of a vc-relax 'all'
     that went from volume v_in to v_out (Angstrom^3 per cell): the residual
     stress of the final scf of a real pw.x when the cell changed a lot
-    (workflow.Replay.repeat_vc_relax); 0 by default."""
+    (workflow.Replay.repeat_vc_relax); 0 by default.
+    crystal_moment: absolute magnetization of the crystal (Bohr mag. per cell),
+    printed when its input has a starting_magnetization (output.magnetization_lines)."""
 
     def __init__(self, e0=-3.2, v0=17.0, b0=166.0, b0_prime=5.8, offset=None, gamma=0.0,
-                 e_atom=0.4, pulay=None):
+                 e_atom=0.4, pulay=None, crystal_moment=0.0):
         self.e0, self.v0, self.b0, self.b0_prime, self.gamma = e0, v0, b0, b0_prime, gamma
         self.e_atom = e_atom
         self.offset = offset or (lambda ecutwfc, kpoints, volume: 0.0)
         self.pulay = pulay or (lambda v_in, v_out: 0.0)
+        self.crystal_moment = crystal_moment
 
 
 def read_input(path):
@@ -110,6 +115,7 @@ def read_input(path):
             "prefix": re.search(r"prefix\s*=\s*'([^']+)'", text)[1],
             "moment": float(moment[1]) if moment else
             (0.4 if "starting_magnetization" in text else None),
+            "magnetic": "starting_magnetization" in text,
             "dofree": dofree[1] if dofree else None,
             "ecutwfc": float(re.search(r"ecutwfc\s*=\s*([\d.]+)", text)[1]),
             "kpoints": tuple(int(n) for n in kpoints),
@@ -163,6 +169,8 @@ def fake_output(model, inp, reference, kind="ok"):
              f"     unit-cell volume          =     {v_in / Bohr ** 3:.8f} (a.u.)^3",
              f"     kinetic-energy cutoff     =     {inp['ecutwfc']:.4f}  Ry",
              f"!    total energy              = {energy / Ry:20.10f} Ry"]
+    if inp["magnetic"]:
+        lines.insert(-1, f"     absolute magnetization    =     {model.crystal_moment:.2f} Bohr mag/cell")
     if inp["calculation"] in ("relax", "vc-relax"):
         lines += ["     bfgs converged in   3 scf cycles and   2 bfgs steps",
                   "Begin final coordinates"]

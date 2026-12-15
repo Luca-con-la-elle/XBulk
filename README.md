@@ -118,6 +118,13 @@ noncollinear with spin-orbit like the crystal). You give its moment in
   state, as Au 1.00 → 0.05 in an old test, is flagged).
 
 XBulk writes `starting_magnetization` = 0.5 by itself (nothing for a closed shell, moment 0).
+
+**The crystal's `starting_magnetization`: in doubt, start magnetic.** With every value 0 a
+magnetic state can never appear (it is a constraint, not a guess); a magnetic start can lose its
+moment. The results file gives the absolute magnetization of the crystal at V₀, with a NOTE
+when it vanished: the system is non-magnetic with these settings, and next time a start with 0
+gives the same result faster (~10× in noncollinear). Non-magnetic starts only for systems you
+know are non-magnetic; always magnetic where bonds may break or radicals may form.
 With a fully relativistic pseudopotential and spin none / collinear, pw.x averages away the
 spin-orbit part: for heavy elements this can fail (the Au atom with nspin = 2 stopped at the
 first diagonalization): use spin noncollinear with such pseudopotentials.
@@ -210,7 +217,7 @@ restarts goes on from where it is at the next `XBulk run` (give more `--time` or
 Only these things besides the folders of the calculations:
 
 - **the results**: `<run_dir>/<prefix>/<prefix>_results.txt` — V₀, E₀, B₀, B₀′ with their
-  errors; lattice parameters, primitive vectors and atoms at V₀; the cohesive energy with its
+  errors; the magnetization of the crystal (a NOTE if it vanished); lattice parameters, primitive vectors and atoms at V₀; the cohesive energy with its
   cutoff and k-point errors, the isolated atoms and their box; the errors compared with your
   tolerances (rms of the energies of the fit; as volume errors dV/V = dP/B₀, the largest
   difference between the pressure of pw.x and the one of the fit and the pressure

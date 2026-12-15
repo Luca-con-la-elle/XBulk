@@ -23,8 +23,6 @@ eos: {n_points: 9, volume_range: 0.05}   # volumes from 0.95 to 1.05 x the start
 isolated_atoms:
   tot_magnetization: {Au: 1}             # 5d10 6s1: one unpaired electron, moment fixed
   image_distance: 12                     # A to the images: box = fcc cell at V0 scaled, ~1220 A^3
-thresholds:
-  scf: {conv_thr: 1.0e-9}
 qe:
   control: {disk_io: nowf}               # do not save the wavefunctions at all
   system: {occupations: smearing, smearing: gauss, degauss: 0.02}

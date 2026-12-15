@@ -183,6 +183,14 @@ spin:
 # Values from -1 (all spins down) to 1 (all up); elements left out start at 0.
 # Written as starting_magnetization(i), i = position of the element in
 # ATOMIC_SPECIES (qe_input._set_magnetization: ASE would write 0.0).
+# The rule (PLAN.md, 2026-12-15): IN DOUBT, START MAGNETIC. Every value 0 is not
+# a starting point but a constraint: a magnetic state can never appear (in
+# noncollinear pw.x then has no magnetization density at all). A magnetic start
+# can lose its moment: the results file gives the absolute magnetization of the
+# crystal at V0 and a NOTE if it vanished (then this system is non-magnetic with
+# these settings, and a start with 0 gives the same result: ~10x faster in
+# noncollinear, ~2x with spin none instead of collinear). Leave it empty (or 0)
+# only for systems known to be non-magnetic.
 starting_magnetization:                  # e.g. {Fe: 0.5}
 
 

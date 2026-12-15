@@ -20,7 +20,7 @@ pseudo_dir:                        # R  folder of the UPF files
 pseudos:                           # R  {Element: file, ...}
 dual:                              # R  ecutrho / ecutwfc: 4 NC, 8-12 US/PAW
 spin:                              # R  none | collinear | noncollinear (with spin-orbit)
-starting_magnetization:            # O  {Element: -1..1}
+starting_magnetization:            # O  {Element: -1..1}; in doubt magnetic (template)
 isolated_atoms:                    # R  for the cohesive energy
   tot_magnetization:               # R  {Element: Bohr magnetons}, Hund, e.g. {Au: 1}: fixed (collinear) / expected (noncollinear)
   image_distance:                  # R  Angstrom between the atom and its images (box = cell at V0 scaled), e.g. 12
