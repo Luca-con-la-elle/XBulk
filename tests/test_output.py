@@ -70,6 +70,21 @@ def test_moment_not_applied_is_flagged(make_config, cluster):
     assert "NOT the fixed one: pw.x did not apply tot_magnetization" in text(config, collapsed)
 
 
+def test_noncollinear_moment_is_the_expected_one(make_config, cluster):
+    """Noncollinear: the moment is free and your value the expected one; Au at
+    0.93 (smearing, spin tests) is within NONCOLLINEAR_TOLERANCE, a collapse to
+    0.05 (Au v2) is flagged."""
+    from dataclasses import replace
+    from XBulk.output import text
+    config = make_config(spin="noncollinear")
+    status, result, _ = run_to_end(config, cluster, Model(v0=17.0))
+    assert status == "done"
+    good = text(config, replace(result, atom_magnetizations={"Au": 0.93}))
+    assert "free, noncollinear; expected 1)" in good and "NOT the expected" not in good
+    collapsed = text(config, replace(result, atom_magnetizations={"Au": 0.05}))
+    assert "NOT the expected one: another magnetic state?" in collapsed
+
+
 def test_pressure_only_reported_without_volume_percent(make_config, cluster):
     """No volume_percent: the pressure differences are given as volume errors,
     without a judgement, and the tolerances say that the pressure is no criterion."""

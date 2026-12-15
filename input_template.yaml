@@ -168,6 +168,11 @@ dual:
 #   noncollinear  magnetization in any direction, WITH spin-orbit
 #                 (noncolin = .true., lspinorb = .true.): needs fully
 #                 relativistic pseudopotentials
+# With a FULLY RELATIVISTIC pseudopotential and spin none / collinear, pw.x
+# averages away the spin-orbit part: fine for light elements (C), but for heavy
+# ones it can fail: the isolated Au atom with nspin = 2 stopped at the first
+# diagonalization ("c_bands: too many bands are not converged",
+# prove_XBulk/spin_tests). With such pseudopotentials use noncollinear (your choice).
 spin:
 
 
@@ -198,22 +203,27 @@ starting_magnetization:                  # e.g. {Fe: 0.5}
 # The atom is always spin-polarized: nspin = 2 with spin none / collinear,
 # noncollinear with spin-orbit (as the crystal) with spin noncollinear. A free
 # atom is usually magnetic even when the crystal is not (Au 6s1: 1 Bohr magneton).
-# The moment of the free atom is FIXED by you (tot_magnetization): it is known
-# (Hund's rule), and left free it can collapse to another magnetic state at some
-# cutoff (Au, noncollinear, 160 Ry: 1.00 -> 0.05 Bohr magnetons, scf stagnating),
-# so that the cutoff error of E_coh would compare two different states.
+# You give the moment of the free atom (tot_magnetization, Hund's rule); how it
+# is used depends on spin (pw.x 7.4.1 accepts tot_magnetization only with
+# nspin = 2, prove_XBulk/spin_tests):
+#   none / collinear  the moment is FIXED (tot_magnetization): the same state at
+#                     every cutoff (left free it can collapse to another state);
+#   noncollinear      the moment is FREE, started by XBulk; your value is the
+#                     EXPECTED one: the results file compares it with the moment
+#                     pw.x found and flags a difference above 0.25 Bohr magnetons
+#                     (the smearing makes it a bit smaller: Au 0.93 instead of 1;
+#                     a collapse, as Au 1.00 -> 0.05 in the old 15 A box, is flagged).
 # The results file gives E_coh with its cutoff and k-point errors, the moment
-# pw.x found for each atom (it must be the one you fixed), and the shortest
-# distance between the atom and its periodic images.
+# pw.x found for each atom, and the shortest distance between the atom and its
+# periodic images.
 #   tot_magnetization  REQUIRED, one entry per element, {Element: Bohr magnetons}:
 #                  the moment of the free atom = its unpaired electrons (Hund's
 #                  rule): Au 1, Ag 1, Cu 1, Pt 2, Ni 2, Fe 4, O 2, C 2, N 3, Zn 0.
-#                  Written as it is: with spin noncollinear pw.x may refuse it
-#                  (then the run stops and the .pwo says why). XBulk writes by
-#                  itself starting_magnetization = 0.5 for a moment that is not 0
-#                  (only the switch that makes pw.x compute the magnetization with
-#                  noncolin; the starting_magnetization above is NOT used for the
-#                  atoms), nothing for a closed shell (0).
+#                  Fixed (collinear) or expected (noncollinear), as above. XBulk
+#                  writes by itself starting_magnetization = 0.5 for a moment that
+#                  is not 0 (the start; with noncolin also the switch that makes
+#                  pw.x compute the magnetization; the starting_magnetization above
+#                  is NOT used for the atoms), nothing for a closed shell (0).
 #   image_distance REQUIRED, Angstrom: the shortest distance between the atom and
 #                  its periodic images. The box is the cell of the crystal at V0
 #                  with the same shape, scaled to this distance (the results file
@@ -225,7 +235,7 @@ starting_magnetization:                  # e.g. {Fe: 0.5}
 #                  with the same prefix: only the atoms are computed again (the
 #                  box is in their names).
 isolated_atoms:
-  tot_magnetization:             # REQUIRED, e.g. {Au: 1}: the moment is fixed
+  tot_magnetization:             # REQUIRED, e.g. {Au: 1}: fixed (collinear) / expected (noncollinear)
   image_distance:                # REQUIRED, e.g. 12 (Angstrom)
 
 

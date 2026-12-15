@@ -163,13 +163,23 @@ E_coh = (E_bulk − Σᵢ nᵢ E_atom,i)/N, eV/atom, negative for a bound crysta
 - Spin (`workflow.Replay.calc_config`): always polarized, nspin = 2 (spin none / collinear) or
   noncollinear + spin-orbit as the crystal. `isolated_atoms.tot_magnetization` REQUIRED per
   element (user's decision, 2026-12-15, after `prove_XBulk/Au_fcc_vdw_v2/v3`): the moment of the
-  free atom is FIXED (Hund's rule, known a priori: Au ²S₁/₂ → 1 µB). Left free, at 160 Ry in
+  free atom (Hund's rule, known a priori: Au ²S₁/₂ → 1 µB), read by the spin (user, after
+  `prove_XBulk/spin_tests`): FIXED with nspin = 2, EXPECTED with noncolin (below). Left free, at 160 Ry in
   noncollinear it collapsed 1.00 → 0.05 µB with the scf stagnating at ~5e-7 Ry (direction and
   amplitude of an s moment cost almost no energy: no spin-orbit anisotropy for L = 0, smearing),
   while at 100 Ry it was 0.92: the cutoff error of E_coh would compare two states. Fixed, the
   state is the same at every cutoff (two Fermi energies, integer occupations of 6s↑ / 6s↓).
-  Written as it is, also with noncolin: whether pw.x 7.4.1 accepts it there is TO CHECK (if not:
-  `constrained_magnetization = 'total'` + `fixed_magnetization`, to verify in its documentation).
+  **Spin tests** (`prove_XBulk/spin_tests`, 2026-12-15, 20 atoms written by XBulk's code):
+  pw.x 7.4.1 refuses `tot_magnetization` with noncolin ("requires nspin=2"); in the 12 Å box the
+  FREE noncollinear moment stays in Hund's state at both cutoffs (Au 0.93 / 0.92 µB at 100 /
+  160 Ry, ΔE −0.44 meV; C 2.00, −0.12 meV) — the v2 collapse was in the old 15 Å box; C free =
+  C fixed in energy (0.00 meV); Au with nspin = 2 and its fully relativistic pseudopotential
+  stops at the first diagonalization ("c_bands: too many bands are not converged"; C works):
+  the averaging of the spin-orbit part, the user's responsibility (use noncollinear; template
+  note). So: nspin = 2 → `tot_magnetization` written, moment fixed; noncolin → not written, free
+  from `workflow.ATOM_START`, the value is the expected moment, flagged in the results file
+  beyond `output.NONCOLLINEAR_TOLERANCE` = 0.25 µB (smearing: Au 0.93). Not used:
+  `constrained_magnetization = 'total'` (a penalty λ in the energy; only if the free moment fails).
   `starting_magnetization` is NOT asked (user, 2026-12-15: redundant with the fixed moment):
   XBulk writes `workflow.ATOM_START` = 0.5 for a moment ≠ 0 (with noncolin pw.x computes the
   magnetization only if one is not zero), nothing for a closed shell. The crystal's

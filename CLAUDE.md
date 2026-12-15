@@ -27,7 +27,8 @@ user guide in README.md.
 - 2026-12-12: SLIM REWRITE on branch `slim` (5 steps, all written; the user commits each one).
   Read PLAN.md section 6 for the status and the next steps. The old, big version is on master (f8b4aad).
 - 2026-12-15: cohesive energy (step 6 `6_atoms`, `isolated_atoms` required; the atom in the bulk
-  cell at V₀ scaled to `image_distance` Å, Γ, nosym, fixed `tot_magnetization`) and pressure as an optional criterion at V₀ only
+  cell at V₀ scaled to `image_distance` Å, Γ, nosym, `tot_magnetization` fixed with nspin = 2,
+  expected with noncolin, where pw.x refuses it: prove_XBulk/spin_tests) and pressure as an optional criterion at V₀ only
   (`volume_percent`, B₀ of the fit; sweeps on the energy alone, no probe): PLAN.md section 2.
   conv_thr default 1e-8.
 - 2026-12-15: repeated vc-relax 'all' when its final scf is above press_conv_thr (PLAN.md section 2).

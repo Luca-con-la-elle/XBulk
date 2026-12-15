@@ -440,14 +440,16 @@ def test_closed_shell_atom_has_no_starting_magnetization(make_config, cluster):
 @pytest.mark.parametrize("spin, moment, present, absent", [
     ("none", 1, ["nspin            = 2", "tot_magnetization = 1"], ["noncolin"]),
     ("collinear", 2, ["nspin            = 2", "tot_magnetization = 2"], ["noncolin"]),
-    ("noncollinear", 1, ["noncolin         = .true.", "lspinorb         = .true.",
-                         "tot_magnetization = 1"], ["nspin"]),
+    # noncollinear: pw.x refuses tot_magnetization (prove_XBulk/spin_tests): free moment
+    ("noncollinear", 1, ["noncolin         = .true.", "lspinorb         = .true."],
+     ["tot_magnetization", "nspin"]),
 ])
 def test_isolated_atom_input(make_config, cluster, spin, moment, present, absent):
     """The atom's spin (workflow.Replay.calc_config): always polarized (nspin = 2,
     or noncollinear with spin-orbit as the crystal), the user's starting
-    fixed moment (tot_magnetization) as it is, starting_magnetization
-    workflow.ATOM_START (0.5) written by XBulk, nosym; the crystal's other
+    fixed moment (tot_magnetization) as it is in collinear, not written in
+    noncollinear (free moment), starting_magnetization workflow.ATOM_START
+    (0.5) written by XBulk, nosym; the crystal's other
     settings (here degauss) are kept, its own starting_magnetization (0.1) is
     not used for the atom."""
     atoms = {"tot_magnetization": {"Au": moment}, "image_distance": 12}

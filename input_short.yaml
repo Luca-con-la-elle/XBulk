@@ -22,7 +22,7 @@ dual:                              # R  ecutrho / ecutwfc: 4 NC, 8-12 US/PAW
 spin:                              # R  none | collinear | noncollinear (with spin-orbit)
 starting_magnetization:            # O  {Element: -1..1}
 isolated_atoms:                    # R  for the cohesive energy
-  tot_magnetization:               # R  {Element: Bohr magnetons}: FIXED moment (Hund), e.g. {Au: 1}
+  tot_magnetization:               # R  {Element: Bohr magnetons}, Hund, e.g. {Au: 1}: fixed (collinear) / expected (noncollinear)
   image_distance:                  # R  Angstrom between the atom and its images (box = cell at V0 scaled), e.g. 12
 
 mode:                              # R  scf | relax+scf | vc-relax | vc-relax+relax

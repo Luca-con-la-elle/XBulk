@@ -87,11 +87,13 @@ from .structure import build_atoms, isolated_atom, relaxed_structure
 # Most passes of the relax (3) and of the E(V) + V0 (4-5) before the run stops.
 MAX_PASSES = 3
 
-# starting_magnetization written for an isolated atom whose fixed moment
-# (isolated_atoms.tot_magnetization) is not zero (Replay.calc_config). Its value
-# does not matter: the moment is fixed by tot_magnetization; it only has to be
-# non-zero, because with noncolin pw.x computes the magnetization only if some
-# starting_magnetization is (user's decision of 2026-12-15: not asked to the user).
+# starting_magnetization written for an isolated atom whose moment
+# (isolated_atoms.tot_magnetization) is not zero (Replay.calc_config; not asked
+# to the user, decision of 2026-12-15). Collinear: only the start, the moment is
+# fixed by tot_magnetization. Noncollinear: the moment is FREE (pw.x 7.4.1
+# refuses tot_magnetization without nspin = 2, prove_XBulk/spin_tests), and 0.5
+# is the start that reached Hund's moment there for Au (0.93 at 100 and
+# 160 Ry, 6s1) and C (2.00, 2p2).
 ATOM_START = 0.5
 
 # Most repetitions of a vc-relax 'all' whose final scf is above press_conv_thr
@@ -239,18 +241,21 @@ class Replay:
               crystal is not, e.g. Au 6s1): nspin = 2 if the crystal has spin
               none / collinear, noncollinear with spin-orbit as the crystal if
               noncollinear (the same physics on both sides of E_coh);
-          tot_magnetization: the user's value for this element, always
-              (config.Config.atom_moment, required; decision of 2026-12-15): the
-              moment of the free atom is FIXED, e.g. Au 1 (6s1), C 2 (2p2). Why: a
-              free moment collapsed in prove_XBulk/Au_fcc_vdw_v2 (noncollinear,
-              160 Ry: 1.00 -> 0.05 Bohr mag, scf stagnating ~5e-7 Ry), while at
-              100 Ry it was 0.92: the "cutoff error" of E_coh would compare two
-              different magnetic states. With the moment fixed, the state is the
-              same at every cutoff. Written as it is, whatever the spin (pw.x
-              says if it does not accept it, e.g. with noncolin);
-          starting_magnetization: ATOM_START if the fixed moment is not zero,
-              none for a closed shell (moment 0): only the switch that makes
-              pw.x compute the magnetization with noncolin;
+          the moment: the user's value for this element (isolated_atoms.
+              tot_magnetization, config.Config.atom_moment, required; Hund's
+              moment, e.g. Au 1 (6s1), C 2 (2p2)), read by the spin (user's
+              decision of 2026-12-15, after prove_XBulk/spin_tests):
+              - collinear (nspin = 2): tot_magnetization = the value, the moment
+                is FIXED, the same state at every cutoff (why: a free moment
+                collapsed in prove_XBulk/Au_fcc_vdw_v2, 160 Ry: 1.00 -> 0.05);
+              - noncollinear: pw.x 7.4.1 refuses tot_magnetization ("requires
+                nspin=2"), so the moment is FREE from ATOM_START and the value is
+                the EXPECTED moment, compared with the one found in the results
+                file (output.text); in the spin tests the free moment kept
+                Hund's state at both cutoffs (Au 0.93 / 0.92, C 2.00);
+              starting_magnetization: ATOM_START for a moment that is not zero
+              (with noncolin pw.x computes the magnetization only if one is not
+              zero), none for a closed shell (moment 0);
           nosym = .true.: pw.x uses no symmetry at all, the density of the atom
               is free to take any shape (the box, structure.isolated_atom, has
               the symmetry of the bulk lattice). Why not the spherical atom: with
@@ -264,9 +269,10 @@ class Replay:
         if calc.atom is None:
             return config
         element = calc.atom
-        system = {**config.qe.get("system", {}), "nosym": True,
-                  "tot_magnetization": config.atom_moment[element]}
         spin = "noncollinear" if config.spin == "noncollinear" else "collinear"
+        system = {**config.qe.get("system", {}), "nosym": True}
+        if spin == "collinear":                  # noncollinear: free, see above
+            system["tot_magnetization"] = config.atom_moment[element]
         start = {element: ATOM_START} if config.atom_moment[element] else {}
         return replace(config, prefix=f"{config.prefix}_atom_{element}",
                        pseudos={element: config.pseudos[element]}, spin=spin,

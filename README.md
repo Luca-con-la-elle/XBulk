@@ -55,7 +55,7 @@ Every entry of [input_template.yaml](input_template.yaml) is explained in the fi
 | `mode` | what is computed, see below |
 | `convergence` | the two sweeps (start, step, nstep), tolerances (`energy_meV_atom`; optional `volume_percent`), `max_extra` |
 | `eos` | number of volumes and their range around the centre |
-| `isolated_atoms` | for the cohesive energy: `tot_magnetization`, the fixed moment of each free atom (Hund's rule: Au 1, C 2); `image_distance` (Å): the box is the cell at V₀ scaled until the atom is that far from its images |
+| `isolated_atoms` | for the cohesive energy: `tot_magnetization`, the moment of each free atom (Hund's rule: Au 1, C 2), fixed in collinear, expected in noncollinear; `image_distance` (Å): the box is the cell at V₀ scaled until the atom is that far from its images |
 | `thresholds`, `qe` | pw.x settings: already written at XBulk's defaults; change what you need |
 | `max_restarts` | restarts of a calculation stopped by `max_seconds` (default 20), see section 3 |
 | `cluster` | your job script, see section 3 |
@@ -108,14 +108,20 @@ most converged one:
 E_coh = (E_bulk − Σᵢ nᵢ E_atom,i) / N   (eV/atom, negative for a bound crystal)
 
 with E_bulk the scf of the crystal at V₀. The atom is always spin-polarized (nspin = 2, or
-noncollinear with spin-orbit like the crystal), with the moment you FIX in
-`isolated_atoms.tot_magnetization` (the free atom's unpaired electrons: Au 1, C 2); XBulk
-writes `starting_magnetization` = 0.5 by itself (only the switch that makes pw.x compute the
-magnetization in noncollinear; nothing for a closed shell, moment 0). A free moment
-can collapse to another state at some cutoff (Au, noncollinear, 160 Ry: 1.00 → 0.05 Bohr
-magnetons), and the cutoff error of E_coh would then compare two different states. With
-spin noncollinear pw.x may refuse `tot_magnetization`: the run stops and the `.pwo` says
-why. The results file gives the errors from the cutoff and
+noncollinear with spin-orbit like the crystal). You give its moment in
+`isolated_atoms.tot_magnetization` (the free atom's unpaired electrons: Au 1, C 2):
+- spin none / collinear: the moment is FIXED (`tot_magnetization`), the same state at every
+  cutoff;
+- spin noncollinear: pw.x accepts `tot_magnetization` only with nspin = 2, so the moment is
+  free and your value is the expected one; the results file flags a moment more than 0.25
+  Bohr magnetons away (the smearing makes it a bit smaller: Au 0.93; a collapse to another
+  state, as Au 1.00 → 0.05 in an old test, is flagged).
+
+XBulk writes `starting_magnetization` = 0.5 by itself (nothing for a closed shell, moment 0).
+With a fully relativistic pseudopotential and spin none / collinear, pw.x averages away the
+spin-orbit part: for heavy elements this can fail (the Au atom with nspin = 2 stopped at the
+first diagonalization): use spin noncollinear with such pseudopotentials.
+The results file gives the errors from the cutoff and
 from the k-points, the moment pw.x found and the shortest distance to an image. The box is
 not converged: change `image_distance` and run again with the same prefix (only the atoms are
 recomputed).
