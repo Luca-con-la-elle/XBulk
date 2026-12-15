@@ -7,7 +7,8 @@ before "DONE" in the log). Plain text, for a person to read:
      their errors, and the lattice parameters and atoms of the structure at V0
      (the result of the calculations at V0; for mode scf the input cell scaled);
   3. the cohesive energy (workflow.Result.cohesive) with its cutoff and k-point
-     errors, and the isolated atoms (energies, magnetization found by pw.x);
+     errors, and the isolated atoms (energies, magnetization found by pw.x,
+     flagged if it is not the fixed one: MOMENT_TOLERANCE);
   4. the errors compared with the convergence tolerances: rms of the E(V)
      energies (meV/atom) with energy_meV_atom; as volume errors dV/V = dP/B0
      (convergence.pressure_tolerance), the largest difference between pw.x's
@@ -31,6 +32,10 @@ from .config import ANGLES
 from .convergence import pressure_tolerance
 from .kpoints import spacings
 from .structure import build_atoms, image_distance, isolated_atom
+
+# Bohr magnetons: a moment found by pw.x farther than this from the fixed one
+# (isolated_atoms.tot_magnetization) is flagged in the results file (text).
+MOMENT_TOLERANCE = 0.05
 
 # Usual ecutrho / ecutwfc per kind of pseudopotential (UPF pseudo_type).
 USUAL_DUAL = {"NC": "4", "SL": "4", "US": "8-12", "PAW": "8-12"}
@@ -139,9 +144,12 @@ def text(config, result):
         e_chosen, e_max = result.atom_energies[element]
         moment = result.atom_magnetizations[element]
         found = "?" if moment is None else f"{moment:.2f}"
-        how = (f"fixed by your tot_magnetization {config.atom_moment[element]:g}"
-               if element in config.atom_moment
-               else f"from your starting_magnetization {config.atom_start[element]:g}")
+        fixed = config.atom_moment[element]
+        how = f"fixed by your tot_magnetization {fixed:g}"
+        # pw.x may not apply the constraint (e.g. with noncolin): then the
+        # moment it found differs from the fixed one, and the user must know
+        if moment is not None and abs(abs(moment) - abs(fixed)) > MOMENT_TOLERANCE:
+            how += "; NOT the fixed one: pw.x did not apply tot_magnetization, check the .pwo"
         add(f"  {element:3s} x {result.composition[element]}: E = {e_chosen:.6f} eV "
             f"({e_max:.6f} at {result.ecut_max:g} Ry); magnetization {found} Bohr mag ({how})")
 

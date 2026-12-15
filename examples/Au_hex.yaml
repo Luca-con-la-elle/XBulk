@@ -20,7 +20,7 @@ convergence:
   ecutwfc: {start: 50, step: 10, nstep: 5}           # Ry
   kpoints: {start: [16, 16, 6], step: 1, nstep: 8}   # hex: n1 = n2
 eos: {n_points: 9, volume_range: 0.05}
-isolated_atoms: {starting_magnetization: {Au: 0.5}, volume_factor: 125}  # 6s1: ~1 Bohr magneton; box: 14.4 A to the images (6400 A^3: c/a 2.45 wastes volume)
+isolated_atoms: {starting_magnetization: {Au: 0.5}, tot_magnetization: {Au: 1}, volume_factor: 125}  # 6s1: moment fixed at 1; box: 14.4 A to the images (6400 A^3: c/a 2.45 wastes volume)
 outdir: $SCRATCH/xbulk                  # pw.x's files, one folder per calculation
 cluster: |
   #!/bin/bash

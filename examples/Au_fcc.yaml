@@ -21,7 +21,8 @@ convergence:
   max_extra: 10
 eos: {n_points: 9, volume_range: 0.05}   # volumes from 0.95 to 1.05 x the starting one
 isolated_atoms:
-  starting_magnetization: {Au: 0.5}      # 5d10 6s1: pw.x should find ~1 Bohr magneton
+  starting_magnetization: {Au: 0.5}      # the start of the free atom
+  tot_magnetization: {Au: 1}             # 5d10 6s1: one unpaired electron, moment fixed
   volume_factor: 125                     # box = fcc cell x 125: 14.4 A to the images
 thresholds:
   scf: {conv_thr: 1.0e-9}

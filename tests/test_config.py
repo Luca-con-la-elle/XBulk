@@ -19,7 +19,8 @@ BASE = {
     "pseudo_dir": ".", "pseudos": {"Au": "Au.upf"}, "dual": 4, "spin": "none", "mode": "scf",
     "convergence": {"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
                     "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3}},
-    "isolated_atoms": {"starting_magnetization": {"Au": 0.5}, "volume_factor": 125},
+    "isolated_atoms": {"starting_magnetization": {"Au": 0.5}, "tot_magnetization": {"Au": 1},
+                       "volume_factor": 125},
     "cluster": "#!/bin/bash\n#SBATCH --time=01:00:00\npw.x -in $XBULK_NAME.pwi > $XBULK_NAME.pwo\n",
     "outdir": "scratch",
 }
@@ -46,7 +47,7 @@ def test_base_input_and_defaults(write):
     assert config.kpoints.grids[-1] == (10, 10, 10)
     assert (config.energy_tol, config.volume_tol, config.max_extra) == (1.0, None, 10)
     assert config.max_restarts == 20
-    assert config.atom_start == {"Au": 0.5} and config.atom_moment == {}
+    assert config.atom_start == {"Au": 0.5} and config.atom_moment == {"Au": 1}
     assert config.atom_volume == 125
     assert (config.eos_points, config.volume_range) == (9, 0.05)
     assert config.thresholds == THRESHOLDS
@@ -68,12 +69,19 @@ def test_required_entries(write, missing):
 @pytest.mark.parametrize("section, entries, missing", [
     ("isolated_atoms", {"volume_factor": 125, "tot_magnetization": {"Au": 1}},
      "starting_magnetization"),
-    ("isolated_atoms", {"starting_magnetization": {"Au": 0.5}}, "volume_factor"),
-    ("isolated_atoms", {"starting_magnetization": {"Ag": 0}, "volume_factor": 125}, "Au"),
+    ("isolated_atoms", {"volume_factor": 125, "starting_magnetization": {"Au": 0.5}},
+     "tot_magnetization"),
+    ("isolated_atoms", {"starting_magnetization": {"Au": 0.5}, "tot_magnetization": {"Au": 1}},
+     "volume_factor"),
+    ("isolated_atoms", {"starting_magnetization": {"Ag": 0}, "tot_magnetization": {"Au": 1},
+                        "volume_factor": 125}, "starting_magnetization: missing Au"),
+    ("isolated_atoms", {"starting_magnetization": {"Au": 0.5}, "tot_magnetization": {"Ag": 1},
+                        "volume_factor": 125}, "tot_magnetization: missing Au"),
 ])
 def test_required_inside_sections(write, section, entries, missing):
-    """A starting_magnetization per element and the volume_factor of the box
-    (isolated atoms) are required: XBulk does not guess them."""
+    """A starting_magnetization and a tot_magnetization (fixed moment) per
+    element and the volume_factor of the box (isolated atoms) are required:
+    XBulk does not guess them."""
     with pytest.raises(ConfigError, match=missing):
         load_config(write({**BASE, section: entries}))
 
@@ -162,6 +170,7 @@ def filled_template():
                 outdir="scratch")
     data["isolated_atoms"]["starting_magnetization"] = {"Au": 0.5}
     data["isolated_atoms"]["volume_factor"] = 125
+    data["isolated_atoms"]["tot_magnetization"] = {"Au": 1}
     return data
 
 

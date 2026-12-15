@@ -194,7 +194,7 @@ class Config:
     outdir: Path                   # parent of pw.x's outdirs (e.g. on $SCRATCH): see scratch_folder
     atom_start: dict               # element -> starting_magnetization of its isolated atom (-1..1)
     atom_moment: dict              # element -> tot_magnetization of its isolated atom (Bohr
-                                   # magnetons), only the elements given; {} = moments free
+                                   # magnetons): the moment is FIXED, one per element (required)
     atom_volume: float             # the box of an isolated atom = the bulk cell at V0 with its
                                    # volume times this (structure.isolated_atom)
     source: Path | None = None     # the YAML file that was read
@@ -334,15 +334,14 @@ def load_config(path):
     start from the folder of the YAML (pseudo_dir, outdir, run_dir; outdir is not
     checked nor created here: workflow.Replay creates each calculation's folder in it).
     Required inside the sections: the two sweeps in convergence, the
-    starting_magnetization of every element and the volume_factor of the box
-    in isolated_atoms (cohesive energy, workflow.Replay.calc_config,
-    structure.isolated_atom).
+    starting_magnetization and the tot_magnetization of every element and the
+    volume_factor of the box in isolated_atoms (cohesive energy,
+    workflow.Replay.calc_config, structure.isolated_atom).
     Optional entries get their default:
     prefix (file name), starting_magnetization ({}), energy tolerance
     (1 meV/atom), volume_percent (None: the pressure is only reported),
     max_extra (10), max_restarts (DEFAULT_MAX_RESTARTS), eos (9 points, 0.05),
-    thresholds (THRESHOLDS), qe ({}), run_dir (the YAML's folder),
-    isolated_atoms: tot_magnetization ({}: moments free).
+    thresholds (THRESHOLDS), qe ({}), run_dir (the YAML's folder).
     """
     path = Path(path).resolve()
     base = path.parent
@@ -371,13 +370,17 @@ def load_config(path):
     _need(ecut, ("start", "step", "nstep"), "convergence.ecutwfc")
     _need(kpts, ("start", "step", "nstep"), "convergence.kpoints")
     eos = _given(data.get("eos"))
-    # isolated atoms (cohesive energy): the starting magnetization of each one is
-    # the user's guess (as for the crystal); the moment may also be fixed
+    # isolated atoms (cohesive energy): the moment of each one is FIXED by the
+    # user (tot_magnetization, decision of 2026-12-15: a free moment collapsed
+    # in prove_XBulk/Au_fcc_vdw_v2), and a starting magnetization is needed too
+    # (noncollinear: pw.x computes the magnetization only if one is not zero)
     atoms = _given(data["isolated_atoms"])
-    _need(atoms, ("starting_magnetization", "volume_factor"), "isolated_atoms")
+    _need(atoms, ("starting_magnetization", "tot_magnetization", "volume_factor"),
+          "isolated_atoms")
     start = _given(atoms["starting_magnetization"])
     _need(start, elements, "isolated_atoms.starting_magnetization")
-    moment = _given(atoms.get("tot_magnetization"))
+    moment = _given(atoms["tot_magnetization"])
+    _need(moment, elements, "isolated_atoms.tot_magnetization")
 
     # thresholds: the user's values over THRESHOLDS, group by group
     user = _given(data.get("thresholds"))
@@ -410,7 +413,7 @@ def load_config(path):
         run_dir=_folder(data.get("run_dir", "."), base),
         outdir=_folder(data["outdir"], base),
         atom_start={element: start[element] for element in elements},
-        atom_moment=moment,
+        atom_moment={element: moment[element] for element in elements},
         atom_volume=float(atoms["volume_factor"]),
         source=path,
     )

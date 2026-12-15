@@ -39,7 +39,7 @@ def test_results_file(make_config, cluster):
                      "passes: relax 0, E(V) 1", "qe settings: system: degauss = 0.01",
                      "== Cohesive energy ==", f"= {result.cohesive[0]:.4f} eV/atom",
                      "the cell at V0 x 100 in volume", "Gamma only, nosym, nspin = 2",
-                     "magnetization 0.40 Bohr mag (from your starting_magnetization 0.5)",
+                     "magnetization 1.00 Bohr mag (fixed by your tot_magnetization 1)",
                      "tolerances: 1 meV/atom (every sweep and recheck)",
                      "pressure, at V0 only (recheck and sweeps there): 0.03 % of V0",
                      f"kbar with B0 of the fit", "recheck at V0, cutoff 50 vs 80 Ry:",
@@ -56,6 +56,19 @@ def test_results_file(make_config, cluster):
     # the a of the file is the one of V0: a^3 / 4 = V0 (fcc, one atom)
     a = float(text.split("bravais fcc: a = ")[1].split()[0])
     assert a ** 3 / 4 == pytest.approx(result.fit.v0, rel=1e-4)
+
+
+def test_moment_not_applied_is_flagged(make_config, cluster):
+    """A moment found by pw.x far from the fixed one (the constraint not
+    applied, e.g. with noncolin) is flagged; the fixed one is not."""
+    from dataclasses import replace
+    from XBulk.output import text
+    config = make_config()
+    status, result, _ = run_to_end(config, cluster, Model(v0=17.0))
+    assert status == "done"
+    assert "NOT the fixed one" not in text(config, result)
+    collapsed = replace(result, atom_magnetizations={"Au": 0.05})
+    assert "NOT the fixed one: pw.x did not apply tot_magnetization" in text(config, collapsed)
 
 
 def test_pressure_only_reported_without_volume_percent(make_config, cluster):

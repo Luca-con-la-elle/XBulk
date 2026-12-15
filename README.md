@@ -31,8 +31,9 @@ XBulk --help                     # in a new shell, without loading anything
 
 `install.sh` creates a virtual environment in `XBulk/.venv`, installs XBulk in it and links
 the command `XBulk` into `~/.local/bin` (add that folder to `PATH` if the script asks).
-After a `git pull` nothing needs to be reinstalled; stop and start the daemon
-(`XBulk daemon stop`, `XBulk daemon start`) so that it runs the new code.
+After a `git pull` nothing needs to be reinstalled, and the daemon restarts by itself with
+the new code (section 4). Only a daemon started before this feature (2026-12-15) must be
+stopped and started by hand once (`XBulk daemon stop`, `XBulk daemon start`).
 
 ## 2. Write the input
 
@@ -54,7 +55,7 @@ Every entry of [input_template.yaml](input_template.yaml) is explained in the fi
 | `mode` | what is computed, see below |
 | `convergence` | the two sweeps (start, step, nstep), tolerances (`energy_meV_atom`; optional `volume_percent`), `max_extra` |
 | `eos` | number of volumes and their range around the centre |
-| `isolated_atoms` | for the cohesive energy: `starting_magnetization` of each free atom (your guess), optionally `tot_magnetization` to fix its moment; `volume_factor`: the box is the cell at V₀ with its volume times this |
+| `isolated_atoms` | for the cohesive energy: `tot_magnetization`, the fixed moment of each free atom (Hund's rule: Au 1, C 2), and its `starting_magnetization`; `volume_factor`: the box is the cell at V₀ with its volume times this |
 | `thresholds`, `qe` | pw.x settings: already written at XBulk's defaults; change what you need |
 | `max_restarts` | restarts of a calculation stopped by `max_seconds` (default 20), see section 3 |
 | `cluster` | your job script, see section 3 |
@@ -108,9 +109,13 @@ most converged one:
 E_coh = (E_bulk − Σᵢ nᵢ E_atom,i) / N   (eV/atom, negative for a bound crystal)
 
 with E_bulk the scf of the crystal at V₀. The atom is always spin-polarized (nspin = 2, or
-noncollinear with spin-orbit like the crystal) and starts from your
-`isolated_atoms.starting_magnetization`: pw.x finds its moment, unless you fix it with
-`isolated_atoms.tot_magnetization`. The results file gives the errors from the cutoff and
+noncollinear with spin-orbit like the crystal), with the moment you FIX in
+`isolated_atoms.tot_magnetization` (the free atom's unpaired electrons: Au 1, C 2), starting
+from `isolated_atoms.starting_magnetization` (not zero for a magnetic atom). A free moment
+can collapse to another state at some cutoff (Au, noncollinear, 160 Ry: 1.00 → 0.05 Bohr
+magnetons), and the cutoff error of E_coh would then compare two different states. With
+spin noncollinear pw.x may refuse `tot_magnetization`: the run stops and the `.pwo` says
+why. The results file gives the errors from the cutoff and
 from the k-points, the moment pw.x found and the shortest distance to an image. The box is
 not converged: change `volume_factor` and run again with the same prefix (only the atoms are
 recomputed).
@@ -162,6 +167,10 @@ Every command ends at once. The work is done by the **daemon**, a small backgrou
 process of yours on the login node: every 2 minutes it looks at every active run, checks
 the calculations of the current step (still in the queue? finished well?), and submits
 the next ones. It never runs pw.x itself.
+
+After an update of XBulk (`git pull`) you do not need to restart the daemon: between two
+beats it sees that its files are newer than when it started, writes `code changed: daemon
+restarting` in the log and starts again with the new code (same pid).
 
 ```bash
 XBulk daemon status              # running? when was its last beat?

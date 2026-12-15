@@ -100,3 +100,43 @@ def test_stop():
     (daemon.home() / "daemon.pid").write_text("1 another-node\n")
     assert daemon.stop() is True
     assert (daemon.home() / "daemon.stop").exists()
+
+
+def test_serve_restarts_itself_when_the_code_changes(cluster, monkeypatch):
+    """A newer .py file of the package after a beat (git pull): the daemon
+    writes the note, keeps daemon.pid (the new process has the same pid) and
+    calls restart with its interval; without a change it never does."""
+    times = iter([100.0, 100.0, 200.0])          # start, after beat 1, after beat 2
+    monkeypatch.setattr(daemon, "code_mtime", lambda: next(times))
+    restarted = []
+    daemon.serve(interval=5, run=cluster, sleep=lambda s: None, max_beats=10,
+                 restart=restarted.append)
+    assert restarted == [5]
+    assert daemon.read_pid()[0] == os.getpid()           # kept for the new process
+    notes = [e[3] for e in Log().entries]
+    assert notes[-1] == f"code changed: daemon restarting (pid {os.getpid()})"
+    assert "daemon stopped" not in notes
+
+
+def test_no_restart_without_a_change(cluster):
+    restarted = []
+    daemon.serve(interval=2, run=cluster, sleep=lambda s: None, max_beats=3,
+                 restart=restarted.append)
+    assert restarted == [] and daemon.read_pid() is None
+
+
+def test_code_mtime_is_the_newest_file():
+    from pathlib import Path
+    files = list(Path(daemon.__file__).parent.glob("*.py"))
+    assert daemon.code_mtime() == max(f.stat().st_mtime for f in files)
+
+
+def test_restarted_daemon_is_itself():
+    """After os.execv the pid file names this process: "daemon start
+    --foreground" must go on (cli.cmd_daemon), while start() still sees a
+    live daemon and starts nothing."""
+    daemon.home().mkdir(parents=True, exist_ok=True)
+    (daemon.home() / "daemon.pid").write_text(f"{os.getpid()} {socket.gethostname()}\n")
+    assert daemon.is_self() and daemon.is_alive()
+    (daemon.home() / "daemon.pid").write_text(f"{os.getpid() + 1} {socket.gethostname()}\n")
+    assert not daemon.is_self()

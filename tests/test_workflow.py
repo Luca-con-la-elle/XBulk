@@ -422,26 +422,25 @@ def test_cohesive_energy(make_config, cluster):
     assert ecut_error == pytest.approx(-0.0012, abs=2e-6)
     assert k_error == pytest.approx(-0.0001, abs=2e-6)
     assert result.composition == {"Au": 1}                   # fcc primitive cell
-    assert result.atom_magnetizations == {"Au": 0.4}             # free: the fake pw.x's
+    assert result.atom_magnetizations == {"Au": 1.0}             # the fixed moment
     # the atoms of step 6: one array of two calculations
     assert ("XB_Au_6_atoms", 2) in [(job, len(names)) for job, names in cluster.submitted]
 
 
 @pytest.mark.parametrize("spin, moment, present, absent", [
-    ("none", None, ["nspin            = 2"], ["noncolin", "tot_magnetization"]),
-    ("collinear", 1, ["nspin            = 2", "tot_magnetization = 1"], ["noncolin"]),
-    ("noncollinear", None, ["noncolin         = .true.", "lspinorb         = .true."],
-     ["tot_magnetization", "nspin"]),
+    ("none", 1, ["nspin            = 2", "tot_magnetization = 1"], ["noncolin"]),
+    ("collinear", 2, ["nspin            = 2", "tot_magnetization = 2"], ["noncolin"]),
+    ("noncollinear", 1, ["noncolin         = .true.", "lspinorb         = .true.",
+                         "tot_magnetization = 1"], ["nspin"]),
 ])
 def test_isolated_atom_input(make_config, cluster, spin, moment, present, absent):
     """The atom's spin (workflow.Replay.calc_config): always polarized (nspin = 2,
     or noncollinear with spin-orbit as the crystal), the user's starting
-    magnetization as it is, tot_magnetization only if given, nosym; the
+    magnetization and fixed moment (tot_magnetization) as they are, nosym; the
     crystal's other settings (here degauss) are kept, its own
     starting_magnetization (0.1) is not used for the atom."""
-    atoms = {"starting_magnetization": {"Au": 0.3}, "volume_factor": 100}
-    if moment is not None:
-        atoms["tot_magnetization"] = {"Au": moment}
+    atoms = {"starting_magnetization": {"Au": 0.3}, "tot_magnetization": {"Au": moment},
+             "volume_factor": 100}
     config = make_config(spin=spin, starting_magnetization={"Au": 0.1}, isolated_atoms=atoms,
                          qe={"system": {"degauss": 0.01}})
     run_to_end(config, cluster, Model(v0=17.0))

@@ -36,6 +36,12 @@ responsibility of the input to the user.
   log `<run folder>/<prefix>.log` (`log.run_log_path`, user, 2026-12-15, as in XSurf): the same
   lines of that run, next to its calculations, only for the user. XBulk reads back only the
   global log; the daemon's messages and the `ERROR` of an unreadable YAML go only there.
+- **The daemon follows the code** (2026-12-15, `daemon.serve`, `daemon.code_mtime`): a Python
+  process keeps the code it imported, so a daemon alive since before a `git pull` computed the
+  `prove_XBulk/*_v3` runs with the old code (probe, old atom box) while `XBulk run` used the new.
+  Between two beats, if a `.py` of the package is newer than at its start, it writes a note and
+  replaces itself with `os.execv` (same pid, `daemon.pid` kept; `daemon.is_self` lets the new
+  process start in the foreground).
 - **SLURM states from squeue only** (never sacct, the user's choice of 2026-12-11): a task not
   listed has ended; a failing squeue is an error, never an empty queue.
 - **pw.x defaults** are written in the template (`qe`, `thresholds`) and are the same as
@@ -153,11 +159,18 @@ E_coh = (E_bulk − Σᵢ nᵢ E_atom,i)/N, eV/atom, negative for a bound crysta
   n/s in a box s times larger. Same pseudopotential, dual, `qe`, thresholds (conv_thr 1e-8),
   mixing (local-TF kept, user's decision: it is meant for inhomogeneous systems).
   Names `<prefix>_atom_<El>_ecut_<e>_<scaled cell>_k_1_1_1`.
-- Spin (`workflow.Replay.calc_config`, user's decision of 2026-12-15: as for the crystal, the
-  guess is the user's): always polarized, nspin = 2 (spin none / collinear) or noncollinear +
-  spin-orbit as the crystal; `isolated_atoms.starting_magnetization` REQUIRED per element, written
-  as it is, pw.x finds the moment; `isolated_atoms.tot_magnetization` OPTIONAL per element, fixes it
-  (written as it is, also with noncolin: pw.x decides). The crystal's starting_magnetization is not
+- Spin (`workflow.Replay.calc_config`): always polarized, nspin = 2 (spin none / collinear) or
+  noncollinear + spin-orbit as the crystal. `isolated_atoms.tot_magnetization` REQUIRED per
+  element (user's decision, 2026-12-15, after `prove_XBulk/Au_fcc_vdw_v2/v3`): the moment of the
+  free atom is FIXED (Hund's rule, known a priori: Au ²S₁/₂ → 1 µB). Left free, at 160 Ry in
+  noncollinear it collapsed 1.00 → 0.05 µB with the scf stagnating at ~5e-7 Ry (direction and
+  amplitude of an s moment cost almost no energy: no spin-orbit anisotropy for L = 0, smearing),
+  while at 100 Ry it was 0.92: the cutoff error of E_coh would compare two states. Fixed, the
+  state is the same at every cutoff (two Fermi energies, integer occupations of 6s↑ / 6s↓).
+  Written as it is, also with noncolin: whether pw.x 7.4.1 accepts it there is TO CHECK (if not:
+  `constrained_magnetization = 'total'` + `fixed_magnetization`, to verify in its documentation).
+  `isolated_atoms.starting_magnetization` REQUIRED per element: the start; with noncolin pw.x
+  computes the magnetization only if one is not zero. The crystal's starting_magnetization is not
   used for the atoms. The results file shows the moment pw.x found (`parser.PwOutput.magnetization`).
 - Errors, free from the recheck: cutoff = E_coh with crystal and atoms at Emax − E_coh; k = (E_bulk(E*, Kmax)
   − E_bulk(E*, K*))/N (the atom has no k error).
@@ -248,6 +261,8 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
   against conv_thr 1e-10, 200 iterations), graphite_novdw_v2 (pressure tolerance, above).
   To check with a real pw.x: the atoms with conv_thr 1e-8 in the new box; whether
   electron_maxstep counts the iterations across an scf restart.
+- **Fixed moment of the isolated atoms** (`isolated_atoms.tot_magnetization` required) and the
+  **daemon that restarts itself on new code** (2026-12-15, after the v3 runs; sections 1, 2).
 - **Cohesive energy** (section 2): step 6 `6_atoms`, section `isolated_atoms` required.
 - **Repeated vc-relax `all`** (section 2): real case `prove_XBulk/graphite_novdw`, the vc-relax
   ended at P = 0.15 kbar in the BFGS and 2.54 kbar in the final scf (σ_zz = 5.6 kbar, c +14 %);

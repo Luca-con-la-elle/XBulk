@@ -16,6 +16,17 @@ Everything the daemon knows is on disk (the files of the calculations and
 the log), so a daemon that stops (logout, reboot, "XBulk daemon stop") and is
 started again goes on where the old one was.
 
+A new version of XBulk (git pull, pip install) is picked up by itself
+(2026-12-15): a running Python process keeps the code it imported at its
+start, so the daemon, alive for days, would go on with the OLD code while
+"XBulk run" uses the new one (it happened: prove_XBulk/*_v3, started 2 minutes
+after the commit, were computed by a daemon of the night before). Between two
+beats the daemon compares the newest modification time of its package's .py
+files (code_mtime) with the one at its start; if it is newer, it writes
+"code changed: daemon restarting" in the log and replaces itself
+(os.execv, restart) with a new "python -m XBulk daemon start --foreground":
+same pid, the new code. Never in the middle of a beat.
+
 Files, in ~/.xbulk ($XBULK_HOME in the tests): daemon.pid ("<pid> <host>",
 touched at every beat: its age says when the last beat was) and daemon.stop
 (asks a running daemon to stop at its next second of sleep). Nothing else:
@@ -33,6 +44,7 @@ import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 from . import slurm
@@ -59,6 +71,36 @@ def _pid_file():
 
 def _stop_file():
     return home() / "daemon.stop"
+
+
+def command(interval):
+    """The command line of a detached daemon: this python, the package as a
+    module, in the foreground. Used by start and restart."""
+    return [sys.executable, "-m", "XBulk", "daemon", "start", "--foreground",
+            "--interval", str(interval)]
+
+
+def code_mtime():
+    """The newest modification time (s since the epoch) of the .py files of
+    the XBulk package (the folder of this file: the git checkout for an
+    editable install). Used by serve: newer than at the daemon's start = new code."""
+    return max(path.stat().st_mtime for path in Path(__file__).parent.glob("*.py"))
+
+
+def restart(interval):
+    """Replace this process with a new daemon (command): os.execv runs the new
+    program in the same process (same pid, so daemon.pid stays right) and
+    never returns. Used by serve when the code changed; the tests give a fake."""
+    os.execv(sys.executable, command(interval))
+
+
+def is_self():
+    """True if daemon.pid names this very process on this host: the daemon
+    after restart (os.execv keeps the pid). Used by "XBulk daemon start
+    --foreground" (cli.cmd_daemon), which otherwise refuses to start next to
+    a live daemon."""
+    info = read_pid()
+    return info is not None and info[0] == os.getpid() and info[1] == socket.gethostname()
 
 
 def read_pid():
@@ -115,12 +157,18 @@ def beat(run=subprocess.run):
     return results
 
 
-def serve(interval=DEFAULT_INTERVAL, run=subprocess.run, sleep=time.sleep, max_beats=None):
+def serve(interval=DEFAULT_INTERVAL, run=subprocess.run, sleep=time.sleep, max_beats=None,
+          restart=restart):
     """The daemon's loop (in the detached process): write daemon.pid, then a
     beat every `interval` s until SIGTERM / SIGINT or daemon.stop. Only
-    between two beats: never in the middle of an advance. max_beats: for the
-    tests. Called by "XBulk daemon start --foreground" (cli.py)."""
+    between two beats: never in the middle of an advance. After each beat,
+    if the code changed (code_mtime newer than at the start), restart(interval):
+    the new code in the same process (module docstring); daemon.pid is kept for
+    it. max_beats, restart: for the tests. Called by "XBulk daemon start
+    --foreground" (cli.py)."""
     stop = {"now": False}
+    started = code_mtime()                  # the code this process has imported
+    changed = False
 
     def ask_to_stop(number, frame):
         stop["now"] = True
@@ -139,6 +187,9 @@ def serve(interval=DEFAULT_INTERVAL, run=subprocess.run, sleep=time.sleep, max_b
                 Log().note(f"beat failed: {type(error).__name__}: {error}")
             _pid_file().touch()             # the time of the last beat
             beats += 1
+            if code_mtime() > started:
+                changed = True
+                break
             if max_beats is not None and beats >= max_beats:
                 break
             for _ in range(int(interval)):  # one second at a time: stop at once
@@ -147,9 +198,13 @@ def serve(interval=DEFAULT_INTERVAL, run=subprocess.run, sleep=time.sleep, max_b
                     break
                 sleep(1)
     finally:
-        _pid_file().unlink(missing_ok=True)
-        _stop_file().unlink(missing_ok=True)
-        Log().note("daemon stopped")
+        if not changed:
+            _pid_file().unlink(missing_ok=True)
+            _stop_file().unlink(missing_ok=True)
+            Log().note("daemon stopped")
+    if changed:
+        Log().note(f"code changed: daemon restarting (pid {os.getpid()})")
+        restart(interval)
 
 
 def start(interval=DEFAULT_INTERVAL):
@@ -162,8 +217,7 @@ def start(interval=DEFAULT_INTERVAL):
     if is_alive(interval):
         return False
     home().mkdir(parents=True, exist_ok=True)
-    spawn([sys.executable, "-m", "XBulk", "daemon", "start", "--foreground",
-           "--interval", str(interval)],
+    spawn(command(interval),
           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
           start_new_session=True, cwd=str(home()))
     return True

@@ -78,7 +78,9 @@ def cmd_daemon(args, run=subprocess.run):
     elif args.action == "stop":
         print("daemon: asked to stop" if daemon.stop() else "daemon: not running")
     elif args.foreground:
-        if daemon.is_alive(args.interval):
+        # a live daemon elsewhere: refuse; this very process (daemon.is_self:
+        # a daemon that restarted itself with the new code) goes on
+        if daemon.is_alive(args.interval) and not daemon.is_self():
             print(daemon.status_line())
             return 1
         daemon.serve(args.interval, run=run)

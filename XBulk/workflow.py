@@ -232,11 +232,18 @@ class Replay:
               crystal is not, e.g. Au 6s1): nspin = 2 if the crystal has spin
               none / collinear, noncollinear with spin-orbit as the crystal if
               noncollinear (the same physics on both sides of E_coh);
-          starting_magnetization: the user's guess (isolated_atoms, config.Config.atom_start),
-              as it is: pw.x finds the moment, as for the crystal;
-          tot_magnetization: only if the user gives it for this element
-              (config.Config.atom_moment): the moment is then FIXED. Written as
-              it is, whatever the spin (pw.x says if it does not accept it);
+          tot_magnetization: the user's value for this element, always
+              (config.Config.atom_moment, required; decision of 2026-12-15): the
+              moment of the free atom is FIXED, e.g. Au 1 (6s1), C 2 (2p2). Why: a
+              free moment collapsed in prove_XBulk/Au_fcc_vdw_v2 (noncollinear,
+              160 Ry: 1.00 -> 0.05 Bohr mag, scf stagnating ~5e-7 Ry), while at
+              100 Ry it was 0.92: the "cutoff error" of E_coh would compare two
+              different magnetic states. With the moment fixed, the state is the
+              same at every cutoff. Written as it is, whatever the spin (pw.x
+              says if it does not accept it, e.g. with noncolin);
+          starting_magnetization: the user's value (config.Config.atom_start),
+              as it is: the starting point; with noncolin pw.x computes the
+              magnetization only if it is not zero;
           nosym = .true.: pw.x uses no symmetry at all, the density of the atom
               is free to take any shape (the box, structure.isolated_atom, has
               the symmetry of the bulk lattice). Why not the spherical atom: with
@@ -250,9 +257,8 @@ class Replay:
         if calc.atom is None:
             return config
         element = calc.atom
-        system = {**config.qe.get("system", {}), "nosym": True}
-        if element in config.atom_moment:
-            system["tot_magnetization"] = config.atom_moment[element]
+        system = {**config.qe.get("system", {}), "nosym": True,
+                  "tot_magnetization": config.atom_moment[element]}
         spin = "noncollinear" if config.spin == "noncollinear" else "collinear"
         return replace(config, prefix=f"{config.prefix}_atom_{element}",
                        pseudos={element: config.pseudos[element]}, spin=spin,

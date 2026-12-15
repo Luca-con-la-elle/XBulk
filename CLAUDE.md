@@ -33,6 +33,8 @@ user guide in README.md.
 - 2026-12-15: repeated vc-relax 'all' when its final scf is above press_conv_thr (PLAN.md section 2).
 - 2026-12-15: automatic restarts of calculations stopped by max_seconds (`max_restarts`, as
   XSurf; PLAN.md section 1).
+- 2026-12-15 (later): `isolated_atoms.tot_magnetization` required (fixed moment); the daemon
+  restarts itself when the package's files change (`daemon.code_mtime`, os.execv).
 - Never run on a real cluster: next is the test cluster (README.md, PLAN.md section 6).
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries
   before stopping the run (today: a failure stops the run; `XBulk run` resubmits, at most

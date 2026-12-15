@@ -307,17 +307,22 @@ eos:
 # The atom is always spin-polarized: nspin = 2 with spin none / collinear,
 # noncollinear with spin-orbit (as the crystal) with spin noncollinear. A free
 # atom is usually magnetic even when the crystal is not (Au 6s1: 1 Bohr magneton).
+# The moment of the free atom is FIXED by you (tot_magnetization): it is known
+# (Hund's rule), and left free it can collapse to another magnetic state at some
+# cutoff (Au, noncollinear, 160 Ry: 1.00 -> 0.05 Bohr magnetons, scf stagnating),
+# so that the cutoff error of E_coh would compare two different states.
 # The results file gives E_coh with its cutoff and k-point errors, the moment
-# pw.x found for each atom, and the shortest distance between the atom and its
-# periodic images.
-#   starting_magnetization  REQUIRED, one entry per element, -1..1: your guess,
-#                  as for the crystal (the starting_magnetization above is NOT
-#                  used for the atoms). pw.x finds the moment from it.
-#   tot_magnetization  OPTIONAL, {Element: Bohr magnetons}: FIXES the moment of
-#                  that atom (unpaired electrons, Hund's rule: Au 1, Ag 1, Cu 1,
-#                  Pt 2, Ni 2, Fe 4, O 2, C 2, N 3, Zn 0). Useful when the free
-#                  moment ends fractional because of the smearing. Written as it
-#                  is: with spin noncollinear pw.x may refuse it.
+# pw.x found for each atom (it must be the one you fixed), and the shortest
+# distance between the atom and its periodic images.
+#   tot_magnetization  REQUIRED, one entry per element, {Element: Bohr magnetons}:
+#                  the moment of the free atom = its unpaired electrons (Hund's
+#                  rule): Au 1, Ag 1, Cu 1, Pt 2, Ni 2, Fe 4, O 2, C 2, N 3, Zn 0.
+#                  Written as it is: with spin noncollinear pw.x may refuse it
+#                  (then the run stops and the .pwo says why).
+#   starting_magnetization  REQUIRED, one entry per element, -1..1: the starting
+#                  point (the starting_magnetization above is NOT used for the
+#                  atoms); not zero for a magnetic atom: with spin noncollinear
+#                  pw.x computes the magnetization only if one is not zero.
 #   volume_factor  REQUIRED, > 1: volume of the box / volume of the cell at V0.
 #                  The distance between the atom and its images grows as
 #                  volume_factor^(1/3); it must be large enough that their
@@ -329,7 +334,7 @@ eos:
 #                  computed again (the box is in their names).
 isolated_atoms:
   starting_magnetization:        # REQUIRED, e.g. {Au: 0.5}
-  tot_magnetization:             # OPTIONAL, e.g. {Au: 1}: fixed moment
+  tot_magnetization:             # REQUIRED, e.g. {Au: 1}: the moment is fixed
   volume_factor:                 # REQUIRED, e.g. 125
 
 
