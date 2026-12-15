@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from XBulk.convergence import converged_index, next_step
+from XBulk.convergence import (converged_index, next_step, pressure_tolerance,
+                               probe_modulus)
 from XBulk.parser import read_output
 
 # Same folder as in test_parser.py: the old Au calculations, if present
@@ -108,3 +109,38 @@ def test_au_kpoint_sweep():
     points = au_points("step_2", [(n, f"Au_bulk_fcc_conv_ecut_alat_k_{n}")
                                   for n in range(10, 33)])
     assert simulate(points, start=4) == (19, 22)
+
+
+# ------------------------------------------------- B of the probe, tolerance in P
+
+@pytest.mark.parametrize("b, percent, kbar", [(165, 0.1, 1.65), (10, 0.1, 0.1), (100, 0.5, 5.0)])
+def test_pressure_tolerance(b, percent, kbar):
+    """B tau in kbar: 10 kbar per GPa, percent / 100."""
+    assert pressure_tolerance(b, percent) == pytest.approx(kbar)
+
+
+def test_probe_modulus_on_birch_murnaghan():
+    """Two points at V0 (1 -+ 1 %) of a Birch-Murnaghan P(V) give B0 within
+    0.1 %, and a constant offset of P (a Pulay stress) changes nothing."""
+    from ase.units import GPa
+    from XBulk.eos import birch_murnaghan_pressure
+    v0, b0 = 17.0, 166.0
+    p = lambda v: birch_murnaghan_pressure(v, v0, b0 * GPa, 5.8) / (GPa / 10)  # noqa: E731
+    vm, vp = v0 * 0.99, v0 * 1.01
+    assert probe_modulus(vm, p(vm), vp, p(vp)) == pytest.approx(b0, rel=1e-3)
+    assert probe_modulus(vm, p(vm) + 7.0, vp, p(vp) + 7.0) == pytest.approx(b0, rel=1e-3)
+
+
+@pytest.mark.skipif(not OLD.is_dir(), reason="old calculations not available")
+def test_probe_modulus_on_real_au():
+    """The real Au E(V) of Au_Interface/step_1 (ecut 100, k 16): two neighbouring
+    points give B close to the fit's (~ 165-175 GPa with these settings)."""
+    outputs = sorted((read_output(p) for p in (OLD / "step_1").glob("*.pwo")),
+                     key=lambda o: o.volume or 0)
+    outputs = [o for o in outputs if o.volume and o.pressure is not None]
+    if len({round(o.volume, 3) for o in outputs}) < 2:
+        pytest.skip("no E(V) in step_1")
+    a, b = outputs[len(outputs) // 2 - 1], outputs[len(outputs) // 2]
+    if abs(b.volume - a.volume) < 1e-6:
+        pytest.skip("same volume")
+    assert 100 < probe_modulus(a.volume, a.pressure, b.volume, b.pressure) < 250

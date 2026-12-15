@@ -36,7 +36,14 @@ def test_results_file(make_config, cluster):
                      "note: Au.upf: ?; no suggested cutoffs",       # the fake file says nothing
                      "k-points = 4 4 4, no shift", "spacings at V0:",
                      "scf: conv_thr = 1e-10", "vc_relax: press_conv_thr = 0.5",
-                     "passes: relax 0, E(V) 1", "qe settings: system: degauss = 0.01"):
+                     "passes: relax 0, E(V) 1", "qe settings: system: degauss = 0.01",
+                     "== Cohesive energy ==", f"= {result.cohesive[0]:.4f} eV/atom",
+                     "box 15x15.45x15.9 A, Gamma only, nosym, nspin = 2",
+                     "magnetization 0.40 Bohr mag (from your starting_magnetization 0.5)",
+                     "tolerances: 1 meV/atom, 0.03 % of V0;",
+                     f"kbar with B of the probe = {result.probe_modulus:.1f} GPa",
+                     f"kbar with B0 of the fit = {result.fit.b0:.1f} GPa",
+                     "as a volume error with B0 of the fit:"):
         assert expected in text, expected
     # one line per E(V) point
     assert sum(1 for line in text.splitlines()

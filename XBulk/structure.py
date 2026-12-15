@@ -3,7 +3,8 @@
 Who uses this module:
 - qe_input.pw_input, qe_input.calculation_name and config.load_config call build_atoms
 - workflow.py calls relaxed_structure after every
-  relax / vc-relax: its result is the structure of the later calculations
+  relax / vc-relax: its result is the structure of the later calculations,
+  and isolated_atom for the atoms of the cohesive energy
 """
 
 from dataclasses import replace
@@ -11,8 +12,16 @@ from dataclasses import replace
 import numpy as np
 from ase import Atoms
 
-from .config import ConfigError
+from .config import ConfigError, Structure
 from .lattice import parameters_from_vectors, primitive_vectors, volume
+
+# Edges of the box of an isolated atom, in units of its shortest edge (b and c
+# a little longer than a): an orthorhombic box with three DIFFERENT edges has
+# only 8 symmetry operations instead of the 48 of a cube, so even its lattice
+# does not favour a cubic density; pw.x then runs it with nosym = .true.
+# (workflow.Replay.calc_config), so no symmetry at all is imposed. An open shell
+# (p or d partly filled) can take its own, less symmetric, ground state.
+ATOM_BOX_SHAPE = (1.0, 1.03, 1.06)
 
 def build_atoms(structure, volume_factor=1.0):
     """Turn a config.Structure into an ASE Atoms object.
@@ -81,3 +90,18 @@ def relaxed_structure(structure, cell, positions):
         changes = {"cell_vectors": tuple(map(tuple, cell.tolist()))}
     # dataclasses.replace: a copy of the (frozen) Structure with some fields changed
     return replace(structure, positions=tuple(positions), units="crystal", **changes)
+
+
+def isolated_atom(element, box):
+    """config.Structure of one atom alone in an orthorhombic box, for the
+    cohesive energy (workflow.Replay.isolated_atoms).
+
+    box: the shortest edge, Angstrom (config.Config.atom_box); the others are
+    longer by ATOM_BOX_SHAPE. The atom sits at the origin: the box is periodic,
+    so any place is the same; what matters is the distance to its images (the
+    shortest edge), which must be large enough that the electron densities of
+    neighbouring images do not overlap (XBulk does not converge it: the user
+    chooses the box).
+    """
+    edges = {key: box * f for key, f in zip(("a", "b", "c"), ATOM_BOX_SHAPE)}
+    return Structure("ortho", edges, None, ((element, (0.0, 0.0, 0.0)),), "crystal")

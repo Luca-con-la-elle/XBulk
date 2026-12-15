@@ -30,9 +30,12 @@ responsibility of the input to the user.
   `<outdir>/<prefix>/<phase>/<name>/` per calculation (`config.Config.scratch_folder`,
   `workflow.Replay.outdir`), created at submission, never removed by XBulk (the scratch cleans
   itself); the run folder keeps only `.pwi`, `.pwo` and SLURM's output.
-- **Only two outputs** besides the calculations: `<prefix>_results.txt` and the global log
+- **Only these outputs** besides the calculations: `<prefix>_results.txt`, the global log
   `~/.xbulk/xbulk.log` (one line per event, runs identified by prefix, elements,
-  pseudopotentials, phase and calculation; it is also the list of active runs).
+  pseudopotentials, phase and calculation; it is also the list of active runs) and the run's own
+  log `<run folder>/<prefix>.log` (`log.run_log_path`, user, 2026-12-15, as in XSurf): the same
+  lines of that run, next to its calculations, only for the user. XBulk reads back only the
+  global log; the daemon's messages and the `ERROR` of an unreadable YAML go only there.
 - **SLURM states from squeue only** (never sacct, the user's choice of 2026-12-11): a task not
   listed has ended; a failing squeue is an error, never an empty queue.
 - **pw.x defaults** are written in the template (`qe`, `thresholds`) and are the same as
@@ -49,12 +52,13 @@ responsibility of the input to the user.
 
 | step | folder | calculations |
 |---|---|---|
-| 1 | `1_ecut` | cutoff sweep, scf at the input cell, middle grid of the k-point sweep |
+| 1 | `1_ecut` | cutoff sweep, scf at the input cell, middle grid of the k-point sweep; probe of B |
 | 2 | `2_kpoints` | k-point sweep, scf at the chosen cutoff |
 | 3 | `3_relax_pN`, `3_check_pN` | the mode's calculations after the sweeps, one after the other; recheck |
 | 4 | `4_eos_pN` | E(V): the centre cell scaled isotropically, `n_points` volumes in ±`volume_range` |
 | – | | Birch–Murnaghan fit → V₀ |
 | 5 | `5_v0_pN`, `5_check_pN` | the mode's calculations at V₀; recheck |
+| 6 | `6_atoms` | each element alone in a box, at E* and Emax → cohesive energy |
 
 | mode | step 3 | E(V) points | step 5 |
 |---|---|---|---|
@@ -65,6 +69,13 @@ responsibility of the input to the user.
 
 - The centre of the E(V) is the input cell, or the result of step 3. XBulk does not move or
   extend the interval: the user chooses the centre (results file: a note if V₀ is outside).
+- Repeated vc-relax `all` (`workflow.Replay.repeat_vc_relax`, decision of 2026-12-15): pw.x keeps
+  the plane waves of the starting cell during a vc-relax, the final scf rebuilds them, so a large
+  cell change leaves a residual (Pulay) stress after "bfgs converged". If the final scf has
+  |P| > `press_conv_thr`, the vc-relax starts again from its result (same folder, new name), at
+  most `workflow.MAX_VC_REPEATS` = 3 times; the run fails after that, or at once if a repetition
+  would not move the cell (same name: the residual is not from the basis). Not for vc-relax
+  `shape`: its energy comes from the final scf, a deviatoric residual changes it at 2nd order.
 - Start of step 5: with vc-relax `shape` points, the shape interpolated from their relaxed
   cells at V₀ (`eos.shape_at_volume`: shape as a polynomial of order 2 in V, then scaled to
   exactly V₀); otherwise the centre scaled to V₀.
@@ -74,9 +85,32 @@ responsibility of the input to the user.
 ### Convergence rule (`convergence.py`)
 A point is converged if at least **3 later points** have been computed and the point and *all*
 later ones agree: spread of the energy per atom < `energy_meV_atom`, spread of the pressure <
-`pressure_kbar`. The first converged point is chosen. Otherwise one point is added with the same
+the pressure tolerance (`workflow.Replay.pressure_tol`, below). The first converged point is chosen. Otherwise one point is added with the same
 step, at most `max_extra`. Why not neighbours: in the Au data (`Au_Interface/step_2`) the pressure
 changes by 0.05 kbar from k = 16 to 18 but is still 0.59 kbar away from k = 32 (tests/test_convergence.py).
+
+### Pressure tolerance from the volume (decision of 2026-12-15)
+An absolute tolerance on P means different things for different materials. From B = −V dP/dV,
+a pressure error moves the volume by ΔV/V = −ΔP/B, so |ΔV/V| < τ ⇔ |ΔP| < B τ
+(`convergence.pressure_tolerance`). In the YAML only `volume_percent` (default 0.1 %);
+ΔP_tol [kbar] = 10 · B [GPa] · τ = B · `volume_percent` / 10. Au: 165 GPa → 1.65 kbar (k = 16
+instead of 20 with the old 0.5 kbar, Δa ≈ 0.00025 Å, `prove_XBulk/Au_fcc_smoke_long_vdw`);
+B = 10 GPa → 0.1 kbar. `pressure_kbar` was removed.
+
+**B is measured, never asked** (the user's decision, 2026-12-15: an estimate of B given to judge
+the convergence is not good practice; in the user's original method B came from E(V) fits at
+each cutoff). The probe (`workflow.Replay.sweep` with probe, `convergence.probe_modulus`): two
+scf at the input cell scaled to V(1 ∓ `convergence.PROBE`), PROBE = 1 %, at the largest cutoff of
+the initial sweep and the middle grid, in the same array as the cutoff sweep (no extra wait);
+B = −V (P₊ − P₋)/(V₊ − V₋), central difference, error O(PROBE²); the Pulay stress, almost the
+same at the two volumes, cancels. Equivalent, to first order, to converging V₀ ≈ V(1 + P/B)
+directly, at +2 scf instead of an E(V) per point (the alternative, 3 volumes per point, ~3× the
+cost, was not chosen). B of the probe is used by the sweeps and by the recheck after step 3;
+after each fit `Replay.bulk_modulus` = B₀ (recheck at V₀, new sweeps there, the fit's pressure
+check). Limits: the probe is at the input cell (B(V) ≈ B₀ + B₀′P, a few % off if the cell is far
+from V₀) and at fixed shape (B ≥ B_relaxed for non-cubic crystals: a slightly looser tolerance
+until the fit). Literature: SSSP (Prandini et al. 2018) converts the residual pressure into a
+volume error in the same way.
 
 ### Recheck (`workflow.Replay.recheck`, `reconverge`)
 After step 3 and at V₀: scf at (E*, K*), (Emax, K*), (E*, Kmax) at the new geometry, with E*, K*
@@ -90,11 +124,32 @@ converged is the *error* of a parameter (E(ecut) − E(∞), the same for P and 
 the pseudopotentials and changes little with a small change of the cell; a large change (a
 vc-relax far from the input cell) is exactly what the recheck catches.
 
+### Cohesive energy (`workflow.Replay.isolated_atoms`, `workflow.Result.cohesive`; decision of 2026-12-15)
+E_coh = (E_bulk − Σᵢ nᵢ E_atom,i)/N, eV/atom, negative for a bound crystal (the user's sign).
+- E_bulk: the scf (E*, K*) of the last recheck at V₀ (the user's choice, not E₀ of the fit: the
+  same kind of calculation and the same basis as the atoms; E₀ of the fit is shown next to it).
+- Atoms: step 6, after the walk, folder `6_atoms`, one array; each element alone in an orthorhombic
+  box `box_angstrom` × (1, 1.03, 1.06) (`structure.isolated_atom`: three different edges, 8
+  symmetries instead of 48) and `nosym = .true.` (none at all: an open shell takes its own shape;
+  the user's wish to lose every symmetry, 2026-12-15), Γ only, same pseudopotential, dual, `qe`.
+  Names `<prefix>_atom_<El>_ecut_..._k_1_1_1`.
+- Spin (`workflow.Replay.calc_config`, user's decision of 2026-12-15: as for the crystal, the
+  guess is the user's): always polarized, nspin = 2 (spin none / collinear) or noncollinear +
+  spin-orbit as the crystal; `isolated_atoms.starting_magnetization` REQUIRED per element, written
+  as it is, pw.x finds the moment; `isolated_atoms.tot_magnetization` OPTIONAL per element, fixes it
+  (written as it is, also with noncolin: pw.x decides). The crystal's starting_magnetization is not
+  used for the atoms. The results file shows the moment pw.x found (`parser.PwOutput.magnetization`).
+- Errors, free from the recheck: cutoff = E_coh with crystal and atoms at Emax − E_coh; k = (E_bulk(E*, Kmax)
+  − E_bulk(E*, K*))/N (the atom has no k error).
+- Not converged: the box (the user changes `box_angstrom`; same prefix → only the atoms run again).
+  The smearing is the crystal's (one smearing throughout, decision of 2026-12-15); with a fixed
+  moment the occupations of a free atom are those of its two spin channels.
+
 ### Fit (`eos.py`)
 Third-order Birch–Murnaghan, E(V) = E₀ + (9 V₀ B₀/16){[(V₀/V)^⅔ − 1]³ B₀′ + [(V₀/V)^⅔ − 1]²[6 − 4(V₀/V)^⅔]},
 initial guess from a parabola, `scipy.optimize.curve_fit`, errors from the covariance. No judgement
 of the fit: the results file compares its rms (meV/atom) with `energy_meV_atom` and the largest
-|P_pw − P_fit| (`eos.pressure_deviation`) with `pressure_kbar`.
+|P_pw − P_fit| (`eos.pressure_deviation`) with the pressure tolerance.
 
 Why the shape must relax at each volume for non-cubic crystals: with η the shape and η*(V) the best
 one, B_relaxed = V d²E(V, η*(V))/dV² = B_fixed − V (∂²E/∂V∂η)²/(∂²E/∂η²) ≤ B_fixed
@@ -129,7 +184,7 @@ cubic crystals with atoms fixed by symmetry the two are equal.
 | `slurm.py` | job.sh, sbatch of arrays, squeue, scancel |
 | `log.py` | the global log, also the list of active runs |
 | `workflow.py` | the replay: `Replay.group / sweep / recheck / walk`, `advance` |
-| `output.py` | the results file, the note on the UPF files |
+| `output.py` | the results file (with the cohesive energy), the note on the UPF files |
 | `daemon.py` | the background process: a beat every 120 s on every active run |
 | `cli.py` | `XBulk run / stop / status / daemon` |
 
@@ -158,3 +213,28 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
 - To check with a real pw.x: reproduce `step_1` (a = 4.0889322 Å, ecut 100, k 16:
   E = −295.45056554 Ry, P = 19.49 kbar), "Noncollinear calculation with spin-orbit" in the output
   with `spin: noncollinear`, the cost of a vc-relax `shape` at a volume that is already relaxed.
+
+### Additions of 2026-12-15 (written, awaiting the user's commit)
+
+- **Pressure tolerance relative to the volume** (section 2): `volume_percent` (0.1 %), B
+  measured by the probe then B₀ of the fit, `pressure_kbar` removed.
+- **Cohesive energy** (section 2): step 6 `6_atoms`, section `isolated_atoms` required.
+- **Repeated vc-relax `all`** (section 2): real case `prove_XBulk/graphite_novdw`, the vc-relax
+  ended at P = 0.15 kbar in the BFGS and 2.54 kbar in the final scf (σ_zz = 5.6 kbar, c +14 %);
+  that volume (40.3 Å³) became the E(V) centre, the minimum (≈ 46 Å³) fell outside, B₀ = 0.28 ±
+  1.84 GPa. 1-2 repetitions are normally enough (each starts closer to the minimum). Fake pw.x:
+  `Model.pulay`; tests in tests/test_workflow.py. To check with a real pw.x: graphite_novdw again.
+- To check with a real pw.x: the isolated Au atom (nspin = 2 and noncollinear with spin-orbit,
+  does the free moment reach ~1 from starting_magnetization 0.5? tot_magnetization with noncolin?), its cost in a 15 Å box at Γ, E_coh against experiment (3.81 eV/atom).
+
+### Decisions
+
+- Smearing default stays `gauss` (user's decision, 2026-12-15): the target is adsorbed systems,
+  where the electronic analyses (DOS, PDOS, charges) and the energy differences bulk → slab →
+  adsorbate want one smearing throughout; `mv` gains little in k-points. No change to the template.
+
+### Not added
+
+- Moving the E(V) centre when V₀ is outside (section 2: the user chooses the centre; the
+  note in the results file stays). With the repeated vc-relax, the vc-relax modes centre on V₀ by
+  construction; in `scf` / `relax+scf` the centre is the user's cell.

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from XBulk.config import (MAX_SECONDS_FRACTION, MODES, THRESHOLDS, ConfigError, load_config,
+from XBulk.config import (ATOM_BOX, MAX_SECONDS_FRACTION, MODES, THRESHOLDS, ConfigError, load_config,
                           walltime_seconds)
 from XBulk.qe_input import CALCULATIONS, DEFAULTS
 
@@ -19,6 +19,7 @@ BASE = {
     "pseudo_dir": ".", "pseudos": {"Au": "Au.upf"}, "dual": 4, "spin": "none", "mode": "scf",
     "convergence": {"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
                     "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3}},
+    "isolated_atoms": {"starting_magnetization": {"Au": 0.5}},
     "cluster": "#!/bin/bash\n#SBATCH --time=01:00:00\npw.x -in $XBULK_NAME.pwi > $XBULK_NAME.pwo\n",
     "outdir": "scratch",
 }
@@ -43,7 +44,9 @@ def test_base_input_and_defaults(write):
     assert config.elements == ("Au",)
     assert config.ecutwfc.values == [50, 60, 70, 80]
     assert config.kpoints.grids[-1] == (10, 10, 10)
-    assert (config.energy_tol, config.pressure_tol, config.max_extra) == (1.0, 0.5, 10)
+    assert (config.energy_tol, config.volume_tol, config.max_extra) == (1.0, 0.1, 10)
+    assert config.atom_start == {"Au": 0.5} and config.atom_moment == {}
+    assert config.atom_box == ATOM_BOX
     assert (config.eos_points, config.volume_range) == (9, 0.05)
     assert config.thresholds == THRESHOLDS
     assert config.qe == {} and config.starting_magnetization == {}
@@ -54,11 +57,23 @@ def test_base_input_and_defaults(write):
 
 
 @pytest.mark.parametrize("missing", ["structure", "pseudos", "dual", "spin", "mode",
-                                     "convergence", "outdir", "cluster"])
+                                     "convergence", "isolated_atoms", "outdir", "cluster"])
 def test_required_entries(write, missing):
     data = {k: v for k, v in BASE.items() if k != missing}
     with pytest.raises(ConfigError, match=missing):
         load_config(write(data))
+
+
+@pytest.mark.parametrize("section, entries, missing", [
+    ("isolated_atoms", {"box_angstrom": 12, "tot_magnetization": {"Au": 1}},
+     "starting_magnetization"),
+    ("isolated_atoms", {"starting_magnetization": {"Ag": 0}}, "Au"),
+])
+def test_required_inside_sections(write, section, entries, missing):
+    """A starting_magnetization per element (isolated atoms) is required: XBulk
+    does not guess it."""
+    with pytest.raises(ConfigError, match=missing):
+        load_config(write({**BASE, section: entries}))
 
 
 def test_empty_entry_counts_as_missing(write):
@@ -143,6 +158,7 @@ def filled_template():
     data["structure"].update(bravais="fcc", a=4.08, positions_crystal=[["Au", 0, 0, 0]])
     data.update(pseudo_dir=".", pseudos={"Au": "Au.upf"}, dual=4, spin="none", mode="scf",
                 outdir="scratch")
+    data["isolated_atoms"]["starting_magnetization"] = {"Au": 0.5}
     return data
 
 

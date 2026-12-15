@@ -34,12 +34,17 @@ convergence:                       # R
     step: 2                        #    added to all three
     nstep: 5                       #    nstep + 1 grids
   energy_meV_atom: 1.0             # O  tolerance, meV/atom
-  pressure_kbar: 0.5               # O  tolerance, kbar
+  volume_percent: 0.1              # O  tolerance on V0, %: pressure tolerance = B x this (B measured)
   max_extra: 10                    # O  points that may be added to a sweep
 
 eos:                               # O
   n_points: 9                      #    volumes of the E(V)
   volume_range: 0.05               #    from 0.95 to 1.05 x the centre
+
+isolated_atoms:                    # R  for the cohesive energy
+  starting_magnetization:          # R  {Element: -1..1}, guess for the free atom, e.g. {Au: 0.5}
+  tot_magnetization:               # O  {Element: Bohr magnetons}: fixes the atom's moment
+  box_angstrom: 15                 # O  shortest edge of the box, Angstrom
 
 thresholds:                        # O  pw.x thresholds (defaults shown)
   scf:

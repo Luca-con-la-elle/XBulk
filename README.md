@@ -52,8 +52,9 @@ Every entry of [input_template.yaml](input_template.yaml) is explained in the fi
 | `dual` | ecutrho / ecutwfc: usually 4 (norm-conserving), 8–12 (ultrasoft, PAW). The results file reminds you what the UPF files suggest |
 | `spin` | `none`, `collinear`, `noncollinear` (with spin-orbit); `starting_magnetization` if needed |
 | `mode` | what is computed, see below |
-| `convergence` | the two sweeps (start, step, nstep), tolerances, `max_extra` |
+| `convergence` | the two sweeps (start, step, nstep), tolerances (`energy_meV_atom`, `volume_percent`), `max_extra` |
 | `eos` | number of volumes and their range around the centre |
+| `isolated_atoms` | for the cohesive energy: `starting_magnetization` of each free atom (your guess), optionally `tot_magnetization` to fix its moment; `box_angstrom` (default 15) |
 | `thresholds`, `qe` | pw.x settings: already written at XBulk's defaults; change what you need |
 | `cluster` | your job script, see section 3 |
 
@@ -72,16 +73,41 @@ Filled examples: [examples/Au_fcc.yaml](examples/Au_fcc.yaml) (mode scf) and
 - `scf` is right when symmetry fixes shape and atoms (fcc, bcc, diamond, ...). For other
   crystals it gives a B₀ that is too large (the shape cannot follow the volume): use a vc-relax mode.
 - In the vc-relax modes the cell of the first vc-relax is the centre of the E(V).
+- If the final scf of that vc-relax still has |P| > `press_conv_thr` (with a large change of the
+  cell, pw.x's plane waves of the starting cell leave a residual stress), XBulk runs the vc-relax
+  again from its result, at most 3 times, in the same folder; then the run stops.
 
 ### The convergence, in short
 
 - A point of a sweep is converged when at least 3 later points have been computed and the
-  point and all later ones agree within `energy_meV_atom` and `pressure_kbar`. The first
-  converged point is chosen. Until there is one, points are added with the same step, at
-  most `max_extra`.
+  point and all later ones agree within `energy_meV_atom` and the pressure tolerance. The
+  first converged point is chosen. Until there is one, points are added with the same step,
+  at most `max_extra`.
+- The pressure tolerance is a tolerance on the volume: a pressure error dP moves V₀ by
+  dV/V = dP / B, so the tolerance is B × `volume_percent` (default 0.1 %): 1.65 kbar for Au
+  (165 GPa), 0.1 kbar for a crystal with B = 10 GPa. The same meaning for every material,
+  where a fixed tolerance in kbar would be too strict for hard crystals and too loose for soft
+  ones. B is measured, not given: with the cutoff sweep, two more scf at 99 % and 101 % of the
+  volume (largest cutoff, middle grid) give B = −V dP/dV (the probe); after the E(V), B₀ of
+  the fit replaces it.
 - After every relax / vc-relax and at V₀, the chosen cutoff and grid are compared again,
   at the new geometry, with the most converged ones computed. If they no longer agree, the
   sweep is done again there, and the relax (or the E(V)) is repeated with the new value.
+
+### The cohesive energy
+
+At the end, every element is computed alone in a box (orthorhombic, edges `box_angstrom`,
+×1.03, ×1.06; `nosym`: no symmetry imposed; Γ only; same pseudopotential, dual and `qe`
+settings as the crystal), at the chosen cutoff and at the most converged one:
+
+E_coh = (E_bulk − Σᵢ nᵢ E_atom,i) / N   (eV/atom, negative for a bound crystal)
+
+with E_bulk the scf of the crystal at V₀. The atom is always spin-polarized (nspin = 2, or
+noncollinear with spin-orbit like the crystal) and starts from your
+`isolated_atoms.starting_magnetization`: pw.x finds its moment, unless you fix it with
+`isolated_atoms.tot_magnetization`. The results file gives the errors from the cutoff and
+from the k-points, and the moment pw.x found. The box is not converged:
+change `box_angstrom` and run again with the same prefix (only the atoms are recomputed).
 
 ## 3. The job script (`cluster`)
 
@@ -150,13 +176,15 @@ submitted again. A calculation is submitted at most 1 + `max_extra` times in all
 
 ## 5. What you get
 
-Only two things besides the folders of the calculations:
+Only these things besides the folders of the calculations:
 
 - **the results**: `<run_dir>/<prefix>/<prefix>_results.txt` — V₀, E₀, B₀, B₀′ with their
-  errors; lattice parameters, primitive vectors and atoms at V₀; the errors of the fit
+  errors; lattice parameters, primitive vectors and atoms at V₀; the cohesive energy with its
+  cutoff and k-point errors, the isolated atoms; the errors of the fit
   compared with your tolerances (rms of the energies, largest difference between the
-  pressure of pw.x and the one of the fit: "ABOVE" means the E(V) points or the centre
-  deserve a look); the E(V) points; cutoff, ecutrho, dual with what the UPF files suggest,
+  pressure of pw.x and the one of the fit, also as a volume error: "ABOVE" means the E(V)
+  points or the centre deserve a look); B of the probe and B₀ of the fit with the
+  pressure tolerances they gave; the E(V) points; cutoff, ecutrho, dual with what the UPF files suggest,
   grid and its spacings, tolerances, pw.x thresholds, passes.
 - **the log**: `~/.xbulk/xbulk.log`, one file for all runs, one line per event:
 
@@ -167,6 +195,10 @@ Only two things besides the folders of the calculations:
 
   Events: `RUN START`, `SUBMIT <job>_<task>`, `RUNNING`, `OK`, `FAILED <why>`, `DONE`,
   `STOP`, `ERROR <why>` (a run the daemon cannot read), and the daemon's own messages.
+- **the log of the run**: `<run_dir>/<prefix>/<prefix>.log`, the same lines as the global log
+  but only those of this run, next to its calculations (the daemon's messages and the `ERROR`
+  of a YAML that cannot be read are only in the global log). It is there for you: XBulk reads
+  only the global one, so deleting it changes nothing.
 
 The run folder `<run_dir>/<prefix>/`:
 
@@ -176,9 +208,11 @@ job.sh                      the job script
 3_relax_p1/  3_check_p1/    relax / vc-relax and the recheck after it (p2, ...: again)
 4_eos_p1/                   the E(V) points
 5_v0_p1/  5_check_p1/       the calculations at V0 and the recheck there
+6_atoms/                    the isolated atoms (cohesive energy)
 <phase>/<name>/<name>.pwi, <name>.pwo     one folder per calculation
 <phase>/slurm-<job>_<task>.out            SLURM's output of each task
 <prefix>_results.txt
+<prefix>.log                the log of this run
 ```
 
 pw.x's own files (its `outdir`) are not in the run folder but in

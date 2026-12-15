@@ -13,7 +13,8 @@
 #   value is YOUR responsibility, and pw.x or SLURM will tell you about it.
 #
 # THE SEQUENCE OF CALCULATIONS (details: "mode" below, PLAN.md)
-#   1. cutoff sweep    scf at your cell, middle grid of the k-point sweep
+#   1. cutoff sweep    scf at your cell, middle grid of the k-point sweep, and
+#                      the probe of B (two scf at 99 % and 101 % of the volume)
 #   2. k-point sweep   scf at the chosen cutoff
 #   3. relax / vc-relax after the convergence (depends on mode), then a recheck
 #                      of the convergence at the new geometry
@@ -22,7 +23,9 @@
 #   6. at V0           relax / vc-relax (depends on mode) and a recheck of the
 #                      convergence; convergence lost -> new cutoff / grid and the
 #                      E(V) again
+#   7. isolated atoms  each element alone in a box -> cohesive energy
 #   Output: <run_dir>/<prefix>/<prefix>_results.txt; every event in ~/.xbulk/xbulk.log
+#           and, for this run only, in <run_dir>/<prefix>/<prefix>.log
 #
 # YAML SYNTAX IN SHORT
 #   key: value              one setting. Indentation (SPACES, never tabs) puts a key
@@ -205,6 +208,9 @@ starting_magnetization:                  # e.g. {Fe: 0.5}
 #                    the atoms are relaxed again.
 #   vc-relax         a vc-relax with cell_dofree = 'all' (shape, volume and atoms
 #                    free) finds the cell; its volume is the CENTRE of the E(V).
+#                    If its final scf still has |P| > press_conv_thr (a large
+#                    change of the cell: pw.x keeps the plane waves of the
+#                    starting cell), it is repeated from its result, at most 3 times.
 #                    Each E(V) point is a vc-relax with cell_dofree = 'shape': the
 #                    volume is fixed, shape (c/a, angles) and atoms relax. At V0
 #                    one more vc-relax 'shape' gives the lattice parameters.
@@ -230,9 +236,23 @@ mode:
 #
 # The rule: a point is converged when at least 3 later points have been computed
 # and the point and ALL later ones agree within energy_meV_atom (spread of the
-# energy per atom) and pressure_kbar (spread of the pressure). The chosen value is
-# the first converged point. If none is converged yet, one point is added with
-# the same step, at most max_extra points per sweep (then the run stops).
+# energy per atom) and the pressure tolerance (spread of the pressure). The chosen
+# value is the first converged point. If none is converged yet, one point is added
+# with the same step, at most max_extra points per sweep (then the run stops).
+#
+# The pressure tolerance comes from a tolerance on the VOLUME: a pressure error
+# dP moves the equilibrium volume by dV0/V0 = dP / B (B = bulk modulus), so
+#     pressure tolerance [kbar] = 10 * B [GPa] * volume_percent / 100
+# e.g. Au, B = 165 GPa, 0.1 % -> 1.65 kbar; a soft crystal, B = 10 GPa -> 0.1 kbar.
+# The same pressure means a much larger volume error in a soft crystal: a
+# tolerance in kbar would be too strict for hard crystals and too loose for soft ones.
+# B is MEASURED by XBulk, you do not give it: together with the cutoff sweep, two
+# more scf at your cell scaled to 99 % and 101 % of its volume (largest cutoff of
+# the sweep, middle grid) give B = -V dP/dV from their pressures (the "probe").
+# It sets the tolerance of the sweeps and of the recheck after a relax; after the
+# E(V), B0 of the fit takes its place (recheck at V0). The results file shows both.
+#   volume_percent    OPTIONAL, default 0.1 (%): the error on V0 you accept from
+#                     each parameter (0.1 % of V = 0.03 % of the lattice parameter).
 #
 # The recheck: after a relax / vc-relax and at V0, the chosen point is computed
 # again at the new geometry, together with the most converged one of each sweep
@@ -250,7 +270,7 @@ convergence:
     step: 2                      # added to all three numbers
     nstep: 5                     # nstep + 1 grids
   energy_meV_atom: 1.0           # OPTIONAL, default 1.0 meV/atom
-  pressure_kbar: 0.5             # OPTIONAL, default 0.5 kbar
+  volume_percent: 0.1            # OPTIONAL, default 0.1 %: pressure tolerance = B x this
   max_extra: 10                  # OPTIONAL, default 10: points that may be added to a sweep
 
 
@@ -268,6 +288,41 @@ convergence:
 eos:
   n_points: 9
   volume_range: 0.05
+
+
+# =============================================================================
+# isolated_atoms                                             REQUIRED
+# =============================================================================
+# The cohesive energy, per atom of the crystal:
+#     E_coh = (E_bulk - sum_i n_i E_atom,i) / N        (negative: the crystal is bound)
+# E_bulk: scf of the crystal at V0; E_atom,i: element i alone in a box; n_i atoms
+# of element i in the cell, N atoms in all. At the end of the run, each element is
+# computed alone in an orthorhombic box (edges box, 1.03 box, 1.06 box) with
+# nosym = .true. (pw.x imposes no symmetry: the density of an open shell takes
+# its own shape), at Gamma only, with the chosen cutoff and with the most
+# converged one, same pseudopotential, dual and qe settings as the crystal.
+# The atom is always spin-polarized: nspin = 2 with spin none / collinear,
+# noncollinear with spin-orbit (as the crystal) with spin noncollinear. A free
+# atom is usually magnetic even when the crystal is not (Au 6s1: 1 Bohr magneton).
+# The results file gives E_coh with its cutoff and k-point errors, and the
+# moment pw.x found for each atom.
+#   starting_magnetization  REQUIRED, one entry per element, -1..1: your guess,
+#                  as for the crystal (the starting_magnetization above is NOT
+#                  used for the atoms). pw.x finds the moment from it.
+#   tot_magnetization  OPTIONAL, {Element: Bohr magnetons}: FIXES the moment of
+#                  that atom (unpaired electrons, Hund's rule: Au 1, Ag 1, Cu 1,
+#                  Pt 2, Ni 2, Fe 4, O 2, C 2, N 3, Zn 0). Useful when the free
+#                  moment ends fractional because of the smearing. Written as it
+#                  is: with spin noncollinear pw.x may refuse it.
+#   box_angstrom   OPTIONAL, default 15: shortest edge of the box (Angstrom). Not
+#                  converged by XBulk: an atom in a box too small feels its images.
+#                  To check: change it and "XBulk run" again with the same prefix:
+#                  the calculations of the crystal are reused (same names), only
+#                  the atoms are computed again (the box is in their names).
+isolated_atoms:
+  starting_magnetization:        # REQUIRED, e.g. {Au: 0.5}
+  tot_magnetization:             # OPTIONAL, e.g. {Au: 1}: fixed moment
+  box_angstrom: 15
 
 
 # =============================================================================
@@ -298,6 +353,8 @@ thresholds:
 # ecutrho, the spin keys, cell_dofree, ibrav = 0 and the cards; max_seconds is
 # 90 % of the time of the job (cluster, #SBATCH --time), unless you write it
 # in qe.control. A value of the "thresholds" section wins over the same key here.
+# The isolated atoms use these settings too, with their own spin keys
+# (isolated_atoms) and nosym = .true.
 #
 # van der Waals: none by default. It is a choice of the functional, not something
 # a bulk calculation needs as such; it changes the lattice constant visibly in
@@ -345,6 +402,7 @@ qe:
 #                                (slurm-<job>_<task>.out), and
 #   <n>_<phase>/<name>/          one folder per calculation: <name>.pwi, <name>.pwo
 #   <prefix>_results.txt         the results
+#   <prefix>.log                 the log of this run (its lines of ~/.xbulk/xbulk.log)
 # pw.x's own (big) files are NOT here: see outdir.
 # A relative folder starts from the folder of this file; "~" and $VARIABLES work.
 run_dir:

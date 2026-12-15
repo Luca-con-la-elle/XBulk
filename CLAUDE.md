@@ -26,6 +26,10 @@ user guide in README.md.
 ## Where we are
 - 2026-12-12: SLIM REWRITE on branch `slim` (5 steps, all written; the user commits each one).
   Read PLAN.md section 6 for the status and the next steps. The old, big version is on master (f8b4aad).
+- 2026-12-15: pressure tolerance from the volume (`volume_percent`; B measured by a probe of 2 scf,
+  then B₀ of the fit — never asked to the user)
+  and cohesive energy (step 6 `6_atoms`, `isolated_atoms` required): PLAN.md section 2.
+- 2026-12-15: repeated vc-relax 'all' when its final scf is above press_conv_thr (PLAN.md section 2).
 - Never run on a real cluster: next is the test cluster (README.md, PLAN.md section 6).
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries
   before stopping the run (today: a failure stops the run; `XBulk run` resubmits, at most
@@ -35,7 +39,8 @@ user guide in README.md.
 - No checks of the input beyond "everything needed is there" and the k-grid symmetry. No pw.x or
   sbatch databases, no state file, no locks, no mails, no retries (until the error-handling phase).
 - `cluster:` is the whole job script; XBulk adds 2 lines ($XBULK_NAME) and sbatch options.
-- Only outputs: `<run>/<prefix>_results.txt` and the global log `~/.xbulk/xbulk.log`.
+- Only outputs: `<run>/<prefix>_results.txt`, the global log `~/.xbulk/xbulk.log` and the run's
+  own log `<run>/<prefix>.log` (the same lines of that run; only the global one is read back).
 - SLURM states from `squeue` only (never sacct).
 - UPF files read only for the note on dual in the results file.
 

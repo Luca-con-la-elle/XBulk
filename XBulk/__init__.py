@@ -13,7 +13,8 @@ How the modules work together (PLAN.md; README.md for the user).
     convergence.py  the convergence rule of the sweeps
     eos.py          Birch-Murnaghan fit
     slurm.py        job.sh, sbatch of job arrays, squeue, scancel
-    log.py          the global log ~/.xbulk/xbulk.log (also the list of runs)
+    log.py          the global log ~/.xbulk/xbulk.log (also the list of runs),
+                    and each run's own <run folder>/<prefix>.log
     workflow.py     the sequence of the calculations, replayed from the
                     files and the log at every beat of the daemon
     daemon.py       the background process: a beat every 120 s on every active run

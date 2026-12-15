@@ -50,6 +50,9 @@ ATOMS = re.compile(r"number of atoms/cell\s*=\s*(\d+)")
 KPOINTS = re.compile(r"number of k points\s*=\s*(\d+)")
 CUTOFF = re.compile(rf"kinetic-energy cutoff\s*=\s*({NUMBER})\s*Ry")
 SYMMETRIES = re.compile(r"(\d+)\s+Sym\. Ops\.")
+# "total magnetization = 1.00 Bohr mag/cell" (nspin = 2) or with three numbers,
+# the vector (noncollinear); printed at every scf iteration: the last is the final one
+MAGNETIZATION = re.compile(rf"total magnetization\s*=\s*((?:{NUMBER}\s+){{1,3}})Bohr mag/cell")
 # celldm(1) is alat in bohr with 6 decimals ("lattice parameter (alat)" has only 4)
 ALAT = re.compile(rf"celldm\(1\)\s*=\s*({NUMBER})")
 # "a(1) = (  -0.500000   0.000000   0.500000 )", in units of alat
@@ -97,6 +100,9 @@ class PwOutput:
     cell: np.ndarray | None        # final cell, rows (Angstrom)
     positions: tuple | None        # final ((label, (x, y, z)), ...) in crystal coordinates;
                                    # only for relax and vc-relax
+    magnetization: float | None = None  # last total magnetization, Bohr magnetons per cell
+                                   # (the length of the vector if noncollinear); None
+                                   # without spin. Shown for the isolated atoms (output.text)
 
     @property
     def energy(self):
@@ -231,6 +237,9 @@ def parse_text(text, calculation="scf"):
 
     error = ERROR.search(text)
     volume = _last(VOLUME, text)
+    moments = MAGNETIZATION.findall(text)
+    magnetization = float(np.linalg.norm([float(x) for x in moments[-1].split()])) \
+        if moments else None
     return PwOutput(
         calculation=calculation,
         finished=JOB_DONE in text,
@@ -248,6 +257,7 @@ def parse_text(text, calculation="scf"):
         ecutwfc=_last(CUTOFF, text),
         cell=cell,
         positions=positions,
+        magnetization=magnetization,
     )
 
 

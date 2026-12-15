@@ -97,6 +97,11 @@ THRESHOLDS = {
 # is always positive and grows with the job (10 % of a 30 min job = 3 min).
 MAX_SECONDS_FRACTION = 0.9
 
+# Default box of the isolated atoms (Angstrom): the shortest edge of the
+# orthorhombic box where each element is computed alone for the cohesive energy
+# (structure.isolated_atom, workflow.Replay.isolated_atoms).
+ATOM_BOX = 15.0
+
 
 class ConfigError(ValueError):
     """Something needed is missing from the input (or a k-point grid breaks
@@ -169,7 +174,7 @@ class Config:
     ecutwfc: CutoffSweep
     kpoints: KpointSweep
     energy_tol: float              # meV/atom, convergence rule (convergence.converged_index)
-    pressure_tol: float            # kbar, convergence rule
+    volume_tol: float              # percent: |dV0/V0| tolerated (convergence.pressure_tolerance)
     max_extra: int                 # points that may be added to a sweep (convergence.next_step)
     eos_points: int                # number of volumes of the E(V)
     volume_range: float            # 0.05: volumes from 0.95 to 1.05 x the centre
@@ -178,6 +183,10 @@ class Config:
     cluster: str                   # the job script, as written by the user
     run_dir: Path                  # parent of the run folder
     outdir: Path                   # parent of pw.x's outdirs (e.g. on $SCRATCH): see scratch_folder
+    atom_start: dict               # element -> starting_magnetization of its isolated atom (-1..1)
+    atom_moment: dict              # element -> tot_magnetization of its isolated atom (Bohr
+                                   # magnetons), only the elements given; {} = moments free
+    atom_box: float = ATOM_BOX     # Angstrom, shortest edge of the box of an isolated atom
     source: Path | None = None     # the YAML file that was read
 
     @property
@@ -303,7 +312,7 @@ def _folder(value, base):
 # ------------------------------------------------------------------ main function
 
 REQUIRED = ("structure", "pseudo_dir", "pseudos", "dual", "spin", "mode", "convergence",
-            "outdir", "cluster")
+            "isolated_atoms", "outdir", "cluster")
 
 
 def load_config(path):
@@ -314,10 +323,14 @@ def load_config(path):
     k-point grids of the sweep respect the lattice symmetry. Relative folders
     start from the folder of the YAML (pseudo_dir, outdir, run_dir; outdir is not
     checked nor created here: workflow.Replay creates each calculation's folder in it).
+    Required inside the sections: the two sweeps in convergence, the
+    starting_magnetization of every element in isolated_atoms (cohesive
+    energy, workflow.Replay.calc_config).
     Optional entries get their default:
     prefix (file name), starting_magnetization ({}), tolerances (1 meV/atom,
-    0.5 kbar), max_extra (10), eos (9 points, 0.05), thresholds (THRESHOLDS),
-    qe ({}), run_dir (the YAML's folder).
+    0.1 % of the volume), max_extra (10), eos (9 points, 0.05), thresholds
+    (THRESHOLDS), qe ({}), run_dir (the YAML's folder), isolated_atoms:
+    tot_magnetization ({}: moments free) and box_angstrom (ATOM_BOX).
     """
     path = Path(path).resolve()
     base = path.parent
@@ -346,6 +359,13 @@ def load_config(path):
     _need(ecut, ("start", "step", "nstep"), "convergence.ecutwfc")
     _need(kpts, ("start", "step", "nstep"), "convergence.kpoints")
     eos = _given(data.get("eos"))
+    # isolated atoms (cohesive energy): the starting magnetization of each one is
+    # the user's guess (as for the crystal); the moment may also be fixed
+    atoms = _given(data["isolated_atoms"])
+    _need(atoms, ("starting_magnetization",), "isolated_atoms")
+    start = _given(atoms["starting_magnetization"])
+    _need(start, elements, "isolated_atoms.starting_magnetization")
+    moment = _given(atoms.get("tot_magnetization"))
 
     # thresholds: the user's values over THRESHOLDS, group by group
     user = _given(data.get("thresholds"))
@@ -367,7 +387,7 @@ def load_config(path):
         kpoints=KpointSweep(tuple(int(n) for n in kpts["start"]), int(kpts["step"]),
                             int(kpts["nstep"])),
         energy_tol=float(conv.get("energy_meV_atom", 1.0)),
-        pressure_tol=float(conv.get("pressure_kbar", 0.5)),
+        volume_tol=float(conv.get("volume_percent", 0.1)),
         max_extra=int(conv.get("max_extra", 10)),
         eos_points=int(eos.get("n_points", 9)),
         volume_range=float(eos.get("volume_range", 0.05)),
@@ -376,6 +396,9 @@ def load_config(path):
         cluster=str(data["cluster"]),
         run_dir=_folder(data.get("run_dir", "."), base),
         outdir=_folder(data["outdir"], base),
+        atom_start={element: start[element] for element in elements},
+        atom_moment=moment,
+        atom_box=float(atoms.get("box_angstrom", ATOM_BOX)),
         source=path,
     )
     # The k-point grids must respect the symmetry of the lattice. Imported

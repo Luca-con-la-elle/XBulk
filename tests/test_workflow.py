@@ -14,7 +14,7 @@ from XBulk.structure import build_atoms
 from XBulk import workflow
 from XBulk.workflow import advance
 
-from conftest import Model, run_to_end
+from conftest import RUN_YAML, Model, run_to_end
 
 
 def converging(ecut, kpoints, volume):
@@ -50,9 +50,12 @@ def test_scf_run(make_config, cluster):
     assert result.fit.b0 == pytest.approx(166.0, rel=2e-2)
     assert (result.relax_passes, result.eos_passes) == (0, 1)
     # that tilt is in the fit's pressure but not in pw.x's: 2 meV/Angstrom^3 =
-    # 3.2 kbar, the signal the results file compares with pressure_kbar
+    # 3.2 kbar, the signal the results file compares with the pressure tolerance
     assert max(abs(d) for d in result.deviation) == pytest.approx(3.2, abs=0.1)
-    assert list(phases(config)) == ["1_ecut", "2_kpoints", "4_eos_p1", "5_check_p1"]
+    assert list(phases(config)) == ["1_ecut", "2_kpoints", "4_eos_p1", "5_check_p1", "6_atoms"]
+    # isolated atom: at the chosen cutoff and at the most converged one
+    assert phases(config)["6_atoms"] == [f"Au_atom_Au_ecut_{e}_a_15.0000_b_15.4500_c_15.9000_k_1_1_1"
+                                         for e in (100, 70)]
     assert len(phases(config)["4_eos_p1"]) == 7
     # mode scf: nothing at V0 but the recheck (3 scf)
     assert len(phases(config)["5_check_p1"]) == 3
@@ -98,11 +101,12 @@ def test_every_calculation_submitted_once(make_config, cluster):
 
 
 def test_one_array_per_group(make_config, cluster):
-    """All the points of a sweep go in one job array; an added point is alone."""
+    """All the points of a sweep go in one job array (the cutoff sweep with the
+    two calculations of the probe); an added point is alone."""
     config = make_config()
     run_to_end(config, cluster, Model(offset=converging))
     sizes = [(job, len(names)) for job, names in cluster.submitted]
-    assert sizes[:3] == [("XB_Au_1_ecut", 4), ("XB_Au_1_ecut", 1), ("XB_Au_1_ecut", 1)]
+    assert sizes[:3] == [("XB_Au_1_ecut", 6), ("XB_Au_1_ecut", 1), ("XB_Au_1_ecut", 1)]
     assert ("XB_Au_4_eos_p1", 7) in sizes
 
 
@@ -138,6 +142,47 @@ def test_lost_after_the_vc_relax(make_config, cluster):
     assert result.fit.v0 / result.n_atoms == pytest.approx(16.0, rel=1e-3)
 
 
+def pulay_from_the_change(v_in, v_out):
+    """kbar of residual stress in the final scf of a vc-relax 'all': 2000 kbar
+    per unit of relative volume change. From the input cell (16.98 per atom)
+    to 17.0: 0.12 % -> 2.5 kbar, above press_conv_thr (0.5); a repetition
+    from 17.0 does not change the volume -> 0."""
+    return 2000.0 * abs(v_out / v_in - 1)
+
+
+def test_vc_relax_repeated_while_the_final_scf_is_above_press_conv_thr(make_config, cluster):
+    """The first vc-relax 'all' ends with P = 2.5 kbar in its final scf: it is
+    repeated once from its own cell (same folder, new name), and that one ends
+    at 0. The vc-relax 'shape' (E(V), V0) are never repeated."""
+    config = make_config(mode="vc-relax")
+    status, result, _ = run_to_end(config, cluster, Model(v0=17.0, pulay=pulay_from_the_change))
+    assert status == "done" and result.relax_passes == 1
+    folders = phases(config)
+    first, second = folders["3_relax_p1"]          # sorted: a_4.0800 before a_4.0817
+    assert "_a_4.0800_" in first and "_a_4.0817_" in second
+    assert all(n.endswith("_vc-relax") for n in (first, second))
+    assert len(folders["5_v0_p1"]) == 1
+    assert result.fit.v0 / result.n_atoms == pytest.approx(17.0, rel=1e-3)
+
+
+def test_vc_relax_that_does_not_move_fails(make_config, cluster):
+    """A residual stress that does not come from the cell change (2 kbar always):
+    the repetition from 17.0 ends where it started, so a third one would be the
+    same calculation: the run stops and says why."""
+    config = make_config(mode="vc-relax")
+    status, why, _ = run_to_end(config, cluster, Model(v0=17.0, pulay=lambda v_in, v_out: 2.0))
+    assert status == "failed" and "did not move the cell" in why and "3_relax_p1" in why
+    assert len(phases(config)["3_relax_p1"]) == 2
+
+
+def test_vc_relax_repetitions_stop_at_the_cap(make_config, cluster, monkeypatch):
+    """With no repetition allowed, the first vc-relax above press_conv_thr stops the run."""
+    monkeypatch.setattr(workflow, "MAX_VC_REPEATS", 0)
+    config = make_config(mode="vc-relax")
+    status, why, _ = run_to_end(config, cluster, Model(v0=17.0, pulay=pulay_from_the_change))
+    assert status == "failed" and "after 0 repetitions" in why
+
+
 @pytest.mark.parametrize("mode, after, at_v0", [
     ("relax+scf", ["_relax"], ["_relax"]),
     ("vc-relax+relax", ["_relax", "_vc-relax"], ["_relax", "_vc-relax-shape"]),
@@ -160,7 +205,7 @@ def test_hex_vc_relax_shape_at_v0(make_config, cluster):
                  "positions_angstrom": [["Au", 0, 0, 0], ["Au", 0, 1.665656, 2.35559],
                                         ["Au", 1.4425, 0.832828, 4.71118]]}
     config = make_config(mode="vc-relax", structure=structure,
-                         convergence={"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
+                         convergence={**RUN_YAML["convergence"], "ecutwfc": {"start": 50, "step": 10, "nstep": 3},
                                       "kpoints": {"start": [8, 8, 4], "step": 2, "nstep": 3}})
     reference = build_atoms(config.structure).cell.array
     status, result, _ = run_to_end(config, cluster, Model(v0=17.0, gamma=0.5))
@@ -174,14 +219,14 @@ def test_hex_vc_relax_shape_at_v0(make_config, cluster):
 
 def test_sweep_that_never_converges(make_config, cluster):
     """No converged point after max_extra added points: the run fails."""
-    config = make_config(convergence={"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
+    config = make_config(convergence={**RUN_YAML["convergence"], "ecutwfc": {"start": 50, "step": 10, "nstep": 3},
                                       "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3},
                                       "max_extra": 2})
     model = Model(offset=lambda ecut, k, v: 1000.0 / ecut)
     status, why, _ = run_to_end(config, cluster, model)
     assert status == "failed" and "1_ecut" in why and "max_extra = 2" in why
     assert Log().entries[-1][3].startswith("FAILED")
-    assert len(phases(config)["1_ecut"]) == 6
+    assert len(phases(config)["1_ecut"]) == 8          # 4 + 2 added + 2 probes
 
 
 @pytest.mark.parametrize("kind, reason", [("error", "pw.x error"), ("lost", "no output")])
@@ -216,7 +261,7 @@ def test_log_lines(make_config, cluster):
     cluster.queue = {k: "RUNNING" for k in cluster.queue}
     for _ in range(2):
         advance(config, Log(), dict(cluster.queue), run=cluster)
-    assert sum(e[3] == "RUNNING" for e in Log().entries) == 4
+    assert sum(e[3] == "RUNNING" for e in Log().entries) == 6      # 4 points + 2 probes
     Log().run_event(config, "STOP")
     assert Log().active_runs() == {}
 
@@ -233,7 +278,7 @@ def test_max_passes(make_config, cluster, monkeypatch):
 def test_resubmissions_stop_at_max_extra(make_config, cluster):
     """A calculation that keeps failing is submitted again at every restart, but
     at most 1 + max_extra times in all: then the run fails even if restarted."""
-    config = make_config(convergence={"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
+    config = make_config(convergence={**RUN_YAML["convergence"], "ecutwfc": {"start": 50, "step": 10, "nstep": 3},
                                       "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3},
                                       "max_extra": 1})
     bad = lambda folder: "error" if folder.name.startswith("Au_ecut_60") else "ok"  # noqa: E731
@@ -243,3 +288,95 @@ def test_resubmissions_stop_at_max_extra(make_config, cluster):
         Log().run_event(config, "RUN START Au.yaml")
     status, why, _ = run_to_end(config, cluster, Model(), kind=bad)
     assert status == "failed" and "submitted 2 times" in why
+
+
+# ------------------------------------------------------ cohesive energy (step 6)
+
+def split_offset(ecut, kpoints, volume):
+    """meV/atom: the crystal (small volume) is 0.2 meV too high per 10 Ry below
+    100 Ry and 0.1 meV too high below k = 8; the atom (a box of thousands of
+    Angstrom^3) is too LOW by the same cutoff error, and has no k error.
+    All within the tolerances: the sweeps stop at once (50 Ry, max 80; k 4, max 10)."""
+    error = 0.2 * (100 - ecut) / 10
+    if volume > 100:
+        return -error
+    return error + (0.1 if kpoints[0] < 8 else 0.0)
+
+
+def test_cohesive_energy(make_config, cluster):
+    """E_coh = E_bulk/N - E_atom from the scf at V0 and the atoms, with known
+    errors: cutoff (crystal and atom at 80 Ry) and k (crystal at k = 10)."""
+    config = make_config()
+    status, result, _ = run_to_end(config, cluster, Model(v0=17.0, e_atom=0.4,
+                                                          offset=split_offset))
+    assert status == "done"
+    assert (result.ecut, result.ecut_max, result.kpoints[0], result.kpoints_max[0]) == \
+        (50, 80, 4, 10)
+    coh, ecut_error, k_error = result.cohesive
+    # bulk at V0: -3.2 eV + 1.0 + 0.1 meV; atom: 0.4 eV - 1.0 meV
+    assert coh == pytest.approx(-3.2 + 0.0011 - (0.4 - 0.001), abs=2e-5)
+    # at 80 Ry: bulk + 0.4 + 0.1 meV, atom - 0.4 meV: E_coh lower by 1.2 meV
+    assert ecut_error == pytest.approx(-0.0012, abs=2e-6)
+    assert k_error == pytest.approx(-0.0001, abs=2e-6)
+    assert result.composition == {"Au": 1}                   # fcc primitive cell
+    assert result.atom_magnetizations == {"Au": 0.4}             # free: the fake pw.x's
+    # the atoms of step 6: one array of two calculations
+    assert ("XB_Au_6_atoms", 2) in [(job, len(names)) for job, names in cluster.submitted]
+
+
+@pytest.mark.parametrize("spin, moment, present, absent", [
+    ("none", None, ["nspin            = 2"], ["noncolin", "tot_magnetization"]),
+    ("collinear", 1, ["nspin            = 2", "tot_magnetization = 1"], ["noncolin"]),
+    ("noncollinear", None, ["noncolin         = .true.", "lspinorb         = .true."],
+     ["tot_magnetization", "nspin"]),
+])
+def test_isolated_atom_input(make_config, cluster, spin, moment, present, absent):
+    """The atom's spin (workflow.Replay.calc_config): always polarized (nspin = 2,
+    or noncollinear with spin-orbit as the crystal), the user's starting
+    magnetization as it is, tot_magnetization only if given, nosym; the
+    crystal's other settings (here degauss) are kept, its own
+    starting_magnetization (0.1) is not used for the atom."""
+    atoms = {"starting_magnetization": {"Au": 0.3}}
+    if moment is not None:
+        atoms["tot_magnetization"] = {"Au": moment}
+    config = make_config(spin=spin, starting_magnetization={"Au": 0.1}, isolated_atoms=atoms,
+                         qe={"system": {"degauss": 0.01}})
+    run_to_end(config, cluster, Model(v0=17.0))
+    folder = config.run_folder / "6_atoms"
+    pwi = next(folder.glob("*/*.pwi")).read_text()
+    assert pwi.count("starting_magnetization") == 1
+    for text in present + ["starting_magnetization(1) = 0.3", "nosym            = .true.",
+                           "degauss          = 0.01", "K_POINTS automatic\n1 1 1  0 0 0",
+                           "prefix           = 'Au_atom_Au_ecut_"]:
+        assert text in pwi, text
+    for text in absent:
+        assert text not in pwi, text
+
+
+# ------------------------------------------------- B of the probe (step 1)
+
+def test_probe_sets_the_pressure_tolerance(make_config, cluster):
+    """The probe (two scf at V (1 -+ 1 %), largest initial cutoff, middle grid,
+    in 1_ecut) measures B of the model, and the pressure tolerance follows it.
+    The same error below 80 Ry, 4 meV/atom = 0.4 kbar in the fake pw.x, with
+    volume_percent 0.1:
+      soft crystal, B = 20 GPa:  tolerance 0.2 kbar < 0.4 -> the cutoff must reach 80;
+      hard crystal, B = 400 GPa: tolerance 4 kbar   > 0.4 -> 50 Ry is enough
+    (energy_meV_atom 10: only the pressure decides)."""
+    def pressure_error(ecut, kpoints, volume):
+        return 4.0 if ecut < 80 else 0.0     # meV/atom: 0.4 kbar in the fake pw.x
+
+    convergence = {"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
+                   "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3},
+                   "energy_meV_atom": 10.0, "volume_percent": 0.1}
+    chosen = {}
+    for b0 in (20.0, 400.0):
+        config = make_config(convergence=convergence, prefix=f"Au_{b0:g}")
+        status, result, _ = run_to_end(config, cluster,
+                                       Model(v0=17.0, b0=b0, offset=pressure_error))
+        assert status == "done"
+        assert result.probe_modulus == pytest.approx(b0, rel=0.03)
+        chosen[b0] = result.ecut
+    assert chosen == {20.0: 80, 400.0: 50}
+    probes = [n for n in phases(config)["1_ecut"] if "ecut_80" in n]
+    assert len(probes) == 3                   # the sweep's 80 Ry and the two probes

@@ -10,6 +10,9 @@ cutoff, grid, cell, atoms) and answers with a short output that the real
 parser reads, following a known physics (Model): a Birch-Murnaghan E(V) per
 atom, plus an offset of the energy (meV/atom) given by a function of the
 cutoff, the grid and the volume: it decides where the sweeps converge.
+An isolated atom of step 6 (its prefix has "_atom_") gets the energy
+Model.e_atom plus the same offset, zero pressure, and the magnetization of
+its input (tot_magnetization, or 0.4 if only starting_magnetization is set).
 """
 
 import re
@@ -35,7 +38,9 @@ RUN_YAML = {
     "structure": {"bravais": "fcc", "a": 4.08, "positions_crystal": [["Au", 0, 0, 0]]},
     "pseudo_dir": ".", "pseudos": {"Au": "Au.upf"}, "dual": 4, "spin": "none", "mode": "scf",
     "convergence": {"ecutwfc": {"start": 50, "step": 10, "nstep": 3},
-                    "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3}},
+                    "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3},
+                    "volume_percent": 0.03},    # x B of the probe (~166 GPa): ~0.5 kbar
+    "isolated_atoms": {"starting_magnetization": {"Au": 0.5}},     # moment free
     "eos": {"n_points": 7, "volume_range": 0.06},
     "cluster": "#!/bin/bash\n#SBATCH --time=02:00:00\npw.x -in $XBULK_NAME.pwi > $XBULK_NAME.pwo\n",
     "run_dir": "runs",
@@ -67,11 +72,19 @@ class Model:
     offset(ecutwfc, kpoints, volume_per_atom): meV/atom added to the energy
     (0: converged); the pressure gets offset / 10 kbar.
     gamma: how the shape follows the volume in a vc-relax: the cell is stretched
-    along z by f = 1 + gamma (V/V0 - 1) and squeezed in x, y by 1/sqrt(f)."""
+    along z by f = 1 + gamma (V/V0 - 1) and squeezed in x, y by 1/sqrt(f).
+    e_atom: eV of an isolated atom (step 6): E_coh = e0 - e_atom at V0.
+    pulay(v_in, v_out): kbar added to the final pressure of a vc-relax 'all'
+    that went from volume v_in to v_out (Angstrom^3 per cell): the residual
+    stress of the final scf of a real pw.x when the cell changed a lot
+    (workflow.Replay.repeat_vc_relax); 0 by default."""
 
-    def __init__(self, e0=-3.2, v0=17.0, b0=166.0, b0_prime=5.8, offset=None, gamma=0.0):
+    def __init__(self, e0=-3.2, v0=17.0, b0=166.0, b0_prime=5.8, offset=None, gamma=0.0,
+                 e_atom=0.4, pulay=None):
         self.e0, self.v0, self.b0, self.b0_prime, self.gamma = e0, v0, b0, b0_prime, gamma
+        self.e_atom = e_atom
         self.offset = offset or (lambda ecutwfc, kpoints, volume: 0.0)
+        self.pulay = pulay or (lambda v_in, v_out: 0.0)
 
 
 def read_input(path):
@@ -86,7 +99,11 @@ def read_input(path):
         atoms.append((label, [float(x) for x in xyz]))
     kpoints = text.split("K_POINTS automatic\n")[1].split()[:3]
     dofree = re.search(r"cell_dofree\s*=\s*'(\w+)'", text)
+    moment = re.search(r"tot_magnetization\s*=\s*([\d.]+)", text)
     return {"calculation": re.search(r"calculation\s*=\s*'([\w-]+)'", text)[1],
+            "prefix": re.search(r"prefix\s*=\s*'([^']+)'", text)[1],
+            "moment": float(moment[1]) if moment else
+            (0.4 if "starting_magnetization" in text else None),
             "dofree": dofree[1] if dofree else None,
             "ecutwfc": float(re.search(r"ecutwfc\s*=\s*([\d.]+)", text)[1]),
             "kpoints": tuple(int(n) for n in kpoints),
@@ -100,6 +117,14 @@ def fake_output(model, inp, reference, kind="ok"):
     kind: "ok", or "error" (a pw.x error, tests/data/input_error.pwo)."""
     if kind == "error":
         return (DATA / "input_error.pwo").read_text()
+    if "_atom_" in inp["prefix"]:                       # an isolated atom (step 6)
+        offset = model.offset(inp["ecutwfc"], inp["kpoints"], abs(np.linalg.det(inp["cell"])))
+        lines = ["     number of atoms/cell      =            1",
+                 f"     total magnetization       =     {inp['moment']:.2f} Bohr mag/cell",
+                 f"!    total energy              = {(model.e_atom + offset / 1000) / Ry:20.10f} Ry",
+                 f"          total   stress  (Ry/bohr**3)    (kbar)     P= {offset / 10:12.4f}",
+                 "   JOB DONE."]
+        return "\n".join(lines) + "\n"
     n = len(inp["atoms"])
     cell_in = inp["cell"]
     v_in = abs(np.linalg.det(cell_in))
@@ -115,6 +140,8 @@ def fake_output(model, inp, reference, kind="ok"):
                   + offset / 1000)                                            # eV
     pressure = birch_murnaghan_pressure(volume / n, model.v0, model.b0 * GPa,
                                         model.b0_prime) / (GPa / 10) + offset / 10   # kbar
+    if inp["calculation"] == "vc-relax" and inp["dofree"] == "all":
+        pressure += model.pulay(v_in, volume)            # the final scf's residual stress
     alat = 1 / Bohr                                    # 1 Angstrom in bohr: axes in Angstrom
     lines = [f"     number of atoms/cell      =            {n}",
              f"     celldm(1)=  {alat:.10f}  celldm(2)=   0.000000  celldm(3)=   0.000000",

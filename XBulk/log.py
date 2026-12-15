@@ -1,7 +1,13 @@
 """The global log of XBulk: ~/.xbulk/xbulk.log, one file for every run.
 
-It is the only file XBulk keeps besides the runs' own folders (decision of
-2026-12-12): no state file. One line per event:
+Besides the runs' own folders it is the only file XBulk keeps (decision of
+2026-12-12): no state file. Each line of a run is ALSO appended to the run's own
+log, <run folder>/<prefix>.log (user, 2026-12-15, as in XSurf: the history of a
+run next to its calculations; run_log_path). The global log stays the one that
+is read back (active runs, submissions): the run log is only for the user. The
+messages of the daemon itself (Log.note) and the ERROR of a run whose YAML
+cannot be read (no run folder known) go only to the global log.
+One line per event:
 
     2026-12-12 10:00:00 | Au | Au | Au.upf | 1_ecut | Au_ecut_50_a_4.0800_k_6_6_6 | SUBMIT 1000_0
     time                | prefix | elements | pseudopotentials | phase | point | event
@@ -43,6 +49,14 @@ class _NoRun:
 _NO_RUN = _NoRun()
 
 
+def run_log_path(config):
+    """<run folder>/<prefix>.log: the log of one run (config.Config.run_folder),
+    or None for an object without a run folder (Log.note, the ERROR of a run
+    whose YAML cannot be read, daemon.beat). Used by Log.write."""
+    folder = getattr(config, "run_folder", None)
+    return None if folder is None else Path(folder) / f"{config.prefix}.log"
+
+
 def default_path():
     """~/.xbulk/xbulk.log, or $XBULK_HOME/xbulk.log (the tests set XBULK_HOME)."""
     return Path(os.environ.get("XBULK_HOME") or Path.home() / ".xbulk") / "xbulk.log"
@@ -63,14 +77,18 @@ class Log:
                     self.entries.append((fields[1], fields[4], fields[5], fields[6]))
 
     def write(self, config, phase, point, event):
-        """Append one line: config gives prefix, elements and pseudopotentials."""
+        """Append one line to the global log and to the run's log (run_log_path):
+        config gives prefix, elements, pseudopotentials and the run folder."""
         event = event.replace("|", "/").replace("\n", " ")
         pseudos = ",".join(config.pseudos[e] for e in config.elements)
         fields = [time.strftime("%Y-%m-%d %H:%M:%S"), config.prefix, ",".join(config.elements),
                   pseudos, phase, point, event]
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a") as file:
-            file.write(SEPARATOR.join(fields) + "\n")
+        line = SEPARATOR.join(fields) + "\n"
+        for path in (self.path, run_log_path(config)):
+            if path is not None:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with path.open("a") as file:
+                    file.write(line)
         self.entries.append((config.prefix, phase, point, event))
 
     def note(self, text):

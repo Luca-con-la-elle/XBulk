@@ -211,3 +211,15 @@ def test_guess_from_output():
     text = VC_RELAX.format(unit="angstrom", cell="1 0 0\n0 1 0\n0 0 1")
     assert guess_calculation(text) == "vc-relax-shape"
     assert guess_calculation(text.replace("115.33640 a.u.^3", "120.00000 a.u.^3")) == "vc-relax"
+
+
+@pytest.mark.parametrize("lines, expected", [
+    ([], None),                                                      # no spin
+    (["     total magnetization       =     3.00 Bohr mag/cell",
+      "     total magnetization       =     1.00 Bohr mag/cell"], 1.0),   # nspin = 2: the last
+    (["     total magnetization       =     0.00    -0.60     0.80 Bohr mag/cell"], 1.0),  # |vector|
+])
+def test_magnetization(lines, expected):
+    """PwOutput.magnetization: the last total magnetization (output.text, isolated atoms)."""
+    text = "\n".join(lines + ["!    total energy              =     -10.0 Ry", "   JOB DONE."])
+    assert parse_text(text).magnetization == expected

@@ -21,9 +21,10 @@ def make_config(positions, magnetization, structure=None, spin="collinear", pref
         structure=structure, prefix=prefix, spin=spin, pseudo_dir=Path("/pp"),
         pseudos={"Ni": "Ni.upf", "Au": "Au.upf"}, dual=4.0,
         starting_magnetization=magnetization, mode="scf", ecutwfc=CutoffSweep(50, 10, 1),
-        kpoints=KpointSweep((8, 8, 4), 1, 1), energy_tol=1.0, pressure_tol=0.5, max_extra=10,
+        kpoints=KpointSweep((8, 8, 4), 1, 1), energy_tol=1.0, volume_tol=0.1, max_extra=10,
         eos_points=9, volume_range=0.05, thresholds=THRESHOLDS, qe={},
-        cluster=cluster, run_dir=Path("/runs"), outdir=Path("/scratch"))
+        cluster=cluster, run_dir=Path("/runs"), outdir=Path("/scratch"),
+        atom_start={"Ni": 0.5, "Au": 0.2}, atom_moment={})
 
 
 # ------------------------------------------------------------------ lattice.py
