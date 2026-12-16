@@ -25,8 +25,8 @@ The sequence (PLAN.md; config.MODES says which calculations each mode uses):
   5. at V0 (mode): vc-relax 'shape' and/or relax                            5_v0_p<n>
      then the recheck at V0                                                 5_check_p<n>
      (lost -> new sweeps from the chosen values, then 4 again, same volumes)
-  6. isolated atoms: one scf per element, alone in the bulk cell at V0     6_atoms
-     scaled to isolated_atoms.image_distance (structure.isolated_atom), at
+  6. isolated atoms: one scf per element, alone in an orthorhombic box     6_atoms
+     d x 1.05 d x 1.10 d, d = isolated_atoms.image_distance (structure.isolated_atom), at
      Gamma, at the chosen cutoff and at the most converged one
      -> cohesive energy (Result.cohesive)
   -> Result, written by output.write in <run folder>/<prefix>_results.txt
@@ -275,8 +275,9 @@ class Replay:
               qe.electrons, on top of the crystal's (e.g. mixing_beta for an atom
               that does not converge: the algorithm, never the physics);
           nosym = .true.: pw.x uses no symmetry at all, the density of the atom
-              is free to take any shape (the box, structure.isolated_atom, has
-              the symmetry of the bulk lattice). Why not the spherical atom: with
+              is free to take any shape (the box, structure.isolated_atom, is
+              orthorhombic with three different sides: no degenerate orbitals
+              left to wander among). Why not the spherical atom: with
               the approximate functionals an open shell (C 3P) is LOWER in energy
               with a non-spherical density and integer occupations of its p (or
               d) orbitals; that symmetry-broken atom is the usual reference of
@@ -482,10 +483,11 @@ class Replay:
         return (ecut, kpoints, ecut_max, kpoints_max), ecut_lost or k_lost, checked
 
     def isolated_atoms(self, structure, ecut, ecut_max):
-        """Step 6: every element alone in a box: the bulk cell `structure` (at V0)
-        scaled to the distance between images config.Config.atom_distance
-        (structure.isolated_atom; the user's choice of 2026-12-15: the same cell
-        as the bulk, only larger),
+        """Step 6: every element alone in a box: orthorhombic, d x 1.05 d x 1.10 d
+        with d the distance between images config.Config.atom_distance
+        (structure.isolated_atom; 2026-12-16, after vdw_prove: a box of low
+        symmetry lifts the degeneracies of open shells; until then the bulk
+        cell `structure` scaled, which is no longer used here),
         at the chosen cutoff and at the most converged one, as the crystal.
         Gamma only (user's decision, 2026-12-15): an atom in a large box has no
         dispersion, every grid gives the energy of Gamma, so the bulk's grid
@@ -496,7 +498,7 @@ class Replay:
         Returns ({element: (eV at ecut, eV at ecut_max)}, {element: magnetization})."""
         config = self.config
         calcs = [Calc("scf", e, (1, 1, 1),
-                      isolated_atom(element, structure, config.atom_distance), atom=element)
+                      isolated_atom(element, config.atom_distance), atom=element)
                  for element in config.elements for e in (ecut, ecut_max)]
         outputs = self.group("6_atoms", calcs)
         # outputs come in the order of calcs: two per element

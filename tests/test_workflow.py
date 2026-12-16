@@ -54,10 +54,10 @@ def test_scf_run(make_config, cluster):
     assert max(abs(d) for d in result.deviation) == pytest.approx(3.2, abs=0.1)
     assert list(phases(config)) == ["1_ecut", "2_kpoints", "4_eos_p1", "5_check_p1", "6_atoms"]
     # isolated atom: at the chosen cutoff and at the most converged one, in the
-    # fcc cell at V0 scaled to 12 A between images (RUN_YAML): the nearest
-    # images of fcc are a / sqrt(2) apart, so a = 12 sqrt(2) whatever V0
-    big = f"{12 * 2 ** 0.5:.4f}"
-    assert phases(config)["6_atoms"] == [f"Au_atom_Au_ecut_{e}_a_{big}_k_1_1_1"
+    # orthorhombic box 12 x 12.6 x 13.2 A (12 A between images, RUN_YAML;
+    # structure.isolated_atom), whatever V0
+    box = "a_12.0000_b_12.6000_c_13.2000"
+    assert phases(config)["6_atoms"] == [f"Au_atom_Au_ecut_{e}_{box}_k_1_1_1"
                                          for e in (100, 70)]
     assert len(phases(config)["4_eos_p1"]) == 7
     # mode scf: nothing at V0 but the recheck (3 scf)

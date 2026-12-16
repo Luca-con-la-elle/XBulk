@@ -69,3 +69,18 @@ def test_relaxed_structure_with_vectors():
     assert np.allclose(new.cell_vectors, np.eye(3) * 3.1)
     with pytest.raises(ValueError, match="do not match"):
         relaxed_structure(start, np.eye(3) * 3.1, (("Ag", (0.0, 0.0, 0.0)),))
+
+
+def test_isolated_atom_box():
+    """structure.isolated_atom: an orthorhombic box d x 1.05 d x 1.10 d with the
+    atom at the origin, d = the distance to the nearest image (three different
+    sides: no cubic degeneracy left for an open shell, vdw_prove/box_tests)."""
+    from XBulk.structure import ATOM_BOX_RATIOS, build_atoms, image_distance, isolated_atom
+    box = isolated_atom("Ni", 12.0)
+    cell = build_atoms(box).cell
+    assert box.bravais == "ortho" and box.positions == (("Ni", (0.0, 0.0, 0.0)),)
+    assert np.allclose(cell.lengths(), [12.0, 12.6, 13.2]) and np.allclose(cell.angles(), 90)
+    assert image_distance(cell.array) == pytest.approx(12.0)
+    assert len(set(ATOM_BOX_RATIOS)) == 3                  # three different sides
+    with pytest.raises(ValueError):
+        isolated_atom("Ni", 0)

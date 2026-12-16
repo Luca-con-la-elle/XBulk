@@ -4,8 +4,8 @@ Who uses this module:
 - qe_input.pw_input, qe_input.calculation_name and config.load_config call build_atoms
 - workflow.py calls relaxed_structure after every
   relax / vc-relax: its result is the structure of the later calculations,
-  and isolated_atom for the atoms of the cohesive energy
-- output.text calls image_distance (the box of the isolated atoms)
+  and isolated_atom for the atoms of the cohesive energy (orthorhombic box)
+- output.text calls isolated_atom and image_distance (the box of the isolated atoms)
 """
 
 from dataclasses import replace
@@ -85,34 +85,43 @@ def relaxed_structure(structure, cell, positions):
     return replace(structure, positions=tuple(positions), units="crystal", **changes)
 
 
-def isolated_atom(element, structure, distance):
-    """config.Structure of one atom alone in a box, for the cohesive energy
-    (workflow.Replay.isolated_atoms).
+# Sides of the box of an isolated atom, in units of the distance between images
+# (isolated_atom): three different lengths, an orthorhombic box (D2h).
+ATOM_BOX_RATIOS = (1.0, 1.05, 1.10)
 
-    The box is the cell of the bulk `structure` (the one at V0) with the same
-    shape, scaled so that the shortest distance between the atom and its
-    images is `distance` (Angstrom, config.Config.atom_distance; the user's
-    choice of 2026-12-15: the physical quantity, instead of a factor on the
-    volume of the PRIMITIVE cell, easy to mistake for the conventional one:
-    Au fcc x 27 gives 8.7 A, not 12). Lengths times s = distance / d_bulk,
-    d_bulk = image_distance of the bulk cell (the shortest lattice vector);
-    the volume times s^3. The atom sits at the origin: the box is periodic, so
-    any place is the same. The distance must be large enough that the electron
-    densities of neighbouring images do not overlap; XBulk does not converge
-    it. The images form the bulk's own lattice: for an fcc crystal that is the
-    densest packing, the largest distance for a given volume; for a very
-    anisotropic cell (graphite, c/a ~ 2.7) the long axis wastes volume.
-    pw.x runs it with nosym = .true. (workflow.Replay.calc_config): the
-    density of an open shell is free to take its own, less symmetric shape.
+
+def isolated_atom(element, distance):
+    """config.Structure of one atom alone in a box, for the cohesive energy
+    (workflow.Replay.isolated_atoms; output.text describes the box).
+
+    The box is orthorhombic with three different sides,
+    distance x ATOM_BOX_RATIOS = d x 1.05 d x 1.10 d (Angstrom), so the shortest
+    distance between the atom and its images is `distance`
+    (config.Config.atom_distance, the user's isolated_atoms.image_distance).
+
+    Why not the bulk cell scaled (the box until 2026-12-16): a cubic box (the
+    fcc cell of the bulk) leaves degenerate orbitals degenerate (t2g / eg of a d
+    shell). An open shell with integer occupations (occupations 'fixed') must
+    choose which of them to fill, every choice has the same energy, and the scf
+    can wander among them for ever: the Ni atom with rev-vdW-DF2 and vdW-DF-cx
+    (vdw_prove, README "Results") ran ~3400 iterations, the estimated accuracy
+    at 0.01-0.2 Ry, the energy flat. In an orthorhombic box (point group D2h)
+    each of the five d orbitals (and each p) belongs to a different
+    one-dimensional representation: the images lift every degeneracy and pin
+    the orbitals. The usual box for atoms in plane-wave codes (VASP's guide).
+    It is also independent of the bulk: an elongated cell (graphite) gave a
+    box of 4100 A^3 for 12 A; now always 1.155 d^3 (1996 A^3 for 12 A).
+
+    The atom sits at the origin: the box is periodic, so any place is the
+    same. pw.x runs it with nosym = .true. (workflow.Replay.calc_config). The
+    lattice name "ortho" puts a, b, c in the calculation name
+    (qe_input.calculation_name), e.g. ..._a_12.0000_b_12.6000_c_13.2000_k_1_1_1.
     """
     if not distance > 0:
         raise ValueError(f"distance must be > 0, got {distance}")
-    scale = distance / image_distance(build_atoms(structure).cell.array)
-    cell = build_atoms(structure, scale ** 3).cell.array
-    # the bulk's structure with only this atom, then given the scaled cell
-    # (relaxed_structure writes it as lattice parameters if the bulk has a name)
-    box = replace(structure, positions=((element, (0.0, 0.0, 0.0)),), units="crystal")
-    return relaxed_structure(box, cell, box.positions)
+    a, b, c = (distance * r for r in ATOM_BOX_RATIOS)
+    return Structure(bravais="ortho", parameters={"a": a, "b": b, "c": c}, cell_vectors=None,
+                     positions=((element, (0.0, 0.0, 0.0)),), units="crystal")
 
 
 def image_distance(cell):

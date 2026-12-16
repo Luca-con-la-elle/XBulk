@@ -27,7 +27,7 @@ user guide in README.md.
 - 2026-12-12: SLIM REWRITE on branch `slim` (5 steps, all written; the user commits each one).
   Read PLAN.md section 6 for the status and the next steps. The old, big version is on master (f8b4aad).
 - 2026-12-15: cohesive energy (step 6 `6_atoms`, `isolated_atoms` required; the atom in the bulk
-  cell at V₀ scaled to `image_distance` Å, Γ, nosym, `tot_magnetization` fixed with nspin = 2,
+  cell at V₀ scaled to `image_distance` Å (since 2026-12-16: orthorhombic box d × 1.05d × 1.10d, `structure.isolated_atom`), Γ, nosym, `tot_magnetization` fixed with nspin = 2,
   expected with noncolin, where pw.x refuses it: prove_XBulk/spin_tests) and pressure as an optional criterion at V₀ only
   (`volume_percent`, B₀ of the fit; sweeps on the energy alone, no probe): PLAN.md section 2.
   conv_thr default 1e-8.
@@ -51,6 +51,10 @@ user guide in README.md.
   500 for every calculation (PLAN.md section 2, cohesive energy; prove_XBulk/smearing_tests,
   mixing_tests_Ni). Principle: physics the same for every element, non-convergence fixed only
   by the scf algorithm.
+- 2026-12-16 (night): isolated atoms in an orthorhombic box d x 1.05d x 1.10d (`structure.isolated_atom`,
+  `ATOM_BOX_RATIOS`; vdw_prove: Ni atom with vdW-DF never converged in the fcc box) and the version of
+  XBulk in the results file (`output.code_version`). Awaiting the user's commit.
+- 2026-12-16 (night): the empty `&FCP` and `&RISM` that ASE writes are removed from every pw.x input (`qe_input._drop_unused_namelists`; unknown to pw.x before 7.1, never used; the same in XBulk and XSurf). Awaiting the user's commit.
 - Never run on a real cluster: next is the test cluster (README.md, PLAN.md section 6).
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries
   before stopping the run (today: a failure stops the run; `XBulk run` resubmits, at most

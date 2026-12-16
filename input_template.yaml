@@ -201,8 +201,10 @@ starting_magnetization:                  # e.g. {Fe: 0.5}
 #     E_coh = (E_bulk - sum_i n_i E_atom,i) / N        (negative: the crystal is bound)
 # E_bulk: scf of the crystal at V0; E_atom,i: element i alone in a box; n_i atoms
 # of element i in the cell, N atoms in all. At the end of the run, each element is
-# computed alone in the cell of the crystal at V0 made larger, same shape, until
-# the atom is image_distance away from its periodic images, at the chosen cutoff
+# computed alone in an orthorhombic box with three different sides,
+# image_distance x (1, 1.05, 1.10) (no cubic symmetry: the orbitals of an open
+# shell, e.g. the d of Ni, are not degenerate in it, so the scf does not wander
+# among equivalent fillings; vdw_prove/box_tests), at the chosen cutoff
 # and at the most converged one, same pseudopotential, dual and qe settings as the
 # crystal, Gamma only (an atom in a large box has no dispersion: every k-point
 # grid gives the energy of Gamma), nosym = .true. (pw.x imposes no symmetry: the
@@ -237,12 +239,11 @@ starting_magnetization:                  # e.g. {Fe: 0.5}
 #                  pw.x compute the magnetization; the starting_magnetization above
 #                  is NOT used for the atoms), nothing for a closed shell (0).
 #   image_distance REQUIRED, Angstrom: the shortest distance between the atom and
-#                  its periodic images. The box is the cell of the crystal at V0
-#                  with the same shape, scaled to this distance (the results file
-#                  gives its volume). Large enough that the densities of the
-#                  images do not overlap: ~12 A. E.g. Au fcc, 12 A: 1220 A^3; a
-#                  very elongated cell wastes volume along its long axis
-#                  (graphite, 12 A in the plane: c ~ 33 A, 4100 A^3). Not
+#                  its periodic images = the shortest side of the box, an
+#                  orthorhombic box d x 1.05 d x 1.10 d whatever the crystal
+#                  (the results file gives it). Large enough that the densities
+#                  of the images do not overlap: ~12 A (12 x 12.6 x 13.2 A,
+#                  1996 A^3). Not
 #                  converged by XBulk: to check, change it and "XBulk run" again
 #                  with the same prefix: only the atoms are computed again (the
 #                  box is in their names).

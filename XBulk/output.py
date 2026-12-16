@@ -2,7 +2,8 @@
 
 Written once, when the walk of workflow.py reaches its end (workflow.advance,
 before "DONE" in the log). Plain text, for a person to read:
-  1. the run: mode, crystal, pseudopotentials, and the magnetization of the
+  1. the run: the version of XBulk that wrote the file (code_version), mode,
+     crystal, pseudopotentials, and the magnetization of the
      crystal at V0 with a note on the rule of PLAN.md (magnetization_lines);
   2. the equilibrium at V0, from the Birch-Murnaghan fit: V0, E0, B0, B0' with
      their errors, and the lattice parameters and atoms of the structure at V0
@@ -28,7 +29,10 @@ The UPF files are read here and only here, and only for the note on dual
 """
 
 import re
+import subprocess
 import time
+from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 
 from .config import ANGLES
 from .convergence import pressure_tolerance
@@ -135,6 +139,41 @@ def magnetization_lines(spin, starting_magnetization, absolute, what="the crysta
     return lines
 
 
+def code_version():
+    """The version of XBulk that runs, for the results file (text): the package
+    version (pyproject.toml) and, when the package is a git clone, the branch,
+    the commit and its date, and "uncommitted changes" if tracked files differ
+    from it. E.g. "XBulk 0.1.0, git slim 41c3058 (2026-12-16)".
+
+    Why (user, 2026-12-16): results computed by different versions of the code
+    (the same prefix run again after a git pull, a clone on another cluster)
+    must not be confused. Note: it is the version that WROTE the file; the
+    calculations of a long run may have been submitted by an earlier one (the
+    daemon follows the code: daemon.code_mtime). Never raises: without git, or
+    outside a clone, only the package version.
+    """
+    try:
+        text = f"XBulk {version('xbulk')}"
+    except PackageNotFoundError:            # run from the sources, not installed
+        text = "XBulk (version unknown)"
+    folder = Path(__file__).resolve().parent
+
+    def git(*args):
+        result = subprocess.run(["git", "-C", str(folder), *args], capture_output=True,
+                                text=True, timeout=10)
+        if result.returncode != 0:
+            raise OSError(result.stderr)
+        return result.stdout.strip()
+
+    try:
+        commit = git("log", "-1", "--format=%h (%cd)", "--date=short")
+        branch = git("rev-parse", "--abbrev-ref", "HEAD")
+        dirty = git("status", "--porcelain", "--untracked-files=no")
+    except (OSError, subprocess.SubprocessError):
+        return text
+    return f"{text}, git {branch} {commit}" + (", uncommitted changes" if dirty else "")
+
+
 def text(config, result):
     """The text of the results file (see the module docstring). Used by write."""
     fit, n = result.fit, result.n_atoms
@@ -143,6 +182,7 @@ def text(config, result):
     out = []
     add = out.append
     add(f"XBulk results: {config.prefix}    ({time.strftime('%Y-%m-%d %H:%M')})")
+    add(f"written by: {code_version()}")
     add(f"input: {config.source}")
     add(f"mode: {config.mode}    spin: {config.spin}    atoms per cell: {n}")
     add("pseudopotentials: " + ", ".join(f"{e} {config.pseudos[e]}" for e in config.elements)
@@ -182,11 +222,12 @@ def text(config, result):
     add(f"  k-point error: {k_error * 1000:+.2f} meV/atom   (crystal at {k_max})")
     add(f"  with E0 of the fit instead of the scf: "
         f"{result.cohesive_energy(fit.e0):.4f} eV/atom")
-    box = build_atoms(isolated_atom(config.elements[0], structure, config.atom_distance)).cell
+    box = isolated_atom(config.elements[0], config.atom_distance)
+    cell = build_atoms(box).cell
+    sides = " x ".join(f"{box.parameters[k]:.2f}" for k in ("a", "b", "c"))
     spin = "noncollinear" if config.spin == "noncollinear" else "nspin = 2"
-    factor = box.volume / atoms.get_volume()
-    add(f"isolated atoms: the cell at V0 scaled to {image_distance(box.array):.2f} A between "
-        f"images ({box.volume:.1f} A^3, {factor:.1f} x the cell); Gamma only, nosym, {spin}")
+    add(f"isolated atoms: orthorhombic box {sides} A ({cell.volume:.1f} A^3), "
+        f"{image_distance(cell.array):.2f} A between images; Gamma only, nosym, {spin}")
     scf = ", ".join(f"{k} = {v:g}" if isinstance(v, float) else f"{k} = {v}"
                     for k, v in config.atom_electrons.items())
     add(f"  integer occupations (occupations = 'fixed', no smearing); scf of the atoms: {scf}")

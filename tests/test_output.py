@@ -38,7 +38,8 @@ def test_results_file(make_config, cluster):
                      "scf: conv_thr = 1e-08", "vc_relax: press_conv_thr = 0.5",
                      "passes: relax 0, E(V) 1", "qe settings: system: degauss = 0.01",
                      "== Cohesive energy ==", f"= {result.cohesive[0]:.4f} eV/atom",
-                     "the cell at V0 scaled to 12.00 A between images", "Gamma only, nosym, nspin = 2",
+                     "orthorhombic box 12.00 x 12.60 x 13.20 A (1995.8 A^3), 12.00 A between images",
+                         "Gamma only, nosym, nspin = 2", "written by: XBulk ",
                      "integer occupations (occupations = 'fixed', no smearing); scf of the atoms: conv_thr = 1e-06",
                      "magnetization 1.00 Bohr mag (fixed by your tot_magnetization 1)",
                      "tolerances: 1 meV/atom (every sweep and recheck)",
@@ -46,10 +47,10 @@ def test_results_file(make_config, cluster):
                      f"kbar with B0 of the fit", "recheck at V0, cutoff 50 vs 80 Ry:",
                      "recheck at V0, k 4 4 4 vs 10 10 10:", "tolerance 0.03 %   within"):
         assert expected in text, expected
-    # the box of the atom: the fcc cell at V0 scaled to 12 A between images,
-    # so its cell edge is 12 A x sqrt(2) and its volume (12 sqrt(2))^3 / 4
-    volume = float(text.split("between images (")[1].split()[0])
-    assert volume == pytest.approx((12 * 2 ** 0.5) ** 3 / 4, abs=0.1)
+    # the box of the atom: orthorhombic 12 x 12.6 x 13.2 A whatever the bulk
+    # (structure.isolated_atom), volume 12^3 x 1.05 x 1.10
+    volume = float(text.split(" A (")[1].split()[0])
+    assert volume == pytest.approx(12 ** 3 * 1.05 * 1.10, abs=0.1)
     # one line per E(V) point
     assert sum(1 for line in text.splitlines()
                if line.strip() and line.split()[0].replace(".", "").isdigit()) >= 7

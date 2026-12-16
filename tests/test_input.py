@@ -86,6 +86,17 @@ def test_cards():
     assert "8 8 4  0 0 0" in text
     assert "ATOMIC_POSITIONS crystal" in text and "CELL_PARAMETERS angstrom" in text
     assert "ecutrho          = 200.0" in text
+    # ASE's empty &FCP and &RISM are removed (qe_input._drop_unused_namelists:
+    # unknown to pw.x before 7.1); the namelists XBulk uses stay
+    assert "&FCP" not in text and "&RISM" not in text
+    assert all(f"&{n}" in text for n in ("CONTROL", "SYSTEM", "ELECTRONS"))
+
+
+def test_drop_unused_namelists():
+    """Only the EMPTY &FCP / &RISM go; a namelist with content is kept."""
+    from XBulk.qe_input import _drop_unused_namelists
+    text = "&ELECTRONS\n/\n&FCP\n/\n&RISM\n   nsolv = 1\n/\nATOMIC_SPECIES\n"
+    assert _drop_unused_namelists(text) == "&ELECTRONS\n/\n&RISM\n   nsolv = 1\n/\nATOMIC_SPECIES\n"
 
 
 # pw_input must refuse a grid that breaks the symmetry (kpoints.check_grid)

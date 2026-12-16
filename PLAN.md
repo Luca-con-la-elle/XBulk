@@ -157,14 +157,21 @@ vc-relax far from the input cell) is exactly what the recheck catches.
 E_coh = (E_bulk − Σᵢ nᵢ E_atom,i)/N, eV/atom, negative for a bound crystal (the user's sign).
 - E_bulk: the scf (E*, K*) of the last recheck at V₀ (the user's choice, not E₀ of the fit: the
   same kind of calculation and the same basis as the atoms; E₀ of the fit is shown next to it).
-- Atoms: step 6, after the walk, folder `6_atoms`, one array; each element alone in the cell of
-  the crystal at V₀, same shape, scaled until the atom is `isolated_atoms.image_distance` Å from
-  its images (REQUIRED; user's decisions of 2026-12-15: first an orthorhombic box `box_angstrom`,
+- Atoms: step 6, after the walk, folder `6_atoms`, one array; each element alone in an
+  ORTHORHOMBIC box d × 1.05 d × 1.10 d, d = `isolated_atoms.image_distance` Å, the distance to
+  the images (`structure.isolated_atom`, `structure.ATOM_BOX_RATIOS`; user's decision of
+  2026-12-16, after `vdw_prove`: the Ni atom with rev-vdW-DF2 / vdW-DF-cx did not converge in
+  the fcc box, ~3400 iterations at an accuracy of 0.01-0.2 Ry with a flat energy: the d orbitals
+  of the open shell, degenerate in a cubic box (t2g / eg), can be filled in many equivalent ways
+  and the scf wanders among them; in D2h each d orbital is in a different one-dimensional
+  representation, so the images lift every degeneracy; the usual atom box of plane-wave codes,
+  VASP's guide; test in `vdw_prove/box_tests`). It no longer depends on the bulk cell. History
+  (REQUIRED; user's decisions of 2026-12-15: first an orthorhombic box `box_angstrom`,
   then a `volume_factor` on the PRIMITIVE cell, replaced because it is easy to read on the
   conventional one: Au fcc ×27 gives 8.7 Å, not 12; `structure.isolated_atom`, the scale is
   distance / the shortest lattice vector of the bulk, `structure.image_distance`). Same cutoffs as
-  the crystal; the images form the bulk lattice (fcc: the densest packing, 12 Å in 1220 Å³; an
-  elongated cell wastes volume: graphite, 12 Å in the plane → c ≈ 33 Å, 4100 Å³). `nosym = .true.`: an open shell (C ³P) is lower in energy with a
+  the crystal; until 2026-12-16 the images formed the bulk lattice (fcc: 12 Å in 1220 Å³;
+  graphite: c ≈ 33 Å, 4100 Å³; now 1996 Å³ for every crystal at 12 Å). `nosym = .true.`: an open shell (C ³P) is lower in energy with a
   non-spherical density and integer occupations (approximate functionals), the usual reference
   of cohesive energies; Au 6s¹ is spherical anyway. Γ only (user's decision, 2026-12-15, instead
   of the bulk grid): no dispersion in a large box, every grid gives the energy of Γ; the bulk
@@ -301,7 +308,8 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
   B₀ is too large (use a vc-relax mode).
 - `pseudo_dir` is written in the inputs as an absolute path of the machine that writes them: run
   XBulk on the cluster.
-- ASE 3.29 writes empty `&FCP` and `&RISM` namelists: check that the QE version accepts them.
+- ASE 3.29 writes empty `&FCP` and `&RISM` namelists (known only since QE 7.1): removed by
+  `qe_input._drop_unused_namelists` (2026-12-16, user; the same in XSurf).
 - Between two beats (2 min) nothing moves; the daemon lives on the login node (crontab to restart it).
 - The k-grid symmetry check is stricter than needed when the atoms break the lattice symmetry (safe).
 
@@ -318,6 +326,13 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
   with `spin: noncollinear`, the cost of a vc-relax `shape` at a volume that is already relaxed.
 
 ### Additions of 2026-12-16 (written, awaiting the user's commit)
+
+- **Orthorhombic box of the isolated atoms**, d × 1.05 d × 1.10 d (section 2, cohesive energy):
+  calculation names `<prefix>_atom_<El>_ecut_<e>_a_12.0000_b_12.6000_c_13.2000_k_1_1_1`, so the
+  atoms of older runs are computed again in the new box at the next `XBulk run`.
+- **Version in the results file** (`output.code_version`, user's request): "written by: XBulk
+  0.1.0, git <branch> <commit> (<date>)[, uncommitted changes]", the version that WROTE the
+  file (the calculations of a long run may come from an earlier one).
 
 - **Isolated atoms with integer occupations**, `isolated_atoms.electrons` (default conv_thr
   1e-6), `electron_maxstep` 500 for every calculation (section 2, cohesive energy).

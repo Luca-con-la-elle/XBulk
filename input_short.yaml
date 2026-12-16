@@ -23,7 +23,7 @@ spin:                              # R  none | collinear | noncollinear (with sp
 starting_magnetization:            # O  {Element: -1..1}; in doubt magnetic (template)
 isolated_atoms:                    # R  for the cohesive energy
   tot_magnetization:               # R  {Element: Bohr magnetons}, Hund, e.g. {Au: 1}: fixed (collinear) / expected (noncollinear)
-  image_distance:                  # R  Angstrom between the atom and its images (box = cell at V0 scaled), e.g. 12
+  image_distance:                  # R  Angstrom between the atom and its images (box d x 1.05d x 1.10d), e.g. 12
   electrons:                       # O  the atoms' scf (integer occupations), on top of qe.electrons
     conv_thr: 1.0e-6               #    Ry; if an atom does not converge add mixing_beta / mixing_mode here
 

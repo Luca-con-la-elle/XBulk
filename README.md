@@ -55,7 +55,7 @@ Every entry of [input_template.yaml](input_template.yaml) is explained in the fi
 | `mode` | what is computed, see below |
 | `convergence` | the two sweeps (start, step, nstep), tolerances (`energy_meV_atom`; optional `volume_percent`), `max_extra` |
 | `eos` | number of volumes and their range around the centre |
-| `isolated_atoms` | for the cohesive energy: `tot_magnetization`, the moment of each free atom (Hund's rule: Au 1, C 2), fixed in collinear, expected in noncollinear; `image_distance` (Å): the box is the cell at V₀ scaled until the atom is that far from its images |
+| `isolated_atoms` | for the cohesive energy: `tot_magnetization`, the moment of each free atom (Hund's rule: Au 1, C 2), fixed in collinear, expected in noncollinear; `image_distance` (Å): the box is orthorhombic, d × 1.05 d × 1.10 d, with d this distance to the images |
 | `thresholds`, `qe` | pw.x settings: already written at XBulk's defaults; change what you need |
 | `max_restarts` | restarts of a calculation stopped by `max_seconds` (default 20), see section 3 |
 | `cluster` | your job script, see section 3 |
@@ -98,9 +98,13 @@ Filled examples: [examples/Au_fcc.yaml](examples/Au_fcc.yaml) (mode scf) and
 
 ### The cohesive energy
 
-At the end, every element is computed alone in a box: the cell of the crystal at V₀, same
-shape, scaled until the atom is `isolated_atoms.image_distance` Å from its periodic images
-(Au fcc, 12 Å: 1220 Å³; an elongated cell wastes volume along its long axis), `nosym` (no symmetry imposed: an open shell such as C 2p² takes a non-spherical shape,
+At the end, every element is computed alone in a box: orthorhombic, with three different
+sides d × 1.05 d × 1.10 d, d = `isolated_atoms.image_distance` Å, the distance between the atom
+and its periodic images (12 Å: 12 × 12.6 × 13.2 Å, 1996 Å³, whatever the crystal). Three
+different sides leave no degenerate orbitals: an open shell (the 3d of Ni) has one way to fill
+its orbitals, not many equivalent ones among which the scf can wander for ever (in the fcc
+cell used until 2026-12-16 the Ni atom did not converge with two vdW-DF functionals; the same
+box as VASP's guide recommends for atoms). `nosym` (no symmetry imposed: an open shell such as C 2p² takes a non-spherical shape,
 lower in energy, the usual reference), Γ only (an atom in a large box has no dispersion),
 **integer occupations** (`occupations = 'fixed'`, no smearing: see below), same
 pseudopotential, dual and `qe` settings as the crystal, at the chosen cutoff and at the most
