@@ -436,6 +436,8 @@ qe:
     mixing_beta: 0.33
   ions:
     ion_dynamics: bfgs
+    upscale: 1                   # conv_thr kept for the whole relax (pw.x's default 100
+                                 # lowers it near the minimum, down to conv_thr / 100)
   cell:
     cell_dynamics: bfgs
 

@@ -258,12 +258,30 @@ class FakePopen:
         FakePopen.calls.append(command)
 
 
+class FakeChild:
+    """Stands in for subprocess.run in daemon.child_beat: records the commands
+    (calls) and answers with `code` (negative: killed by that signal), `stderr`,
+    or raises subprocess.TimeoutExpired if timeout is True."""
+
+    def __init__(self, code=0, stderr="", timeout=False):
+        self.calls, self.code, self.stderr, self.timeout = [], code, stderr, timeout
+
+    def __call__(self, command, **kwargs):
+        import subprocess
+        self.calls.append(command)
+        if self.timeout:
+            raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
+        return _answer(code=self.code, stderr=self.stderr)
+
+
 @pytest.fixture(autouse=True)
 def no_real_daemon(tmp_path, monkeypatch):
-    """Every test: daemon.spawn is FakePopen, and ~/.xbulk is tmp_path/home."""
+    """Every test: daemon.spawn is FakePopen, daemon.run_child FakeChild, and ~/.xbulk is tmp_path/home."""
     from XBulk import daemon
     FakePopen.calls = []
     monkeypatch.setattr(daemon, "spawn", FakePopen)
+    # the child of a beat (daemon.child_beat): never a real process in the tests
+    monkeypatch.setattr(daemon, "run_child", FakeChild())
     monkeypatch.setenv("XBULK_HOME", str(tmp_path / "home"))
 
 

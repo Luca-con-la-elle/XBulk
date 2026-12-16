@@ -39,6 +39,13 @@ user guide in README.md.
 - 2026-12-15 (later): magnetization rule "in doubt, start magnetic" (PLAN.md section 2, end);
   absolute magnetization of the crystal at V0 and a NOTE in the results file when it vanished
   (`output.magnetization_lines`, as in XSurf).
+- 2026-12-16: each beat of the daemon in a child process (`daemon.child_beat`, `XBulk daemon
+  beat`: leonardo's 600 s CPU limit per process killed the XSurf daemon); DEAD daemon in
+  `status_line` and noted by the next one; `XBulk status` warns NOT advancing and lists the
+  calculations ended but not read yet; FAILED lines say why (`parser.scf_diagnosis`,
+  `parser.relax_diagnosis`, `slurm.task_report`). Same change in XBulk and XSurf; awaiting the
+  user's commit.
+- 2026-12-16 (late): `qe.ions.upscale: 1` by default (`qe_input.DEFAULTS`, template, short): the user's conv_thr is kept for the whole relax (pw.x's 100 lowered it to conv_thr/100, below the noise floor of Au_111_smoke_v2). Awaiting the user's commit.
 - 2026-12-16: isolated atoms with integer occupations (occupations 'fixed'), optional
   `isolated_atoms.electrons` (default conv_thr 1e-6, config.ATOM_ELECTRONS), electron_maxstep
   500 for every calculation (PLAN.md section 2, cohesive energy; prove_XBulk/smearing_tests,
@@ -82,4 +89,4 @@ user guide in README.md.
   `python -m venv .venv && .venv/bin/pip install -e ".[dev]"`.
 - Tests: `pytest` (from the XBulk folder). They never start a real daemon (`conftest.FakePopen`).
 - Runs: `XBulk run file.yaml`, `XBulk status [file.yaml] [-n N]`, `XBulk stop file.yaml`,
-  `XBulk daemon start|stop|status` (also `python -m XBulk ...`).
+  `XBulk daemon start|stop|status|beat` (also `python -m XBulk ...`).

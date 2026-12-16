@@ -8,9 +8,13 @@ daemon (daemon.py), in the background.
                                    in the log and starts the daemon if needed
     XBulk stop file.yaml           scancel the run's jobs still in the queue; "STOP"
     XBulk status [file.yaml] [-n N]
-                                   the daemon and every active run; or the last N
-                                   lines of the log of one run
-    XBulk daemon start [--interval S] [--foreground] | stop | status
+                                   the daemon and every active run (with its
+                                   calculations in the queue, and those that
+                                   ended but the daemon has not read yet); or
+                                   the last N lines of the log of one run
+    XBulk daemon start [--interval S] [--foreground] | stop | status | beat
+                                   beat: one beat in this process (what the
+                                   daemon runs as a child process at every beat)
 
 A run that FAILED or was STOPped is restarted by "XBulk run": its good
 calculations are kept, the failed or cancelled ones are submitted again
@@ -24,7 +28,7 @@ from pathlib import Path
 
 from . import daemon, slurm
 from .config import ConfigError, load_config
-from .log import SEPARATOR, Log
+from .log import NO_POINT, SEPARATOR, Log
 
 
 def cmd_run(args, run=subprocess.run):
@@ -52,17 +56,58 @@ def cmd_stop(args, run=subprocess.run):
     return 0
 
 
+def waiting(log, prefix):
+    """The calculations of a run whose last event is SUBMIT or RUNNING:
+    [(phase, name, job, task)], in the order of the log. Used by cmd_status."""
+    last = {}
+    for p, phase, point, event in log.entries:
+        if p == prefix and phase != NO_POINT:
+            last[(phase, point)] = event
+    out = []
+    for (phase, point), event in last.items():
+        if event.startswith("SUBMIT ") or event == "RUNNING":
+            _, job, task = log.last_submit(prefix, phase, point)
+            out.append((phase, point, job, task))
+    return out
+
+
 def cmd_status(args, run=subprocess.run):
-    """XBulk status: the daemon and the active runs, or one run's log."""
+    """XBulk status: the daemon and the active runs, or one run's log.
+
+    The log says only what the daemon has seen, so its last event may be
+    "RUNNING" long after the job ended (a dead daemon: XSurf's Si_001, 2026-12-16).
+    So, for each active run: a warning if the daemon is not running, and the
+    calculations whose last event is SUBMIT / RUNNING split by squeue (one
+    call; skipped if it fails) into "in the queue" and "ended, not read yet
+    by the daemon" (named)."""
     log = Log()
     if args.file is None:
         print(daemon.status_line())
+        alive = daemon.is_alive()
         runs = log.active_runs()
         if not runs:
             print("no active run")
+            return 0
+        try:
+            states = slurm.queue(run=run)
+        except slurm.SlurmError as error:
+            states = None
+            print(f"(squeue failed: {error})")
         for prefix, yaml in runs.items():
             last = next((e for e in reversed(log.entries) if e[0] == prefix), None)
             print(f"{prefix}: {yaml}\n    last: {last[1]} {last[2]} {last[3]}")
+            if not alive:
+                print("    NOT advancing: the daemon is not running")
+            if states is None:
+                continue
+            calcs = waiting(log, prefix)
+            ended = [(phase, name) for phase, name, job, task in calcs
+                     if slurm.task_state(states, job, task) is None]
+            if calcs:
+                print(f"    in the queue: {len(calcs) - len(ended)}; "
+                      f"ended, not read yet by the daemon: {len(ended)}")
+            for phase, name in ended:
+                print(f"      {phase}/{name}")
         return 0
     config = load_config(args.file)
     lines = [line for line in log.path.read_text().splitlines()
@@ -72,9 +117,13 @@ def cmd_status(args, run=subprocess.run):
 
 
 def cmd_daemon(args, run=subprocess.run):
-    """XBulk daemon start | stop | status."""
+    """XBulk daemon start | stop | status | beat."""
     if args.action == "status":
         print(daemon.status_line())
+    elif args.action == "beat":
+        # one beat, here: the child process of the daemon (daemon.child_beat);
+        # an exception gives a traceback and exit code 1, which the daemon notes
+        daemon.beat(run=run)
     elif args.action == "stop":
         print("daemon: asked to stop" if daemon.stop() else "daemon: not running")
     elif args.foreground:
@@ -83,7 +132,7 @@ def cmd_daemon(args, run=subprocess.run):
         if daemon.is_alive(args.interval) and not daemon.is_self():
             print(daemon.status_line())
             return 1
-        daemon.serve(args.interval, run=run)
+        daemon.serve(args.interval)
     else:
         print("daemon started" if daemon.start(args.interval) else daemon.status_line())
     return 0
@@ -105,7 +154,7 @@ def parser():
     p.add_argument("-n", type=int, default=20, help="lines of the log (default 20)")
     p.set_defaults(func=cmd_status)
     p = sub.add_parser("daemon", help="the background process that moves the runs")
-    p.add_argument("action", choices=("start", "stop", "status"))
+    p.add_argument("action", choices=("start", "stop", "status", "beat"))
     p.add_argument("--interval", type=int, default=daemon.DEFAULT_INTERVAL,
                    help=f"seconds between two beats (default {daemon.DEFAULT_INTERVAL})")
     p.add_argument("--foreground", action="store_true",

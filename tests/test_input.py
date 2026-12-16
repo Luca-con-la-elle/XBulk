@@ -150,6 +150,7 @@ ONLY = [
     ("CONTROL", "etot_conv_thr    = 0.0001", ("relax", "vc-relax", "vc-relax-shape")),
     ("CONTROL", "forc_conv_thr    = 0.001", ("relax", "vc-relax", "vc-relax-shape")),
     ("IONS", "ion_dynamics     = 'bfgs'", ("relax", "vc-relax", "vc-relax-shape")),
+    ("IONS", "upscale          = 1", ("relax", "vc-relax", "vc-relax-shape")),
     ("CELL", "cell_dynamics    = 'bfgs'", ("vc-relax", "vc-relax-shape")),
     ("CELL", "press_conv_thr   = 0.5", ("vc-relax", "vc-relax-shape")),
 ]

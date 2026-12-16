@@ -195,6 +195,16 @@ process of yours on the login node: every 2 minutes it looks at every active run
 the calculations of the current step (still in the queue? finished well?), and submits
 the next ones. It never runs pw.x itself.
 
+Each beat runs in a **child process** (`XBulk daemon beat`): the login nodes of leonardo kill
+any process after 600 s of CPU time (`ulimit -t`), and a daemon that did the beats itself
+(~3 s each) was killed after ~7 hours without a word (2026-12-16). The daemon now only sleeps;
+a beat that fails or is killed is a note in the log (`beat failed (killed by SIGKILL)`, ...).
+A daemon that dies anyway (reboot) shows as `daemon: DEAD (..., last beat ...)` in
+`XBulk status`, and the next one writes in the log that the previous one ended without
+stopping. `XBulk status` also warns `NOT advancing` for every run when the daemon is not
+running, and lists the calculations that ended but the daemon has not read yet (the last
+event of the log, `RUNNING`, is only what the daemon has seen).
+
 After an update of XBulk (`git pull`) you do not need to restart the daemon: between two
 beats it sees that its files are newer than when it started, writes `code changed: daemon
 restarting` in the log and starts again with the new code (same pid).
@@ -207,7 +217,9 @@ XBulk daemon stop
 
 The daemon keeps no memory of its own: everything is in the files of the calculations and
 in the log. If it stops (logout, reboot of the login node), start it again and it goes on
-where it was. To restart it automatically, add to `crontab -e`:
+where it was. On leonardo `crontab` and `scrontab` are disabled (2026-12-16): after a reboot of
+the login node `XBulk status` says DEAD, start it again by hand. On a cluster that allows cron,
+to restart it automatically, add to `crontab -e`:
 
 ```
 */10 * * * * bash -lc "$HOME/.local/bin/XBulk daemon start"
@@ -225,6 +237,12 @@ submitted again. A calculation is submitted at most 1 + `max_extra` times in all
 restarts after `max_seconds` do not count). A calculation that FAILED after `max_restarts`
 restarts goes on from where it is at the next `XBulk run` (give more `--time` or a larger
 `max_restarts`).
+
+The FAILED line says why (2026-12-16): for an scf, which one, its best and last
+accuracy against the `conv_thr` in force (and whether the relax had lowered it: `upscale`),
+stagnating or still improving; for a relax, what stopped the bfgs (nstep, pw.x gave up, the
+scf, max_seconds) and its last energy and gradient errors; without JOB DONE or without
+output, the line of `slurm-<job>_<task>.out` that says why (time limit, memory, crash).
 
 ## 5. What you get
 

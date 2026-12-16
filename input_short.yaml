@@ -75,6 +75,7 @@ qe:                                # O  any pw.x setting, by namelist, as it is 
     mixing_beta: 0.33
   ions:
     ion_dynamics: bfgs
+    upscale: 1
   cell:
     cell_dynamics: bfgs
 

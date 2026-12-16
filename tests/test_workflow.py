@@ -231,6 +231,23 @@ def test_sweep_that_never_converges(make_config, cluster):
     assert len(phases(config)["1_ecut"]) == 6          # 4 + 2 added
 
 
+def test_lost_task_says_what_slurm_said(make_config, cluster):
+    """A task that left no .pwo: the FAILED line names SLURM's output and the
+    line of it that says why (slurm.task_report; 2026-12-16)."""
+    config = make_config()
+
+    def lost(folder):
+        if not folder.name.startswith("Au_ecut_60"):
+            return "ok"
+        job_task = next(k for k, f in cluster.tasks.items() if f == folder)
+        (folder.parent / f"slurm-{job_task}.out").write_text(
+            "Loading quantum-espresso\nslurmstepd: error: Detected 1 oom_kill event\n")
+        return "lost"
+    status, why, _ = run_to_end(config, cluster, Model(offset=converging), kind=lost)
+    assert status == "failed" and "no output (see 1_ecut/slurm-" in why
+    assert why.endswith("; slurm: slurmstepd: error: Detected 1 oom_kill event")
+
+
 @pytest.mark.parametrize("kind, reason", [("error", "pw.x error"), ("lost", "no output")])
 def test_failed_calculation_stops_the_run_and_restart_resubmits(make_config, cluster, kind,
                                                                 reason):

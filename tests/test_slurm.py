@@ -124,3 +124,18 @@ def test_cancel():
     cancel(["100", 101], run=run)
     cancel([], run=run)                                        # nothing to cancel: no call
     assert run.commands == [["scancel", "100", "101"]]
+
+
+def test_task_report(tmp_path):
+    """The line of slurm-<job>_<task>.out that says why a task ended badly;
+    module loads and pw.x's floating-point warnings are not reasons."""
+    from XBulk.slurm import task_report
+    assert task_report(tmp_path, "7", 0) is None                       # no file
+    out = tmp_path / "slurm-7_0.out"
+    out.write_text("Loading quantum-espresso/7.4.1\nWarning: ieee_inexact is signaling\n"
+                   "FORTRAN STOP\n")
+    assert task_report(tmp_path, "7", 0) is None
+    out.write_text("Loading quantum-espresso/7.4.1\n"
+                   "slurmstepd: error: *** JOB 7 ON lrdn0053 CANCELLED AT 2026-12-16T10:15:43 "
+                   "DUE TO TIME LIMIT ***\n")
+    assert task_report(tmp_path, "7", 0).startswith("slurmstepd: error: *** JOB 7 ON lrdn0053")

@@ -42,6 +42,18 @@ responsibility of the input to the user.
   Between two beats, if a `.py` of the package is newer than at its start, it writes a note and
   replaces itself with `os.execv` (same pid, `daemon.pid` kept; `daemon.is_self` lets the new
   process start in the foreground).
+- **Each beat in a child process** (2026-12-16, `daemon.child_beat`, `XBulk daemon beat`): the
+  login nodes of leonardo have `ulimit -t 600` (soft = hard, SIGKILL, CPU time survives
+  `os.execv`); XSurf's daemon, beating itself at ~3 s of CPU, was killed after ~7 h and its Si_001
+  looked RUNNING for hours. The child starts from 0 CPU; the daemon only sleeps. A failed or
+  killed child, or one longer than `BEAT_TIMEOUT`, is a note in the log. A daemon that dies
+  leaves `daemon.pid`: `status_line` says DEAD, the next daemon notes it (`previous_death`);
+  `XBulk status` warns NOT advancing and lists calculations ended but not read yet (squeue).
+- **FAILED says why** (2026-12-16, user: for every failure): `parser.scf_diagnosis` (which scf,
+  best / last accuracy, conv_thr in force and whether the relax lowered it, stagnating or
+  improving), `parser.relax_diagnosis` (nstep, pw.x gave up, the scf, max_seconds; last energy
+  and gradient errors), `slurm.task_report` (the reason in slurm-<job>_<task>.out when there is
+  no JOB DONE or no output).
 - **SLURM states from squeue only** (never sacct, the user's choice of 2026-12-11): a task not
   listed has ended; a failing squeue is an error, never an empty queue.
 - **pw.x defaults** are written in the template (`qe`, `thresholds`) and are the same as
@@ -201,7 +213,10 @@ E_coh = (E_bulk − Σᵢ nᵢ E_atom,i)/N, eV/atom, negative for a bound crysta
   (`config.Config.atom_electrons`; conv_thr goes into thresholds.scf, the other keys into
   qe.electrons, `workflow.Replay.calc_config`), and `electron_maxstep` = 500 for every
   calculation (`qe_input.DEFAULTS`; Ni noncollinear crosses 1e-6 at iteration 205-266; a cap,
-  not a cost). **The user's principle**: the physics is the same for every element; a missing
+  not a cost). `upscale` = 1 for every relax and vc-relax (user, 2026-12-16, as XSurf): pw.x keeps
+  the user's conv_thr all along instead of lowering it near the minimum to conv_thr / 100 (only
+  conv_thr changes; etot_conv_thr and forc_conv_thr never do), which put XSurf's noncollinear
+  slabs below their scf noise floor. **The user's principle**: the physics is the same for every element; a missing
   convergence is fixed only by the algorithm (mixing, diagonalization) in that section.
   Ni noncollinear: different algorithms end in distinct integer solutions up to 0.87 meV
   apart (near-degenerate d spinors with spin-orbit), below the tolerance of 1 meV/atom.

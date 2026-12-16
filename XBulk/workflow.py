@@ -365,6 +365,11 @@ class Replay:
             else:
                 why = "; ".join(output.problems) if output else \
                     f"no output (see {phase}/slurm-{submit[1]}_{submit[2]}.out)"
+                if output is None or not output.finished:
+                    # what SLURM said about the task (time limit, memory, crash)
+                    said = slurm.task_report(self.folder / phase, submit[1], submit[2])
+                    if said:
+                        why += f"; slurm: {said}"
                 if not (last or "").startswith("FAILED"):
                     self.log.write(self.config, phase, name, f"FAILED {why}")
                 raise Failed(f"{phase}/{name}: {why}")

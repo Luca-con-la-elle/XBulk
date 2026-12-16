@@ -161,6 +161,28 @@ def task_state(states, job_id, task):
     return states.get(f"{job_id}_{task}")
 
 
+# Lines of SLURM's own output of a task (slurm-<job>_<task>.out) that say why a
+# task ended badly: SLURM's messages (time limit, cancel, memory, node), the
+# MPI launcher's, and the signals of a crash. The module loads and pw.x's
+# floating-point warnings ("Warning: ieee_inexact is signaling") never match.
+TROUBLE = re.compile(r"CANCELLED|TIME LIMIT|oom[-_ ]kill|out of memory|NODE[ _]FAIL|PREEMPT"
+                     r"|slurmstepd: error|srun: error|exited on signal|Segmentation fault"
+                     r"|SIGSEGV|Bus error|Killed|core dumped|error", re.I)
+
+
+def task_report(folder, job, task):
+    """The last line of <folder>/slurm-<job>_<task>.out that says why the task
+    ended badly (TROUBLE), shortened to 200 characters, or None (no file, or
+    nothing there). Added to the FAILED line of a calculation without JOB
+    DONE or without output (workflow.Replay.group; 2026-12-16)."""
+    path = Path(folder) / f"slurm-{job}_{task}.out"
+    if not path.exists():
+        return None
+    lines = [line.strip() for line in path.read_text(errors="replace").splitlines()
+             if TROUBLE.search(line)]
+    return lines[-1][:200] if lines else None
+
+
 def cancel(job_ids, run=subprocess.run):
     """scancel the given jobs (all their tasks). Used by "XBulk stop" (cli.cmd_stop)."""
     job_ids = [str(j) for j in job_ids]

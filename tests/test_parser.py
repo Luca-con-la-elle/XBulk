@@ -81,7 +81,38 @@ def test_scf_failure_with_job_done():
     out = read_output(DATA / "CH4_relax_scf_failed.pwo", "relax")
     assert out.finished and not out.scf_converged and not out.relax_converged
     assert not out.ok
-    assert "an scf did not converge" in out.problems
+    # the diagnosis (2026-12-16): the 4th scf, stuck at a floor of 4e-11 while
+    # the relax had lowered conv_thr from 1e-9 to 1e-11 (upscale)
+    assert out.problems[0] == (
+        "an scf did not converge (scf 4, 200 iterations; best accuracy 4.0e-11 Ry, "
+        "last 2.6e-10 Ry; conv_thr 1.0e-11 Ry (lowered by the relax from 1.0e-09: upscale); "
+        "stagnating: no gain in the last 100 iterations)")
+    assert out.problems[1].startswith("the geometry optimization (bfgs) did not converge "
+                                      "(stopped by the scf that did not converge; 2 bfgs steps")
+
+
+@pytest.mark.parametrize("phrase, why", [
+    ("The maximum number of steps has been reached.", "nstep reached"),
+    ("history already reset at previous step: stopping",
+     "pw.x gave up: bfgs history reset twice in a row (trust radius too small)"),
+    ("Maximum CPU time exceeded", "stopped by max_seconds"),
+    ("", "the run ended before")])
+def test_relax_diagnosis(phrase, why):
+    from XBulk.parser import relax_diagnosis
+    text = ("number of bfgs steps    =   7\n     Energy error            =      3.8E-05 Ry\n"
+            "     Gradient error          =      8.6E-04 Ry/Bohr\n" + phrase)
+    assert relax_diagnosis(text) == why + \
+        "; 7 bfgs steps; last energy error 3.8e-05 Ry, gradient error 8.6e-04 Ry/Bohr"
+
+
+def test_scf_diagnosis_still_improving():
+    from XBulk.parser import scf_diagnosis
+    lines = ["     scf convergence threshold =      1.0E-08", "     Self-consistent Calculation"]
+    lines += [f"     estimated scf accuracy    <      {10.0 ** -(i / 4):.1E} Ry" for i in range(20)]
+    lines.append("     convergence NOT achieved after  20 iterations: stopping")
+    assert scf_diagnosis("\n".join(lines)) == (
+        "scf 1, 20 iterations; best accuracy 1.8e-05 Ry, last 1.8e-05 Ry; conv_thr 1.0e-08 Ry; "
+        "still improving")
 
 
 def test_input_error():
@@ -161,7 +192,7 @@ def test_vc_relax_not_converged():
     text = VC_RELAX.format(unit="angstrom", cell="1 0 0\n0 1 0\n0 0 1").replace(
         "bfgs converged", "The maximum number of steps has been reached.")
     out = parse_text(text, "vc-relax")
-    assert not out.ok and "bfgs" in out.problems[0]
+    assert not out.ok and "bfgs" in out.problems[0] and "(nstep reached" in out.problems[0]
 
 
 # ------------------------------------------------- all the old Au calculations

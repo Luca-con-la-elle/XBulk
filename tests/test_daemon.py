@@ -11,7 +11,9 @@ from XBulk import daemon
 from XBulk.log import Log
 from XBulk.structure import build_atoms
 
-from conftest import FakePopen, Model
+import signal
+
+from conftest import FakeChild, FakePopen, Model
 
 
 def start_run(config):
@@ -55,7 +57,8 @@ def test_error_of_one_run_is_written_once(make_config, cluster, tmp_path):
 
 def test_serve_writes_and_removes_the_pid_file(make_config, cluster):
     seen = []
-    daemon.serve(interval=2, run=cluster, sleep=lambda s: seen.append(daemon.read_pid()),
+    daemon.serve(interval=2, beat_once=lambda: daemon.beat(cluster),
+                 sleep=lambda s: seen.append(daemon.read_pid()),
                  max_beats=2)
     assert seen and seen[0][0] == os.getpid() and seen[0][1] == socket.gethostname()
     assert daemon.read_pid() is None                          # removed at the end
@@ -66,7 +69,7 @@ def test_serve_writes_and_removes_the_pid_file(make_config, cluster):
 def test_serve_stops_on_the_stop_file(cluster):
     def sleep(seconds):
         (daemon.home() / "daemon.stop").touch()               # "XBulk daemon stop" from elsewhere
-    daemon.serve(interval=100, run=cluster, sleep=sleep)      # returns: no max_beats needed
+    daemon.serve(interval=100, beat_once=lambda: daemon.beat(cluster), sleep=sleep)      # returns: no max_beats needed
     assert not (daemon.home() / "daemon.stop").exists()
 
 
@@ -109,7 +112,8 @@ def test_serve_restarts_itself_when_the_code_changes(cluster, monkeypatch):
     times = iter([100.0, 100.0, 200.0])          # start, after beat 1, after beat 2
     monkeypatch.setattr(daemon, "code_mtime", lambda: next(times))
     restarted = []
-    daemon.serve(interval=5, run=cluster, sleep=lambda s: None, max_beats=10,
+    daemon.serve(interval=5, beat_once=lambda: daemon.beat(cluster), sleep=lambda s: None,
+                 max_beats=10,
                  restart=restarted.append)
     assert restarted == [5]
     assert daemon.read_pid()[0] == os.getpid()           # kept for the new process
@@ -120,7 +124,8 @@ def test_serve_restarts_itself_when_the_code_changes(cluster, monkeypatch):
 
 def test_no_restart_without_a_change(cluster):
     restarted = []
-    daemon.serve(interval=2, run=cluster, sleep=lambda s: None, max_beats=3,
+    daemon.serve(interval=2, beat_once=lambda: daemon.beat(cluster), sleep=lambda s: None,
+                 max_beats=3,
                  restart=restarted.append)
     assert restarted == [] and daemon.read_pid() is None
 
@@ -140,3 +145,51 @@ def test_restarted_daemon_is_itself():
     assert daemon.is_self() and daemon.is_alive()
     (daemon.home() / "daemon.pid").write_text(f"{os.getpid() + 1} {socket.gethostname()}\n")
     assert not daemon.is_self()
+
+
+# ------------------------------------------------ the beat in a child process
+
+def test_serve_runs_each_beat_in_a_child():
+    """The default beat is a child process "python -m XBulk daemon beat": the
+    CPU-time limit of the login node (600 s on leonardo) counts per process."""
+    daemon.serve(interval=2, sleep=lambda s: None, max_beats=3)
+    assert daemon.run_child.calls == [[sys.executable, "-m", "XBulk", "daemon", "beat"]] * 3
+
+
+@pytest.mark.parametrize("child, note", [
+    (FakeChild(code=-signal.SIGKILL), "beat failed (killed by SIGKILL)"),
+    (FakeChild(code=1, stderr="Traceback\nKeyError: 'x'\n"), "beat failed (exit code 1): KeyError: 'x'"),
+    (FakeChild(timeout=True), f"beat killed: longer than {daemon.BEAT_TIMEOUT} s")])
+def test_a_failed_child_is_a_note(monkeypatch, child, note):
+    monkeypatch.setattr(daemon, "run_child", child)
+    daemon.serve(interval=2, sleep=lambda s: None, max_beats=2)
+    notes = [e[3] for e in Log().entries]
+    assert notes.count(note) == 2 and notes[-1] == "daemon stopped"   # the daemon goes on
+
+
+def test_a_good_child_writes_nothing():
+    assert daemon.child_beat() == 0
+    assert Log().entries == []
+
+
+def test_a_dead_daemon_is_noted_and_shown(monkeypatch):
+    """A daemon killed without "daemon stop" leaves daemon.pid: status_line
+    says DEAD, and the next daemon writes it in the log before starting."""
+    daemon.home().mkdir(parents=True, exist_ok=True)
+    path = daemon.home() / "daemon.pid"
+    path.write_text(f"999999999 {socket.gethostname()}\n")   # no such process
+    os.utime(path, (path.stat().st_mtime - 7200,) * 2)
+    assert daemon.status_line().startswith("daemon: DEAD (pid 999999999")
+    assert "2.0 h ago" in daemon.status_line()
+    daemon.serve(interval=2, sleep=lambda s: None, max_beats=1)
+    notes = [e[3] for e in Log().entries]
+    assert notes[0].startswith("the previous daemon (pid 999999999 on")
+    assert "ended without stopping" in notes[0] and notes[1].startswith("daemon started")
+    assert daemon.status_line() == "daemon: not running (XBulk daemon start)"
+
+
+def test_a_restarted_daemon_is_not_a_death():
+    """os.execv keeps the pid: the pid file of this very process is no death."""
+    daemon.home().mkdir(parents=True, exist_ok=True)
+    (daemon.home() / "daemon.pid").write_text(f"{os.getpid()} {socket.gethostname()}\n")
+    assert daemon.previous_death() is None

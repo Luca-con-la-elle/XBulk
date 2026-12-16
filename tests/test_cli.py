@@ -53,7 +53,13 @@ def test_status(make_config, cluster, capsys):
     daemon.beat(run=cluster)
     capsys.readouterr()
     main(["status"], run=cluster)
-    assert "Au: " in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "Au: " in out and "NOT advancing: the daemon is not running" in out
+    assert "in the queue: 4; ended, not read yet by the daemon: 0" in out
+    cluster.queue.clear()                                     # the jobs ended, no beat since
+    main(["status"], run=cluster)
+    out = capsys.readouterr().out
+    assert "in the queue: 0; ended, not read yet by the daemon: 4" in out
     main(["status", str(config.source), "-n", "2"], run=cluster)
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 2 and all(" | Au | " in line for line in lines)
@@ -67,3 +73,11 @@ def test_daemon_commands(capsys):
     assert FakePopen.calls[-1][-2:] == ["--interval", "30"]
     assert main(["daemon", "stop"]) == 0
     assert "not running" in capsys.readouterr().out
+
+
+def test_daemon_beat_is_one_beat(make_config, cluster):
+    """"XBulk daemon beat": what the daemon runs in its child process."""
+    config = make_config()
+    main(["run", str(config.source)], run=cluster)
+    assert main(["daemon", "beat"], run=cluster) == 0
+    assert len(cluster.submitted) == 1                        # the cutoff sweep

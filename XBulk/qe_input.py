@@ -63,7 +63,12 @@ DEFAULTS = {
     "system": {"occupations": "smearing", "smearing": "gauss", "degauss": 0.02},
     "electrons": {"diagonalization": "david", "electron_maxstep": 500,
                   "mixing_mode": "local-TF", "mixing_beta": 0.33},
-    "ions": {"ion_dynamics": "bfgs"},
+    # upscale 1 (user, 2026-12-16): pw.x keeps the user's conv_thr for the
+    # whole relax. Its default (100) lowers conv_thr near the minimum down to
+    # conv_thr / 100, below the noise floor of noncollinear slabs with a
+    # vanished moment (prove_XSurf/Au_111_smoke_v2: 1e-8 -> 1e-10, stuck at
+    # ~1e-9 for 500 iterations): the precision is the user's choice.
+    "ions": {"ion_dynamics": "bfgs", "upscale": 1},
     "cell": {"cell_dynamics": "bfgs"},
 }
 

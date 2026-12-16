@@ -5,7 +5,10 @@ What is read (all units converted to XBulk's: eV, Angstrom, kbar):
 - the final pressure (last "P="), volume, number of atoms, k-points, symmetries;
 - for relax and vc-relax: whether BFGS converged, and the final geometry
   (the block between "Begin final coordinates" and "End final coordinates");
-- the health of the run: JOB DONE, scf convergence, time limit, pw.x errors.
+- the health of the run: JOB DONE, scf convergence, time limit, pw.x errors;
+  for a failure, WHY (scf_diagnosis, relax_diagnosis, 2026-12-16): which scf,
+  its best accuracy against the conv_thr in force (lowered by the relax?),
+  what stopped the bfgs and where it stood; they go into the FAILED line.
 
 Why the LAST energy: in a vc-relax pw.x runs one more scf at the end, with the
 plane-wave basis rebuilt for the final cell (see PLAN.md, section 2). That one
@@ -73,6 +76,25 @@ ATOM_LINE = re.compile(rf"^\s*([A-Za-z]\w*)\s+({NUMBER})\s+({NUMBER})\s+({NUMBER
 # Error block of pw.x: "Error in routine read_cards (31):" + one line of message
 ERROR = re.compile(r"Error in routine\s+(\S+)\s*\(\s*-?\d+\s*\):\s*\n\s*(.+)")
 
+# For the diagnosis of a failure (scf_diagnosis, relax_diagnosis; 2026-12-16):
+# "convergence NOT achieved after 500 iterations: stopping"
+NOT_CONVERGED = re.compile(r"convergence NOT achieved after\s+(\d+)\s+iterations")
+# "estimated scf accuracy    <       0.00000006 Ry" (or "< 8.6E-09 Ry")
+ACCURACY = re.compile(rf"estimated scf accuracy\s*<\s*({NUMBER})\s*Ry")
+# the conv_thr of the input: "scf convergence threshold =      1.0E-08"
+START_THRESHOLD = re.compile(rf"scf convergence threshold\s*=\s*({NUMBER})")
+# a relax lowers it near the minimum, down to conv_thr / upscale (&IONS, default 100):
+# "new conv_thr            =            1.0E-10 Ry"
+NEW_THRESHOLD = re.compile(rf"new conv_thr\s*=\s*({NUMBER})\s*Ry")
+SCF_START = "Self-consistent Calculation"
+# where the bfgs stands: "Energy error = 3.8E-05 Ry", "Gradient error = 8.6E-04 Ry/Bohr"
+ENERGY_ERROR = re.compile(rf"Energy error\s*=\s*({NUMBER})\s*Ry")
+GRADIENT_ERROR = re.compile(rf"Gradient error\s*=\s*({NUMBER})\s*Ry/Bohr")
+BFGS_STEPS = re.compile(r"number of bfgs steps\s*=\s*(\d+)")
+# why pw.x ends a bfgs that did not converge
+NSTEP_REACHED = "maximum number of steps has been reached"
+BFGS_GAVE_UP = ("history already reset at previous step", "bfgs failed")
+
 SCF_FAILED = "convergence NOT achieved"
 BFGS_CONVERGED = "bfgs converged"
 TIME_LIMIT = "Maximum CPU time exceeded"           # printed when max_seconds is reached
@@ -112,6 +134,8 @@ class PwOutput:
                                    # (nspin = 1, or noncollinear with every
                                    # starting_magnetization 0). For workflow.Result and
                                    # output.magnetization_lines (the rule of PLAN.md)
+    scf_detail: str | None = None  # why the failed scf failed (scf_diagnosis), or None
+    relax_detail: str | None = None  # why the bfgs did not converge (relax_diagnosis), or None
 
     @property
     def energy(self):
@@ -141,9 +165,11 @@ class PwOutput:
         if not self.finished:
             found.append("no JOB DONE: the run crashed, was killed, or is still running")
         if not self.scf_converged:
-            found.append("an scf did not converge")
+            found.append("an scf did not converge"
+                         + (f" ({self.scf_detail})" if self.scf_detail else ""))
         if self.calculation != "scf" and not self.relax_converged:
-            found.append("the geometry optimization (bfgs) did not converge")
+            found.append("the geometry optimization (bfgs) did not converge"
+                         + (f" ({self.relax_detail})" if self.relax_detail else ""))
         if self.energy is None:
             found.append("no final total energy")
         # XBulk always writes tstress = .true.: the pressure is part of the
@@ -221,6 +247,71 @@ def _final_positions(block, cell, alat):
     return tuple((label, tuple(x)) for label, x in zip(labels, coords.tolist()))
 
 
+def scf_diagnosis(text):
+    """Why the last scf that did not converge failed, in one line, or None if
+    every scf converged (2026-12-16: "an scf did not converge" alone did not
+    say that the relax had lowered conv_thr below the noise floor of the
+    noncollinear slabs, prove_XSurf/Au_111_smoke_v2):
+      which scf (the k-th of a relax: the energies printed before it + 1),
+      the iterations, the best and the last estimated accuracy of THAT scf,
+      the conv_thr in force (the last "new conv_thr" before it, else the
+      input's) and whether the relax had lowered it (upscale), and whether it
+      was stagnating (the second half of the iterations no 10x better than the
+      first: a floor) or still improving (more iterations, a better mixing).
+    Used by parse_text (PwOutput.scf_detail, in PwOutput.problems)."""
+    failures = list(NOT_CONVERGED.finditer(text))
+    if not failures:
+        return None
+    failure = failures[-1]
+    end = failure.start()
+    begin = max(text.rfind(SCF_START, 0, end), 0)
+    accuracies = [float(a.replace("D", "E")) for a in ACCURACY.findall(text, begin, end)]
+    start = _last(START_THRESHOLD, text[:end])
+    lowered = _last(NEW_THRESHOLD, text[:end])
+    threshold = lowered if lowered is not None else start
+    which = len(ENERGY.findall(text, 0, end)) + 1
+    parts = [f"scf {which}, {failure[1]} iterations"]
+    if accuracies:
+        parts.append(f"best accuracy {min(accuracies):.1e} Ry, last {accuracies[-1]:.1e} Ry")
+    if threshold is not None:
+        note = f"conv_thr {threshold:.1e} Ry"
+        if start is not None and threshold < start * 0.999:
+            note += f" (lowered by the relax from {start:.1e}: upscale)"
+        parts.append(note)
+    if len(accuracies) >= 4:
+        half = len(accuracies) // 2
+        if min(accuracies[half:]) >= 0.1 * min(accuracies[:half]):
+            parts.append(f"stagnating: no gain in the last {len(accuracies) - half} iterations")
+        else:
+            parts.append("still improving")
+    return "; ".join(parts)
+
+
+def relax_diagnosis(text):
+    """Why a relax did not converge, in one line: what stopped it (nstep
+    reached, pw.x gave up on the bfgs, the failed scf, max_seconds, the run
+    ended), the bfgs steps made, and the last energy and gradient errors.
+    Used by parse_text (PwOutput.relax_detail, for relaxes only)."""
+    if NSTEP_REACHED in text:
+        why = "nstep reached"
+    elif any(phrase in text for phrase in BFGS_GAVE_UP):
+        why = "pw.x gave up: bfgs history reset twice in a row (trust radius too small)"
+    elif SCF_FAILED in text:
+        why = "stopped by the scf that did not converge"
+    elif TIME_LIMIT in text:
+        why = "stopped by max_seconds"
+    else:
+        why = "the run ended before"
+    parts = [why]
+    steps = _last(BFGS_STEPS, text, int)
+    if steps is not None:
+        parts.append(f"{steps} bfgs steps")
+    energy, gradient = _last(ENERGY_ERROR, text), _last(GRADIENT_ERROR, text)
+    if energy is not None and gradient is not None:
+        parts.append(f"last energy error {energy:.1e} Ry, gradient error {gradient:.1e} Ry/Bohr")
+    return "; ".join(parts)
+
+
 # ------------------------------------------------------------- main functions
 
 def parse_text(text, calculation="scf"):
@@ -268,6 +359,9 @@ def parse_text(text, calculation="scf"):
         positions=positions,
         magnetization=magnetization,
         abs_magnetization=_last(ABS_MAGNETIZATION, text),
+        scf_detail=scf_diagnosis(text),
+        relax_detail=None if calculation == "scf" or BFGS_CONVERGED in text
+        else relax_diagnosis(text),
     )
 
 
