@@ -54,6 +54,10 @@ responsibility of the input to the user.
   improving), `parser.relax_diagnosis` (nstep, pw.x gave up, the scf, max_seconds; last energy
   and gradient errors), `slurm.task_report` (the reason in slurm-<job>_<task>.out when there is
   no JOB DONE or no output).
+- **One BLAS thread for XBulk itself** (2026-12-16, `XBulk/__init__.py`): OpenBLAS reserves a
+  buffer per core at the import of numpy, which failed on the login node of a CPU cluster with a
+  memory limit; the variables set by XBulk are removed from sbatch's environment
+  (`slurm.job_environment`): the threads of pw.x are the job script's.
 - **SLURM states from squeue only** (never sacct, the user's choice of 2026-12-11): a task not
   listed has ended; a failing squeue is an error, never an empty queue.
 - **pw.x defaults** are written in the template (`qe`, `thresholds`) and are the same as

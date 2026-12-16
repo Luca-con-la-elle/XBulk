@@ -21,3 +21,30 @@ How the modules work together (PLAN.md; README.md for the user).
     output.py       the results file <run folder>/<prefix>_results.txt
     cli.py          the XBulk command (run, stop, status, daemon)
 """
+
+# One thread for the BLAS libraries (OpenBLAS, MKL, OpenMP), set before numpy
+# is imported by any module of the package. Why (2026-12-16, a CPU cluster with
+# a memory limit on its login nodes): at the first import of numpy, OpenBLAS
+# reserves a buffer per thread, one thread per core; there the reservation
+# failed and every command stopped at once ("OpenBLAS error: Memory allocation
+# still failed after 10 retries"). The package only does tiny linear algebra
+# (fits, cells), where threads gain nothing; pw.x runs in jobs, with its own
+# environment. setdefault: a value already set by the user is kept.
+# The variables set here, and only those, are removed again from the environment
+# of sbatch (slurm.job_environment): with --export=ALL they would reach the jobs
+# and change pw.x's threads silently. Which ones were set is written in
+# XBULK_SET_THREADS, because the processes started by this one (the daemon's beats,
+# daemon.child_beat; the daemon after os.execv) inherit the variables and would
+# otherwise take them for the user's.
+import os as _os
+
+THREAD_MARK = "XBULK_SET_THREADS"
+if THREAD_MARK in _os.environ:
+    THREAD_VARIABLES_SET = tuple(n for n in _os.environ[THREAD_MARK].split(",") if n)
+else:
+    THREAD_VARIABLES_SET = tuple(_name for _name in
+                                 ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS")
+                                 if _name not in _os.environ)
+    _os.environ[THREAD_MARK] = ",".join(THREAD_VARIABLES_SET)
+for _name in THREAD_VARIABLES_SET:
+    _os.environ[_name] = "1"

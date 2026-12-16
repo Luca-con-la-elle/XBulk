@@ -55,6 +55,7 @@ user guide in README.md.
   `ATOM_BOX_RATIOS`; vdw_prove: Ni atom with vdW-DF never converged in the fcc box) and the version of
   XBulk in the results file (`output.code_version`). Awaiting the user's commit.
 - 2026-12-16 (night): the empty `&FCP` and `&RISM` that ASE writes are removed from every pw.x input (`qe_input._drop_unused_namelists`; unknown to pw.x before 7.1, never used; the same in XBulk and XSurf). Awaiting the user's commit.
+- 2026-12-16 (night): `XBulk/__init__.py` sets OPENBLAS/MKL/OMP_NUM_THREADS = 1 for the package itself (OpenBLAS could not allocate its per-core buffers on the login node of a CPU cluster: every command stopped); `slurm.job_environment` removes them (and the mark XBULK_SET_THREADS) from sbatch's environment, so the jobs never see them. Awaiting the user's commit.
 - Never run on a real cluster: next is the test cluster (README.md, PLAN.md section 6).
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries
   before stopping the run (today: a failure stops the run; `XBulk run` resubmits, at most

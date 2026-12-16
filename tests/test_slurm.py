@@ -29,6 +29,7 @@ class FakeRun:
 
     def __call__(self, command, **kwargs):
         self.commands.append(command)
+        self.kwargs = kwargs
         return self.answer
 
 
@@ -139,3 +140,35 @@ def test_task_report(tmp_path):
                    "slurmstepd: error: *** JOB 7 ON lrdn0053 CANCELLED AT 2026-12-16T10:15:43 "
                    "DUE TO TIME LIMIT ***\n")
     assert task_report(tmp_path, "7", 0).startswith("slurmstepd: error: *** JOB 7 ON lrdn0053")
+
+
+def test_thread_variables_do_not_reach_the_jobs(tmp_path, monkeypatch):
+    """XBulk/__init__.py sets OPENBLAS_NUM_THREADS etc. to 1 for itself (an
+    OpenBLAS that cannot allocate its buffers on a login node); submit gives
+    sbatch the environment without them, so the jobs never see them; a value
+    the user had set is not ours and goes through."""
+    import XBulk
+    monkeypatch.setattr(XBulk, "THREAD_VARIABLES_SET", ("OPENBLAS_NUM_THREADS",))
+    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "1")
+    monkeypatch.setenv("OMP_NUM_THREADS", "8")
+    run = FakeRun(stdout="123\n")
+    submit(tmp_path / "job.sh", tmp_path, "job", ["a"], run)
+    env = run.kwargs["env"]
+    assert "OPENBLAS_NUM_THREADS" not in env and env["OMP_NUM_THREADS"] == "8"
+    assert XBulk.THREAD_MARK not in env
+
+
+def test_child_process_knows_the_variables_are_ours(tmp_path):
+    """A process started by the package (a beat of the daemon) inherits
+    OPENBLAS_NUM_THREADS = 1: it must still know that the package set it."""
+    import os
+    import subprocess
+    import sys
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS", "XBULK_SET_THREADS")}
+    code = "import XBulk; print(','.join(XBulk.THREAD_VARIABLES_SET))"
+    first = subprocess.run([sys.executable, "-c", code + "; import subprocess, sys; "
+                            "print(subprocess.run([sys.executable, '-c', " + repr(code) + "], "
+                            "capture_output=True, text=True).stdout)"],
+                           env=env, capture_output=True, text=True, check=True).stdout.split()
+    assert first[0] == first[1] == "OPENBLAS_NUM_THREADS,MKL_NUM_THREADS,OMP_NUM_THREADS"

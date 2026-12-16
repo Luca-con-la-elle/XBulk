@@ -52,11 +52,23 @@ class SlurmError(RuntimeError):
     The message contains what SLURM printed."""
 
 
-def _call(command, run):
+def job_environment():
+    """The environment for sbatch: this process's, without the thread variables
+    that XBulk/__init__.py set for the package itself (XBulk.THREAD_VARIABLES_SET;
+    a value the user had set is kept). sbatch --export=ALL passes it to the
+    jobs, whose threads are the job script's business. Used by submit."""
+    from . import THREAD_MARK, THREAD_VARIABLES_SET
+    drop = set(THREAD_VARIABLES_SET) | {THREAD_MARK}
+    return {k: v for k, v in os.environ.items() if k not in drop}
+
+
+def _call(command, run, env=None):
     """Run a SLURM command and return its standard output; SlurmError if it
-    fails or does not answer within TIMEOUT. Used by submit, queue, cancel."""
+    fails or does not answer within TIMEOUT. env: the environment of the
+    command (None: this process's). Used by submit, queue, cancel."""
     try:
-        done = run(command, capture_output=True, text=True, timeout=TIMEOUT)
+        extra = {"env": env} if env is not None else {}
+        done = run(command, capture_output=True, text=True, timeout=TIMEOUT, **extra)
     except FileNotFoundError:
         raise SlurmError(f"{command[0]} not found: is this a SLURM machine?") from None
     except subprocess.TimeoutExpired:
@@ -115,7 +127,8 @@ def submit(script, folder, job_name, names, run=subprocess.run):
     names = list(names)
     output = _call(["sbatch", "--parsable", f"--array=0-{len(names) - 1}",
                     f"--job-name={job_name}", f"--chdir={folder}",
-                    f"--export=ALL,XBULK_NAMES={':'.join(names)}", str(script)], run)
+                    f"--export=ALL,XBULK_NAMES={':'.join(names)}", str(script)], run,
+                   env=job_environment())
     ids = JOB_ID.findall(output)
     if not ids:
         raise SlurmError(f"sbatch gave no job id: {output.strip()!r}")
