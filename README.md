@@ -252,7 +252,8 @@ output, the line of `slurm-<job>_<task>.out` that says why (time limit, memory, 
 
 Only these things besides the folders of the calculations:
 
-- **the results**: `<run_dir>/<prefix>/<prefix>_results.txt` — V₀, E₀, B₀, B₀′ with their
+- **the results**: `<run_dir>/<prefix>/<prefix>_results.txt` — the version of XBulk that wrote it
+  ("written by: XBulk 0.1.0, git slim <commit> (<date>)"); V₀, E₀, B₀, B₀′ with their
   errors; the magnetization of the crystal (a NOTE if it vanished); lattice parameters, primitive vectors and atoms at V₀; the cohesive energy with its
   cutoff and k-point errors, the isolated atoms and their box; the errors compared with your
   tolerances (rms of the energies of the fit; as volume errors dV/V = dP/B₀, the largest
