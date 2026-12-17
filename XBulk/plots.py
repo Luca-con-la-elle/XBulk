@@ -129,13 +129,34 @@ def _label(value):
     return f"{value:g} Ry"
 
 
+def grid_form(grids):
+    """The k-point grids of a sweep as one form in N, the first component:
+    "N×N×N", "N×N×(N-8)" (graphite from 12×12×4). A sweep adds its step to
+    all three components (config.KpointSweep), so each component differs from
+    the first by a constant. None if it does not (the ticks then name every
+    grid). Used by _sweep_x (user, 2026-12-17: N on the axis, the form in its
+    label)."""
+    offsets = {tuple(int(c) - int(g[0]) for c in g) for g in grids}
+    if len(offsets) != 1:
+        return None
+    parts = [("N" if d == 0 else f"(N{d:+d})".replace("-", "−")) for d in offsets.pop()]
+    return "×".join(parts)
+
+
 def _sweep_x(record):
-    """The x of a sweep: the cutoff (Ry), or the grids by their index with
-    their names as tick labels (a grid can differ along the three axes)."""
+    """The x of a sweep: the cutoff (Ry), or N, the first component of the
+    k-point grids, with their form in the axis label (grid_form); grids
+    without one common form get their own names as tick labels."""
     if isinstance(record.values[0], (tuple, list)):
-        x = np.arange(len(record.values))
-        plt.xticks(x, [_label(v) for v in record.values], rotation=45, ha="right")
-        plt.xlabel("k-point grid")
+        form = grid_form(record.values)
+        if form is not None:
+            x = np.array([int(g[0]) for g in record.values])
+            plt.xticks(x)
+            plt.xlabel(f"k-point grid {form}")
+        else:
+            x = np.arange(len(record.values))
+            plt.xticks(x, [_label(v) for v in record.values], rotation=45, ha="right")
+            plt.xlabel("k-point grid")
     else:
         x = np.array(record.values, float)
         plt.xlabel("Energy cutoff (Ry)")

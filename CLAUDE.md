@@ -24,8 +24,11 @@ user guide in README.md.
 - Every new module comes with pytest tests. Tell me when a stage is complete so I can commit.
 
 ## Where we are
-- 2026-12-12: SLIM REWRITE on branch `slim` (5 steps, all written; the user commits each one).
-  Read PLAN.md section 6 for the status and the next steps. The old, big version is on master (f8b4aad).
+- 2026-12-12: SLIM REWRITE (5 steps, all written; the user commits each one), developed on branch
+  `slim`. Read PLAN.md section 6 for the status and the next steps.
+- 2026-12-17: `slim` became `master` (merge -s ours + fast-forward, no force push): work on
+  `master`. The old, big version stays in the history (f8b4aad; tag `old-master`). The clusters'
+  clones move with `git checkout master && git pull`; the remote `slim` can be deleted afterwards.
 - 2026-12-15: cohesive energy (step 6 `6_atoms`, `isolated_atoms` required; the atom in the bulk
   cell at V₀ scaled to `image_distance` Å (since 2026-12-16: orthorhombic box d × 1.05d × 1.10d, `structure.isolated_atom`), Γ, nosym, `tot_magnetization` fixed with nspin = 2,
   expected with noncolin, where pw.x refuses it: prove_XBulk/spin_tests) and pressure as an optional criterion at V₀ only

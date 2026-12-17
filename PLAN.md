@@ -4,8 +4,8 @@ XBulk finds the equilibrium structure of a bulk crystal with Quantum ESPRESSO (`
 SLURM cluster: convergence of cutoff and k-points, optional relaxations, E(V) and
 Birch–Murnaghan fit, recheck of the convergence at the final geometry. User guide: README.md.
 
-This is the **slim** version (rewrite of 2026-12-12, branch `slim`). The previous version
-(master, f8b4aad) had validation databases for pw.x and sbatch, a state file per run,
+This is the **slim** version (rewrite of 2026-12-12, on branch `slim`; since 2026-12-17 it is
+`master`). The previous version (f8b4aad, tag `old-master`, in the history of master) had validation databases for pw.x and sbatch, a state file per run,
 locks, retries, mails, a verification at cutoff + step and k + step, an extension of the
 E(V) towards V₀: all removed, by the user's choice, to keep the tool small and leave the
 responsibility of the input to the user.

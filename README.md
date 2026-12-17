@@ -256,7 +256,7 @@ output, the line of `slurm-<job>_<task>.out` that says why (time limit, memory, 
 These things besides the folders of the calculations:
 
 - **the results**: `<run_dir>/<prefix>/<prefix>_results.txt` — the version of XBulk that wrote it
-  ("written by: XBulk 0.1.0, git slim <commit> (<date>)"); V₀, E₀, B₀, B₀′ with their
+  ("written by: XBulk 0.1.0, git master <commit> (<date>)"); V₀, E₀, B₀, B₀′ with their
   errors; the magnetization of the crystal (a NOTE if it vanished); lattice parameters, primitive vectors and atoms at V₀; the cohesive energy with its
   cutoff and k-point errors, the isolated atoms and their box; the errors compared with your
   tolerances (rms of the energies of the fit; as volume errors dV/V = dP/B₀, the largest
@@ -270,7 +270,8 @@ These things besides the folders of the calculations:
   your job script), from pw.x's own start / end stamps.
 - **the plots**: `<run_dir>/<prefix>/plots/<prefix>_<phase>_<what>.pdf`, one per sweep and
   per quantity, named after what it shows: `dE_vs_ecut`, `dP_vs_ecut`, `dE_vs_k`, `dP_vs_k`
-  (|E − E(last)| and |P − P(last)| against the parameter, as the notebooks; the chosen point larger, in
+  (|E − E(last)| and |P − P(last)| against the parameter, as the notebooks; for the k-points N on
+  the axis and the form of the grids in its label, e.g. N×N×N or N×N×(N−8); the chosen point larger, in
   red, and the band of `energy_meV_atom` behind it; also the sweeps done again after a
   lost recheck, e.g. `5_check_p1`) and `E_vs_V`, `P_vs_V` (the computed points and
   the Birch–Murnaghan fit; E₀, V₀, B₀, B₀′ and the lattice parameters at V₀ in the legend). The

@@ -218,3 +218,11 @@ def test_pressure_band_is_drawn(make_config):
                     (3.0, 1.0, 0.5, 0.2, 0.1), chosen=1, tolerance=1.0, pressure_tolerance=1.65)
     files = plots.write(config, [record])
     assert [f.name for f in files] == ["Au_5_check_p1_dE_vs_ecut.pdf", "Au_5_check_p1_dP_vs_ecut.pdf"]
+
+
+def test_grid_form():
+    """The k-point grids of a sweep as one form in N for the axis label."""
+    assert plots.grid_form([(8, 8, 8), (10, 10, 10)]) == "N×N×N"
+    assert plots.grid_form([(12, 12, 4), (14, 14, 6)]) == "N×N×(N−8)"
+    assert plots.grid_form([(4, 4, 6), (6, 6, 8)]) == "N×N×(N+2)"
+    assert plots.grid_form([(4, 4, 2), (6, 6, 6)]) is None       # no common form
