@@ -122,10 +122,11 @@ MAX_SECONDS_FRACTION = 0.9
 
 
 # Default number of restarts of a calculation stopped by max_seconds, per
-# "XBulk run" (Config.max_restarts, workflow.Replay.group): the user's
-# scripts/true_restart.sh (2026-12-15) and XSurf use 20. With 2-hour jobs that
-# is up to ~40 hours of one calculation before the run stops.
-DEFAULT_MAX_RESTARTS = 20
+# "XBulk run" (Config.max_restarts, workflow.Replay.group). 10 (user,
+# 2026-12-17; was 20, as scripts/true_restart.sh): with 2-hour jobs ~20 hours of
+# one calculation, enough for a costly relax. electron_maxstep and nstep keep
+# pw.x's meaning (per job: the user's choice, 2026-12-17).
+DEFAULT_MAX_RESTARTS = 10
 
 
 class ConfigError(ValueError):
@@ -346,8 +347,12 @@ REQUIRED = ("structure", "pseudo_dir", "pseudos", "dual", "spin", "mode", "conve
             "isolated_atoms", "outdir", "cluster")
 
 
-def load_config(path):
+def load_config(path, check_pseudos=True):
     """Read a YAML file and return a Config.
+
+    check_pseudos=False skips the one check on files outside the YAML (that
+    each pseudopotential exists): "XBulk plot" (cli.cmd_plot) reads only the
+    outputs, so it works on any machine, without the UPF files (user, 2026-12-17).
 
     Checks only that the needed entries are there (REQUIRED, the sweeps, a
     pseudopotential file per element, a known mode and spin) and that the
@@ -378,7 +383,7 @@ def load_config(path):
     pseudos = _given(data["pseudos"])
     _need(pseudos, elements, "pseudos")
     for element in elements:
-        if not (pseudo_dir / pseudos[element]).is_file():
+        if check_pseudos and not (pseudo_dir / pseudos[element]).is_file():
             raise ConfigError(f"pseudos.{element}: file not found: {pseudo_dir / pseudos[element]}")
 
     if data["mode"] not in MODES:

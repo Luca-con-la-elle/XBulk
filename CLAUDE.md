@@ -56,6 +56,12 @@ user guide in README.md.
   XBulk in the results file (`output.code_version`). Awaiting the user's commit.
 - 2026-12-16 (night): the empty `&FCP` and `&RISM` that ASE writes are removed from every pw.x input (`qe_input._drop_unused_namelists`; unknown to pw.x before 7.1, never used; the same in XBulk and XSurf). Awaiting the user's commit.
 - 2026-12-16 (night): `XBulk/__init__.py` sets OPENBLAS/MKL/OMP_NUM_THREADS = 1 for the package itself (OpenBLAS could not allocate its per-core buffers on the login node of a CPU cluster: every command stopped); `slurm.job_environment` removes them (and the mark XBULK_SET_THREADS) from sbatch's environment, so the jobs never see them. Awaiting the user's commit.
+- 2026-12-17: convergence rule = every point from N on within tol of the LAST point (`convergence.converged_index`; was the spread max − min), XBulk and XSurf; pressure band in the plots where the pressure counts (`workflow.Record.pressure_tolerance`).
+- 2026-12-17: plots (`plots.py`, `<run>/plots/<prefix>_<phase>_<what>.pdf (e.g. E_vs_V, sigma_vs_N)`, from `workflow.Record`s of
+  complete groups only; `XBulk plot <yaml | run folder>` (the run folder holds `<prefix>.yaml`, copied by `run`; no UPF check) = read-only replay, `Replay(dry=True)`), the cost in the results
+  file (`output.cost_lines`: elapsed / running / compute per phase from pw.x's stamps), `max_restarts`
+  default 10 (electron_maxstep / nstep keep pw.x's meaning, per job: user). Same in XSurf.
+  Awaiting the user's commit.
 - Never run on a real cluster: next is the test cluster (README.md, PLAN.md section 6).
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries
   before stopping the run (today: a failure stops the run; `XBulk run` resubmits, at most
@@ -66,13 +72,14 @@ user guide in README.md.
   sbatch databases, no state file, no locks, no mails, no retries (until the error-handling phase;
   restarts after max_seconds are not retries: they go on from where pw.x stopped).
 - `cluster:` is the whole job script; XBulk adds 2 lines ($XBULK_NAME) and sbatch options.
-- Only outputs: `<run>/<prefix>_results.txt`, the global log `~/.xbulk/xbulk.log` and the run's
-  own log `<run>/<prefix>.log` (the same lines of that run; only the global one is read back).
+- Only outputs: `<run>/<prefix>_results.txt`, the global log `~/.xbulk/xbulk.log`, the run's
+  own log `<run>/<prefix>.log` (the same lines of that run; only the global one is read back)
+  and, since 2026-12-17 (user), the plots in `<run>/plots/`.
 - SLURM states from `squeue` only (never sacct).
 - UPF files read only for the note on dual in the results file.
 
 ## Conventions
-- Python >= 3.10; numpy, scipy, pyyaml, ase, pytest (pyproject.toml).
+- Python >= 3.10; numpy, scipy, pyyaml, ase, matplotlib, pytest (pyproject.toml).
 - Internal units: Angstrom and eV; ecutwfc, ecutrho, degauss in Ry; kbar; GPa.
 - Cells: `ibrav = 0` + `CELL_PARAMETERS angstrom`; lattices by name or primitive vectors (PLAN.md 3).
 - K-points `[n1, n2, n3]`, no shift; a sweep step adds to all three.
@@ -94,4 +101,5 @@ user guide in README.md.
   `python -m venv .venv && .venv/bin/pip install -e ".[dev]"`.
 - Tests: `pytest` (from the XBulk folder). They never start a real daemon (`conftest.FakePopen`).
 - Runs: `XBulk run file.yaml`, `XBulk status [file.yaml] [-n N]`, `XBulk stop file.yaml`,
+  `XBulk plot file.yaml`,
   `XBulk daemon start|stop|status|beat` (also `python -m XBulk ...`).

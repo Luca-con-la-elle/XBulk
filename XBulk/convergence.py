@@ -2,14 +2,20 @@
 
 A point of a sweep is converged if:
 - at least `min_after` (3) later points have been computed, and
-- that point and ALL later ones agree: (largest - smallest) energy per atom
-  is below energy_tol (meV/atom) and (largest - smallest) pressure is below
-  pressure_tol (kbar, pressure_tolerance; infinite = energy only).
+- that point and ALL later ones are within the tolerance of the most
+  converged one, the last: |E_j - E_last| < energy_tol (meV/atom) and
+  |P_j - P_last| < pressure_tol (kbar, pressure_tolerance; infinite = energy
+  only) for every j from that point on (user, 2026-12-17; until then the
+  spread max - min < tol, stricter by up to a factor 2).
 The chosen value is the FIRST converged point. If there is none, one more
 point is added to the sweep (at most max_extra in total), and the rule is
 applied again when it has been computed.
 
-Why "all later points" and not two neighbours: in the Au data of
+Why the last point: it is the most converged value computed, the best estimate
+of the limit; the difference from it is what the user checks by hand (the
+notebooks of Au_Interface). Why all later points and not only the chosen one:
+a sweep that oscillates (k-points of a metal) may cross the last value by
+chance. Why not two neighbours: in the Au data of
 Au_Interface/step_2 the pressure changes by only 0.05 kbar from k = 16 to
 k = 18, but at k = 18 it is still 0.59 kbar away from k = 32. On those data
 this rule chooses 80 Ry (stopping at 110 Ry) and k = 19 (stopping at k = 22):
@@ -46,9 +52,9 @@ def converged_index(energies, pressures, energy_tol, pressure_tol, min_after=3):
         raise ValueError("every point needs an energy and a pressure")
     # range(n - min_after): only points with at least min_after points after them
     for i in range(len(energies) - min_after):
-        # energies[i:] is the point and all later ones; the spread is max - min
-        if (max(energies[i:]) - min(energies[i:]) < energy_tol
-                and max(pressures[i:]) - min(pressures[i:]) < pressure_tol):
+        # the point and every later one within the tolerance of the last
+        if (all(abs(e - energies[-1]) < energy_tol for e in energies[i:])
+                and all(abs(p - pressures[-1]) < pressure_tol for p in pressures[i:])):
             return i
     return None
 

@@ -13,6 +13,13 @@ OLD = Path(__file__).resolve().parents[2] / "Au_Interface"
 
 # --------------------------------------------------------------- converged_index
 
+def test_distance_from_the_last_point():
+    """The rule (user, 2026-12-17): every point from i on within the tolerance
+    of the LAST one, not a spread below it: here the points 0.9 and -0.9 are
+    both within 1 of the last (0), though 1.8 apart."""
+    assert converged_index([0.9, -0.9, 0.0, 0.0, 0.0], [0.0] * 5, 1.0, 0.5) == 0
+
+
 def test_first_point_that_agrees_with_all_later_ones():
     # energies (meV/atom) settle from point 2; pressures from point 2 too
     energies = [10.0, 3.0, 0.4, 0.1, 0.0, 0.2]
@@ -104,10 +111,11 @@ def test_au_cutoff_sweep():
 
 @pytest.mark.skipif(not OLD.is_dir(), reason="old calculations not available")
 def test_au_kpoint_sweep():
-    """PLAN.md, section 2: k = 19, stopping at k = 22 (sweep 10, 11, ... from 4 points)."""
+    """PLAN.md, section 2: k = 16, stopping at k = 20 (sweep 10, 11, ... from 4 points).
+    With the spread rule (until 2026-12-17) it was k = 19, stopping at 22."""
     points = au_points("step_2", [(n, f"Au_bulk_fcc_conv_ecut_alat_k_{n}")
                                   for n in range(10, 33)])
-    assert simulate(points, start=4) == (19, 22)
+    assert simulate(points, start=4) == (16, 20)
 
 
 # ------------------------------------------------- tolerance in P, energy only
@@ -136,12 +144,15 @@ def test_energy_only_on_real_graphite():
     assert max(GRAPHITE_P) - min(GRAPHITE_P) == pytest.approx(0.11)
 
 
-def test_small_b0_makes_the_pressure_impossible_on_real_graphite():
+def test_small_b0_makes_the_pressure_noise_decide_on_real_graphite():
     """The same points with the tolerance of the run: B0 = 1.97 GPa (fit of its
     4_eos_p1) and 0.1 % give 0.0197 kbar, the size of the noise of the pressure
     (pw.x prints it with 2 decimals; 0.01-0.08 kbar from one cutoff to the
-    next): no point converges, the failure of graphite_novdw_v2 (why
-    volume_percent is optional, decision of 2026-12-15)."""
+    next). With the spread rule no point converged (the failure of
+    graphite_novdw_v2, why volume_percent is optional, decision of
+    2026-12-15); with the distance from the last point (2026-12-17) the noise
+    decides: 220 Ry, the 14th of 17 points, only because its last points
+    happen to be within 0.01 kbar of each other."""
     tolerance = pressure_tolerance(1.97, 0.1)
     assert tolerance == pytest.approx(0.0197)
-    assert converged_index(GRAPHITE_E, GRAPHITE_P, 1.0, tolerance) is None
+    assert converged_index(GRAPHITE_E, GRAPHITE_P, 1.0, tolerance) == 13

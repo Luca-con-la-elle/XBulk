@@ -32,9 +32,10 @@ def converging(ecut, kpoints, volume):
 
 
 def phases(config):
-    """{phase folder: [calculation names]} of what is on disk."""
+    """{phase folder: [calculation names]} of what is on disk (not the plots/ folder,
+    plots.folder, which holds no calculation)."""
     return {p.name: sorted(c.name for c in p.iterdir() if c.is_dir())
-            for p in sorted(config.run_folder.iterdir()) if p.is_dir()}
+            for p in sorted(config.run_folder.iterdir()) if p.is_dir() and p.name != "plots"}
 
 
 def test_scf_run(make_config, cluster):

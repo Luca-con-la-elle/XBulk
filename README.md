@@ -82,7 +82,8 @@ Filled examples: [examples/Au_fcc.yaml](examples/Au_fcc.yaml) (mode scf) and
 ### The convergence, in short
 
 - A point of a sweep is converged when at least 3 later points have been computed and the
-  point and all later ones agree within `energy_meV_atom`. The first converged point is
+  point and all later ones are within `energy_meV_atom` of the last, most converged point
+  (|E − E_last|; the pressure, when it counts, the same way). The first converged point is
   chosen. Until there is one, points are added with the same step, at most `max_extra`.
 - The pressure: a pressure error dP moves V₀ by dV/V = dP / B₀, so a tolerance on the volume
   is a tolerance on the pressure, B₀ × `volume_percent`: 1.65 kbar for Au (165 GPa) with
@@ -178,11 +179,11 @@ cluster: |
   cleanly before SLURM kills it.
 - **Restarts**: a calculation that pw.x stops at `max_seconds` is submitted again by XBulk
   with the same input and `restart_mode = 'restart'` (pw.x goes on from the files in its
-  outdir), up to `max_restarts` times (default 20) per `XBulk run`; the log says
-  `SUBMIT <job>_<task> restart <k>`, and each stopped output is kept as
-  `<name>.part<k>.pwo`. So keep jobs short (they wait less in the queue): a long vc-relax is
-  simply done in pieces. An output with "convergence NOT achieved" is NOT restarted (it
-  would stagnate again): the run stops and you change mixing or `conv_thr`.
+  outdir), up to `max_restarts` times (default 10: ~20 hours of one calculation with 2-hour
+  jobs) per `XBulk run`; the log says `SUBMIT <job>_<task> restart <k>`, and each stopped
+  output is kept as `<name>.part<k>.pwo`. So keep jobs short (they wait less in the queue): a
+  long vc-relax is simply done in pieces. An output with "convergence NOT achieved" is NOT
+  restarted (it would stagnate again): the run stops and you change mixing or `conv_thr`.
 - The script is written to `<run folder>/job.sh`: look at it if a job does not start.
 
 ## 4. Run
@@ -192,6 +193,8 @@ XBulk run Si.yaml                # start the run (and the daemon, if not running
 XBulk status                     # the daemon and every active run, with its last event
 XBulk status Si.yaml -n 40       # the last 40 lines of the log of this run
 XBulk stop Si.yaml               # scancel its jobs; XBulk run restarts it
+XBulk plot Si.yaml               # the plots of what is complete so far (see section 5)
+XBulk plot Si_diamond/          # the same from the run folder alone (any machine)
 ```
 
 Every command ends at once. The work is done by the **daemon**, a small background
@@ -250,7 +253,7 @@ output, the line of `slurm-<job>_<task>.out` that says why (time limit, memory, 
 
 ## 5. What you get
 
-Only these things besides the folders of the calculations:
+These things besides the folders of the calculations:
 
 - **the results**: `<run_dir>/<prefix>/<prefix>_results.txt` — the version of XBulk that wrote it
   ("written by: XBulk 0.1.0, git slim <commit> (<date>)"); V₀, E₀, B₀, B₀′ with their
@@ -260,7 +263,26 @@ Only these things besides the folders of the calculations:
   difference between the pressure of pw.x and the one of the fit and the pressure
   differences of the recheck at V₀, judged only if you give `volume_percent`: "ABOVE"
   means the E(V) points or the centre deserve a look); the E(V) points; cutoff, ecutrho, dual with what the UPF files suggest,
-  grid and its spacings, tolerances, pw.x thresholds, passes.
+  grid and its spacings, tolerances, pw.x thresholds, passes; where the plots are; the
+  **cost**: per phase and for the run, *elapsed* (first submission → last end, queue
+  included), *running* (time with at least one pw.x run active: parallel runs counted once)
+  and *compute* (the sum of the pw.x runs: what your allocation pays, × the GPUs or cores of
+  your job script), from pw.x's own start / end stamps.
+- **the plots**: `<run_dir>/<prefix>/plots/<prefix>_<phase>_<what>.pdf`, one per sweep and
+  per quantity, named after what it shows: `dE_vs_ecut`, `dP_vs_ecut`, `dE_vs_k`, `dP_vs_k`
+  (|E − E(last)| and |P − P(last)| against the parameter, as the notebooks; the chosen point larger, in
+  red, and the band of `energy_meV_atom` behind it; also the sweeps done again after a
+  lost recheck, e.g. `5_check_p1`) and `E_vs_V`, `P_vs_V` (the computed points and
+  the Birch–Murnaghan fit; E₀, V₀, B₀, B₀′ and the lattice parameters at V₀ in the legend). The
+  style of the notebooks `Au_Interface/Au_111.ipynb` and `SLAB_Au_111.ipynb`: matplotlib's
+  default look, points and curve in one colour, a grid, references in gold, a legend only for
+  what is not the curve itself, absolute quantities, energy and pressure in separate files; the title says the material and
+  its lattice ("Au fcc"), from the input. Made at the end of the run, and at any time by `XBulk plot
+  file.yaml`, which reads only the files (nothing submitted or logged) and draws only the
+  sweeps and fits whose calculations are ALL done: never a plot with points missing. `plot` works on any machine: it rebuilds the state of the run from its files alone, as the
+  daemon does but without squeue, the log or the UPF files, and it takes the YAML **or the run
+  folder**: `XBulk run` keeps a copy of the input in it (`<prefix>.yaml`), so a run folder copied
+  to your PC is enough (`XBulk plot Si_diamond/`).
 - **the log**: `~/.xbulk/xbulk.log`, one file for all runs, one line per event:
 
   ```
@@ -279,6 +301,8 @@ The run folder `<run_dir>/<prefix>/`:
 
 ```
 job.sh                      the job script
+<prefix>.yaml               the input as used (copied by XBulk run; read by XBulk plot)
+plots/                      the plots
 1_ecut/  2_kpoints/         the convergence sweeps
 3_relax_p1/  3_check_p1/    relax / vc-relax and the recheck after it (p2, ...: again)
 4_eos_p1/                   the E(V) points

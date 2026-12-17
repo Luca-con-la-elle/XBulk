@@ -30,7 +30,23 @@ responsibility of the input to the user.
   `<outdir>/<prefix>/<phase>/<name>/` per calculation (`config.Config.scratch_folder`,
   `workflow.Replay.outdir`), created at submission, never removed by XBulk (the scratch cleans
   itself); the run folder keeps only `.pwi`, `.pwo` and SLURM's output.
-- **Only these outputs** besides the calculations: `<prefix>_results.txt`, the global log
+- **Plots** (user, 2026-12-17; it changes the rule below): `plots.py`, one PDF per sweep and
+  per fit in `<run folder>/plots/` (`<prefix>_<phase>_<what>.pdf`: `dE_vs_ecut`, `dP_vs_ecut`, `dE_vs_k`,
+  `dP_vs_k` (differences from the last point, as the notebooks), `E_vs_V`, `P_vs_V`; style, user 2026-12-17: as the notebooks
+  `Au_Interface/Au_111.ipynb`, `SLAB_Au_111.ipynb`: default matplotlib, plot + scatter in one
+  colour, grid, gold references, legend only for several series / references / fit parameters,
+  absolute quantities, energy and pressure apart, no insets; title = material and lattice,
+  `plots.figure_title`), from `workflow.Record`s: each group of calculations that is
+  complete adds one, a group with anything missing none (the user's safeguard: never a plot
+  with pending points). Made by `workflow.advance` before the results file (a plot error never
+  blocks DONE) and by `XBulk plot` (`cli.cmd_plot`) with a read-only replay, from the YAML or the run folder alone (`cli.plot_config`: the copy
+  `<prefix>.yaml` that `XBulk run` keeps there, `cli.input_copy`; no UPF check,
+  `config.load_config(check_pseudos=False)`; user 2026-12-17: any machine)
+  (`workflow.Replay(dry=True)`: no squeue, log or submission).
+- **Cost** (user, 2026-12-17) in the results file (`output.cost_lines`): per phase elapsed
+  (first SUBMIT, `log.times` → last end), running (union of the pw.x runs: parallel runs once)
+  and compute (sum), from pw.x's stamps (`parser.run_interval`).
+- **Only these outputs** besides the calculations (and the plots, above): `<prefix>_results.txt`, the global log
   `~/.xbulk/xbulk.log` (one line per event, runs identified by prefix, elements,
   pseudopotentials, phase and calculation; it is also the list of active runs) and the run's own
   log `<run folder>/<prefix>.log` (`log.run_log_path`, user, 2026-12-15, as in XSurf): the same
@@ -74,12 +90,12 @@ responsibility of the input to the user.
   exceeded", no pw.x error, every scf converged so far, no "bfgs converged") is submitted
   again with the same input and `restart_mode = 'restart'`, same name and outdir; its stopped
   output kept as `<name>.part<k>.pwo`; log `SUBMIT <job>_<task> restart <k>`; at most
-  `max_restarts` (default 20) per `XBulk run` (`log.Log.restarts`), not counted in `max_extra`;
-  after a FAILED for too many restarts, `XBulk run` goes on restarting. Every kind (scf too).
-  A stop with "convergence NOT achieved" in the output is not restarted. NOTE: an scf that
-  stagnates and is cut by max_seconds in the middle (`prove_XBulk/Au_fcc_vdw_v2`, isolated Au
-  atom at 160 Ry: 181 iterations at ~5e-7 Ry) does not print it, so it IS restarted; it ends
-  at electron_maxstep, if pw.x keeps the iteration count across a restart (to check on the cluster).
+  `max_restarts` (default 10, user 2026-12-17; was 20) per `XBulk run` (`log.Log.restarts`),
+  not counted in `max_extra`; after a FAILED for too many restarts, `XBulk run` goes on
+  restarting. Every kind (scf too). A stop with "convergence NOT achieved" in the output is
+  not restarted. Checked on the cluster (vdw_prove, 2026-12-16): pw.x numbers the scf iterations
+  on across a restart (#489 → #979) but counts electron_maxstep and nstep per job; the user's
+  decision (2026-12-17): they keep pw.x's meaning, only `max_restarts` caps a calculation.
 
 ## 2. The sequence (`workflow.py`)
 
@@ -117,9 +133,13 @@ responsibility of the input to the user.
 
 ### Convergence rule (`convergence.py`)
 A point is converged if at least **3 later points** have been computed and the point and *all*
-later ones agree: spread of the energy per atom < `energy_meV_atom` and, only at V₀ and only with
-`volume_percent`, spread of the pressure < the pressure tolerance (`workflow.Replay.pressure_tol`,
-below; otherwise it is infinite). The first converged point is chosen. Otherwise one point is added with the same
+later ones are within the tolerance of the LAST, most converged one (user, 2026-12-17; until
+then the spread max − min, stricter by up to 2×): |E_j − E_last| < `energy_meV_atom` and, only at
+V₀ and only with `volume_percent`, |P_j − P_last| < the pressure tolerance
+(`workflow.Replay.pressure_tol`, below; otherwise it is infinite). On the Au k-points of
+`Au_Interface/step_2`: k = 16 (stopping at 20; the spread rule gave 19, stopping at 22). The plots
+show the tolerance as a band centred on the last point (± tol on the differences from it), the pressure
+band only where the pressure counts. The first converged point is chosen. Otherwise one point is added with the same
 step, at most `max_extra`. Why not neighbours: in the Au data (`Au_Interface/step_2`) the pressure
 changes by 0.05 kbar from k = 16 to 18 but is still 0.59 kbar away from k = 32 (tests/test_convergence.py).
 
@@ -298,9 +318,10 @@ cubic crystals with atoms fixed by symmetry the two are equal.
 | `slurm.py` | job.sh, sbatch of arrays, squeue, scancel |
 | `log.py` | the global log, also the list of active runs |
 | `workflow.py` | the replay: `Replay.group / sweep / recheck / walk`, `advance` |
-| `output.py` | the results file (with the cohesive energy), the note on the UPF files |
+| `output.py` | the results file (with the cohesive energy and the cost), the note on the UPF files |
+| `plots.py` | the plots of every complete sweep and fit (`<run folder>/plots/`) |
 | `daemon.py` | the background process: a beat every 120 s on every active run |
-| `cli.py` | `XBulk run / stop / status / daemon` |
+| `cli.py` | `XBulk run / stop / status / plot / daemon` |
 
 Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan model, `tests/conftest.py`).
 
@@ -328,6 +349,12 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
 - To check with a real pw.x: reproduce `step_1` (a = 4.0889322 Å, ecut 100, k 16:
   E = −295.45056554 Ry, P = 19.49 kbar), "Noncollinear calculation with spin-orbit" in the output
   with `spin: noncollinear`, the cost of a vc-relax `shape` at a volume that is already relaxed.
+
+### Additions of 2026-12-17 (written, awaiting the user's commit)
+
+- **Plots** and **cost** (section 1), `XBulk plot`; `max_restarts` default 10 (section 1,
+  Restarts; a cap of electron_maxstep / nstep across restarts was written and removed: user). Later (the user's list): the
+  results of XBulk passed to XSurf directly, a comparison of runs, the error handling.
 
 ### Additions of 2026-12-16 (written, awaiting the user's commit)
 

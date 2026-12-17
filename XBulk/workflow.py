@@ -63,10 +63,13 @@ calculation from where it is. Restarts do not count in the 1 + max_extra
 submissions from scratch. Every kind is restarted (scf included: pw.x restarts
 it from its charge density and wavefunctions). A calculation stopped by
 max_seconds with "convergence NOT achieved" in its output is not restarted:
-going on would only repeat the same scf (Replay.group, FAILED at once). An scf
-that stagnates and is cut by max_seconds in the middle prints no such line: it
-cannot be told from a slow one, and it is restarted.
-Used by daemon.beat.
+going on would only repeat the same scf (Replay.group, FAILED at once).
+Records (Replay.records, 2026-12-17): every group of calculations that is
+complete adds what it produced (the points of a sweep with their status, the
+E(V) points and their fit); a group with anything missing adds nothing, so the
+plots (plots.write) never mix done and pending points. Replay(dry=True) reads
+only the files: no squeue, no log, no submission (the "XBulk plot" command).
+Used by daemon.beat and cli.cmd_plot.
 """
 
 import subprocess
@@ -75,7 +78,7 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from . import output, slurm
+from . import output, plots, slurm
 from .config import MODES
 from .convergence import converged_index, next_step, pressure_tolerance
 from .eos import EosError, fit_eos, pressure_deviation, shape_at_volume
@@ -109,6 +112,31 @@ class Wait(Exception):
 class Failed(Exception):
     """The run cannot go on: a calculation failed, a sweep did not converge,
     the fit failed. The message goes to the log ("FAILED <why>")."""
+
+
+@dataclass(frozen=True)
+class Record:
+    """A complete group of calculations, for the plots (plots.write).
+    kind: "ecut_sweep", "kpoints_sweep" or "eos_fit".
+      sweeps: values (Ry, or grids), energies (meV/atom), pressures (kbar),
+              chosen (index of the chosen point, or None: still extending),
+              tolerance (meV/atom);
+      eos:    values = volumes (A^3 per cell), energies (eV per cell),
+              pressures (kbar), fit (eos.EosFit or None if it failed), n_atoms,
+              structure (the structure at V0, Replay.start_at_v0: the lattice
+              parameters of the legend)."""
+    phase: str
+    kind: str
+    values: tuple
+    energies: tuple
+    pressures: tuple
+    chosen: int | None = None
+    tolerance: float | None = None
+    fit: object = None
+    n_atoms: int = 1
+    structure: object = None       # eos: config.Structure at V0 (its lattice parameters)
+    pressure_tolerance: float | None = None   # sweeps: kbar, when the pressure counts
+                                   # (Replay.pressure_tol finite: at V0 with volume_percent)
 
 
 @dataclass(frozen=True)
@@ -209,10 +237,13 @@ class Replay:
     until the first fit, then B0 of the fit after each E(V) (walk). Rebuilt
     at every replay from the same files: no state."""
 
-    def __init__(self, config, log, states, run=subprocess.run):
+    def __init__(self, config, log, states, run=subprocess.run, dry=False):
         self.config, self.log, self.states, self.run = config, log, states, run
         self.folder = config.run_folder
         self.bulk_modulus = None
+        self.dry = dry                 # read only (XBulk plot): no squeue, log, submission
+        self.records = []              # complete groups, for plots.write (Record)
+        self.pending = None            # dry: (phase, done, of) where the walk stopped
 
     @property
     def pressure_tol(self):
@@ -325,6 +356,8 @@ class Replay:
           else (ended without a good output) -> FAILED, the run stops.
         Missing calculations are written (<name>.pwi) and submitted as one
         job array; then Wait."""
+        if self.dry:
+            return self._read_only(phase, calcs)
         prefix = self.config.prefix
         outputs, missing, waiting = {}, [], False
         restarts = set()                   # names of the calculations to restart
@@ -380,6 +413,21 @@ class Replay:
         if waiting:
             raise Wait
         return [outputs[self.name(calc)] for calc in calcs]
+
+    def _read_only(self, phase, calcs):
+        """group for a dry replay: the outputs if every calculation has a good
+        .pwo, otherwise Wait (self.pending says where). Nothing is written."""
+        outputs = []
+        for calc in calcs:
+            name = self.name(calc)
+            pwo = self.folder / phase / name / f"{name}.pwo"
+            output = read_output(pwo, calc.kind) if pwo.exists() else None
+            if output is not None and output.ok:
+                outputs.append(output)
+        if len(outputs) < len(calcs):
+            self.pending = (phase, len(outputs), len(calcs))
+            raise Wait
+        return outputs
 
     def parts(self, phase, name):
         """How many stopped parts of a calculation are kept (<name>.part<k>.pwo):
@@ -449,6 +497,13 @@ class Replay:
             pressures = [o.pressure for o in outputs]
             index = converged_index(energies, pressures, config.energy_tol, self.pressure_tol)
             action, detail = next_step(index, n, n_initial, config.max_extra)
+            # one record per sweep: the last complete iteration replaces the others
+            self.records = [r for r in self.records
+                            if (r.phase, r.kind) != (phase, f"{parameter}_sweep")]
+            self.records.append(Record(
+                phase, f"{parameter}_sweep", tuple(value(i) for i in range(n)), tuple(energies),
+                tuple(pressures), detail if action == "done" else None, config.energy_tol,
+                pressure_tolerance=None if self.pressure_tol == float("inf") else self.pressure_tol))
             if action == "done":
                 return value(detail), value(n - 1)
             if action == "failed":
@@ -599,11 +654,18 @@ class Replay:
             try:
                 fit = fit_eos(volumes, energies)
             except EosError as error:
+                self.records.append(Record(f"4_eos_p{eos_passes}", "eos_fit", tuple(volumes),
+                                           tuple(energies), tuple(pressures),
+                                           n_atoms=outputs[0].n_atoms))
                 raise Failed(f"4_eos_p{eos_passes}: {error}") from None
             # from here on the pressure counts (pressure_tol), with B0 of the fit,
             # if the user gives volume_percent: recheck at V0, new sweeps there
             self.bulk_modulus = fit.b0
             at = self.start_at_v0(centre, outputs, fit.v0, point_kind)
+            # the E(V) with its fit and the lattice at V0 (plots: the legend)
+            self.records.append(Record(f"4_eos_p{eos_passes}", "eos_fit", tuple(volumes),
+                                       tuple(energies), tuple(pressures), fit=fit,
+                                       n_atoms=outputs[0].n_atoms, structure=at))
             at = self.relaxations(f"5_v0_p{eos_passes}", at_v0, at, *values[:2])
             values, changed, checked = self.reconverge(f"5_check_p{eos_passes}", at, values)
             if not changed:
@@ -653,6 +715,10 @@ def advance(config, log, states, run=subprocess.run):
     except Failed as failure:
         log.run_event(config, f"FAILED {failure}")
         return "failed", str(failure)
-    path = output.write(config, result)              # before DONE: a failure here is retried
+    try:
+        made = plots.write(config, replay.records)
+    except Exception as error:                       # a plot never blocks DONE
+        made = f"not made ({type(error).__name__}: {error})"
+    path = output.write(config, result, made)        # before DONE: a failure here is retried
     log.run_event(config, f"DONE {path}")
     return "done", result

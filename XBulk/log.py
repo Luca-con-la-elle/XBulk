@@ -33,6 +33,7 @@ text of an event has its "|" replaced.
 """
 
 import os
+from datetime import datetime
 import time
 from pathlib import Path
 
@@ -61,6 +62,30 @@ def run_log_path(config):
 def default_path():
     """~/.xbulk/xbulk.log, or $XBULK_HOME/xbulk.log (the tests set XBULK_HOME)."""
     return Path(os.environ.get("XBULK_HOME") or Path.home() / ".xbulk") / "xbulk.log"
+
+
+def times(prefix, path=None):
+    """When a run started and when each of its phases was first submitted:
+    (first "RUN START" of `prefix`, {phase: first SUBMIT}), datetimes from the
+    log's own time stamps (Log.entries keeps none). Reads the global log (or
+    `path`). Used by output.cost_lines (the elapsed time of each phase)."""
+    path = Path(path) if path else default_path()
+    start, submits = None, {}
+    if not path.exists():
+        return start, submits
+    for line in path.read_text(errors="replace").splitlines():
+        fields = line.split(SEPARATOR)
+        if len(fields) != 7 or fields[1] != prefix:
+            continue
+        try:
+            stamp = datetime.strptime(fields[0], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            continue
+        if fields[6].startswith("RUN START") and start is None:
+            start = stamp
+        elif fields[6].startswith("SUBMIT"):
+            submits.setdefault(fields[4], stamp)
+    return start, submits
 
 
 class Log:

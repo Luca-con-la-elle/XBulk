@@ -45,7 +45,7 @@ def test_base_input_and_defaults(write):
     assert config.ecutwfc.values == [50, 60, 70, 80]
     assert config.kpoints.grids[-1] == (10, 10, 10)
     assert (config.energy_tol, config.volume_tol, config.max_extra) == (1.0, None, 10)
-    assert config.max_restarts == 20
+    assert config.max_restarts == 10                     # user, 2026-12-17 (was 20)
     assert config.atom_moment == {"Au": 1} and config.atom_distance == 12
     assert config.atom_electrons == ATOM_ELECTRONS        # isolated_atoms.electrons not given
     assert (config.eos_points, config.volume_range) == (9, 0.05)

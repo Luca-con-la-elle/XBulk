@@ -12,6 +12,11 @@ daemon (daemon.py), in the background.
                                    calculations in the queue, and those that
                                    ended but the daemon has not read yet); or
                                    the last N lines of the log of one run
+    XBulk plot file.yaml | folder  the plots of what is complete so far, in
+                                   <run folder>/plots/ (a read-only replay of the
+                                   files: no squeue, log, submission, nor UPF
+                                   files; the run folder alone is enough, it
+                                   holds a copy of the input)
     XBulk daemon start [--interval S] [--foreground] | stop | status | beat
                                    beat: one beat in this process (what the
                                    daemon runs as a child process at every beat)
@@ -24,9 +29,10 @@ calculations are kept, the failed or cancelled ones are submitted again
 import argparse
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
-from . import daemon, slurm
+from . import daemon, plots, slurm, workflow
 from .config import ConfigError, load_config
 from .log import NO_POINT, SEPARATOR, Log
 
@@ -37,6 +43,9 @@ def cmd_run(args, run=subprocess.run):
     submits, so two processes never submit the same calculation."""
     config = load_config(args.file)
     slurm.write_job_script(config)
+    # the input as used, next to the calculations: "XBulk plot <run folder>" reads
+    # it on any machine (user, 2026-12-17); rewritten at every start
+    input_copy(config).write_text(Path(config.source).read_text())
     Log().run_event(config, f"RUN START {config.source}")
     started = daemon.start()
     print(f"{config.prefix}: started, folder {config.run_folder}")
@@ -116,6 +125,54 @@ def cmd_status(args, run=subprocess.run):
     return 0
 
 
+def input_copy(config):
+    """<run folder>/<prefix>.yaml: the copy of the input that "XBulk run" keeps
+    next to the calculations (cmd_run), read by cmd_plot when it is given the
+    run folder."""
+    return config.run_folder / f"{config.prefix}.yaml"
+
+
+def plot_config(target):
+    """The Config of a run for "XBulk plot": `target` is the YAML, or the run
+    folder (its name is the prefix), whose input copy (input_copy) is read and
+    whose own location replaces run_dir (the folder may have been copied to
+    another machine). The pseudopotential files are not needed (load_config,
+    check_pseudos=False). Used by cmd_plot."""
+    target = Path(target)
+    if not target.is_dir():
+        return load_config(target, check_pseudos=False)
+    copy = target / f"{target.name}.yaml"
+    if not copy.exists():
+        raise FileNotFoundError(f"{copy}: no copy of the input in this run folder (made by "
+                                f"'XBulk run' since 2026-12-17): give the YAML instead")
+    config = load_config(copy, check_pseudos=False)
+    # the run folder is the one given, wherever the run was computed
+    return replace(config, run_dir=target.resolve().parent, prefix=target.name)
+
+
+def cmd_plot(args, run=subprocess.run):
+    """XBulk plot <file.yaml | run folder>: the state of the run from its files,
+    as the daemon replays it but without squeue or the log (workflow.Replay with
+    dry=True: nothing is submitted or written but the plots), so it works on any
+    machine and without the UPF files; then every complete group of
+    calculations is drawn (plots.write). Says how far the run is."""
+    config = plot_config(args.file)
+    replay = workflow.Replay(config, None, {}, run, dry=True)
+    try:
+        replay.walk()
+        where = "the run is complete"
+    except workflow.Wait:
+        phase, done, of = replay.pending
+        where = f"stopped at {phase}: {done} of {of} calculations done"
+    except workflow.Failed as failure:
+        where = f"stopped: {failure}"
+    files = plots.write(config, replay.records)
+    print(f"{config.prefix}: {len(files)} plot(s) in {plots.folder(config)}  ({where})")
+    for path in files:
+        print(f"  {path.name}")
+    return 0
+
+
 def cmd_daemon(args, run=subprocess.run):
     """XBulk daemon start | stop | status | beat."""
     if args.action == "status":
@@ -153,6 +210,9 @@ def parser():
     p.add_argument("file", type=Path, nargs="?")
     p.add_argument("-n", type=int, default=20, help="lines of the log (default 20)")
     p.set_defaults(func=cmd_status)
+    p = sub.add_parser("plot", help="plot the sweeps and fits complete so far")
+    p.add_argument("file", type=Path, help="the YAML, or the run folder (<run_dir>/<prefix>)")
+    p.set_defaults(func=cmd_plot)
     p = sub.add_parser("daemon", help="the background process that moves the runs")
     p.add_argument("action", choices=("start", "stop", "status", "beat"))
     p.add_argument("--interval", type=int, default=daemon.DEFAULT_INTERVAL,

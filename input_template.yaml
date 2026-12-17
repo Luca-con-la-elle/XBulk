@@ -321,8 +321,8 @@ mode:
 #   uses the chosen cutoff.
 #
 # The rule: a point is converged when at least 3 later points have been computed
-# and the point and ALL later ones agree within energy_meV_atom (spread of the
-# energy per atom). The chosen value is the first converged point. If none is
+# and the point and ALL later ones are within energy_meV_atom of the LAST, most
+# converged point: |E_j - E_last| < energy_meV_atom (user, 2026-12-17). The chosen value is the first converged point. If none is
 # converged yet, one point is added with the same step, at most max_extra points
 # per sweep (then the run stops).
 #
@@ -486,7 +486,7 @@ outdir:
 # =============================================================================
 # max_restarts                                               OPTIONAL
 # =============================================================================
-# Syntax:   max_restarts: <integer >= 0>         default 20
+# Syntax:   max_restarts: <integer >= 0>         default 10
 # Short jobs (e.g. 2 hours) wait little in the queue, but a vc-relax (or a big
 # scf) may need more: pw.x stops at max_seconds (90 % of the job's --time),
 # writing in its outdir what it needs to go on. XBulk then submits the SAME
@@ -497,7 +497,8 @@ outdir:
 # mixing or conv_thr instead). After max_restarts the run
 # stops (FAILED); a new "XBulk run" goes on restarting from where the
 # calculation is. 0: no restarts. Restarts do not count in max_extra.
-max_restarts: 20
+# 10 x 2-hour jobs = ~20 hours of one calculation (user, 2026-12-17).
+max_restarts: 10
 
 
 # =============================================================================

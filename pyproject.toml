@@ -28,6 +28,7 @@ dependencies = [
     "numpy>=1.24",
     "scipy>=1.10",                  # curve_fit for the EOS (eos.py)
     "pyyaml>=6.0",                  # reads the input file
+    "matplotlib>=3.7",              # the plots of the sweeps and fits (plots.py)
     # qe_input.py works around an ASE behaviour checked with 3.29 (starting_magnetization),
     # and the tests check the exact text ASE writes; ASE writes the pw.x inputs, so a
     # new ASE could change them.

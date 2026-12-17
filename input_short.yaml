@@ -81,7 +81,7 @@ qe:                                # O  any pw.x setting, by namelist, as it is 
 
 run_dir:                           # O  parent of the run folder; default: folder of this file
 outdir:                            # R  pw.x's files, e.g. $SCRATCH/xbulk; never removed by XBulk
-max_restarts: 20                   # O  restarts of a calculation stopped by max_seconds (restart_mode = 'restart')
+max_restarts: 10                   # O  restarts after max_seconds (restart_mode = 'restart'), ~20 h with 2-hour jobs
 
 # R  the whole job script. The pw.x line must read $XBULK_NAME.pwi and write
 #    $XBULK_NAME.pwo; no --job-name, --chdir, --array, --output, --error.

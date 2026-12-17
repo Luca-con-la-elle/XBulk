@@ -5,6 +5,8 @@ What is read (all units converted to XBulk's: eV, Angstrom, kbar):
 - the final pressure (last "P="), volume, number of atoms, k-points, symmetries;
 - for relax and vc-relax: whether BFGS converged, and the final geometry
   (the block between "Begin final coordinates" and "End final coordinates");
+- when it ran: pw.x's own start and end stamps (started, ended, run_interval:
+  the cost of a run, output.cost_lines);
 - the health of the run: JOB DONE, scf convergence, time limit, pw.x errors;
   for a failure, WHY (scf_diagnosis, relax_diagnosis, 2026-12-16): which scf,
   its best accuracy against the conv_thr in force (lowered by the relax?),
@@ -29,6 +31,7 @@ Tests: tests/test_parser.py.
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -98,6 +101,11 @@ BFGS_GAVE_UP = ("history already reset at previous step", "bfgs failed")
 SCF_FAILED = "convergence NOT achieved"
 BFGS_CONVERGED = "bfgs converged"
 TIME_LIMIT = "Maximum CPU time exceeded"           # printed when max_seconds is reached
+# "Program PWSCF v.7.4.1 starts on 16Dec2026 at  3:19:53" and
+# "This run was terminated on:   5: 8: 0  16Dec2026": pw.x pads the hours,
+# minutes and seconds with blanks, not zeros
+STARTED = re.compile(r"starts on\s+(\d{1,2}[A-Za-z]{3}\d{4})\s+at\s+([\d:\s]+?)\s*$", re.M)
+ENDED = re.compile(r"terminated on:\s+([\d:\s]+?)\s+(\d{1,2}[A-Za-z]{3}\d{4})")
 JOB_DONE = "JOB DONE."
 
 
@@ -136,6 +144,8 @@ class PwOutput:
                                    # output.magnetization_lines (the rule of PLAN.md)
     scf_detail: str | None = None  # why the failed scf failed (scf_diagnosis), or None
     relax_detail: str | None = None  # why the bfgs did not converge (relax_diagnosis), or None
+    started: datetime | None = None  # pw.x's start stamp (output.cost_lines)
+    ended: datetime | None = None  # pw.x's end stamp; None if it was killed
 
     @property
     def energy(self):
@@ -185,6 +195,16 @@ class PwOutput:
 
 
 # ------------------------------------------------------------------ helpers
+
+def _stamp(date, clock):
+    """datetime from pw.x's "16Dec2026" and " 5: 8: 0" (blank-padded), or None.
+    Used by parse_text (PwOutput.started, ended)."""
+    try:
+        h, m, s = (int(x) for x in clock.replace(" ", "").split(":"))
+        return datetime.strptime(date, "%d%b%Y").replace(hour=h, minute=m, second=s)
+    except ValueError:
+        return None
+
 
 def _floats(match):
     """All the groups of a regex match as floats. Fortran's D exponent becomes E."""
@@ -362,6 +382,8 @@ def parse_text(text, calculation="scf"):
         scf_detail=scf_diagnosis(text),
         relax_detail=None if calculation == "scf" or BFGS_CONVERGED in text
         else relax_diagnosis(text),
+        started=_stamp(*start.groups()) if (start := STARTED.search(text)) else None,
+        ended=_stamp(end[2], end[1]) if (end := ENDED.search(text)) else None,
     )
 
 
@@ -393,6 +415,27 @@ def guess_calculation(output_text, input_text=None):
     if "number of bfgs steps" in output_text or BFGS_CONVERGED in output_text:
         return "relax"
     return "scf"
+
+
+def run_interval(path):
+    """(start, end, approximate) of one pw.x run, from its own stamps, reading
+    only the head and the tail of the file (outputs can be large). A run with
+    no end stamp (killed, or still running) ends at the file's modification
+    time: approximate = True. (None, None, True) without a start stamp.
+    Used by output.cost_lines."""
+    path = Path(path)
+    with path.open("rb") as file:
+        head = file.read(4096).decode(errors="replace")
+        file.seek(max(0, path.stat().st_size - 8192))
+        tail = file.read().decode(errors="replace")
+    start = STARTED.search(head)
+    if start is None:
+        return None, None, True
+    begin = _stamp(*start.groups())
+    end = ENDED.search(tail)
+    if end is not None:
+        return begin, _stamp(end[2], end[1]), False
+    return begin, datetime.fromtimestamp(path.stat().st_mtime), True
 
 
 def read_output(path, calculation="scf"):
