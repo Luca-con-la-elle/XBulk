@@ -4,6 +4,7 @@ recheck after a relax and at V0, failures, restarts, and the replay (a run
 that goes on beat after beat from the files and the log only)."""
 
 from collections import Counter
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -11,7 +12,7 @@ import pytest
 from XBulk.lattice import parameters_from_vectors
 from XBulk.log import Log
 from XBulk.structure import build_atoms
-from XBulk import workflow
+from XBulk import output, workflow
 from XBulk.workflow import advance
 
 from conftest import RUN_YAML, Model, run_to_end
@@ -42,9 +43,10 @@ def test_scf_run(make_config, cluster):
     config = make_config()
     status, result, beats = run_to_end(config, cluster, Model(v0=17.0, offset=converging))
     assert status == "done"
-    # 3 points after the chosen one: 50..80 is extended to 100 Ry, 4..10 to 14
-    assert (result.ecut, result.ecut_max) == (70, 100)
-    assert (result.kpoints, result.kpoints_max) == ((8, 8, 8), (14, 14, 14))
+    # 3 points after the chosen one: 50..80 is extended by 3 points (one job
+    # array) to 110 Ry, 4..10 to 16 (user, 2026-12-18: 3 points per extension)
+    assert (result.ecut, result.ecut_max) == (70, 110)
+    assert (result.kpoints, result.kpoints_max) == ((8, 8, 8), (16, 16, 16))
     # 70 Ry keeps a small error, 2 meV/Angstrom^3 below 17.2 (converging): it
     # tilts E(V) and moves V0 by ~0.03 Angstrom^3, within the 1 meV/atom tolerance
     assert result.fit.v0 / result.n_atoms == pytest.approx(17.0, abs=0.05)
@@ -59,7 +61,7 @@ def test_scf_run(make_config, cluster):
     # structure.isolated_atom), whatever V0
     box = "a_12.0000_b_12.6000_c_13.2000"
     assert phases(config)["6_atoms"] == [f"Au_atom_Au_ecut_{e}_{box}_k_1_1_1"
-                                         for e in (100, 70)]
+                                         for e in (110, 70)]
     assert len(phases(config)["4_eos_p1"]) == 7
     # mode scf: nothing at V0 but the recheck (3 scf)
     assert len(phases(config)["5_check_p1"]) == 3
@@ -105,11 +107,12 @@ def test_every_calculation_submitted_once(make_config, cluster):
 
 
 def test_one_array_per_group(make_config, cluster):
-    """All the points of a sweep go in one job array; an added point is alone."""
+    """All the points of a sweep go in one job array; the 3 points of an
+    extension too (config.EXTRA_POINTS: one wait in the queue)."""
     config = make_config()
     run_to_end(config, cluster, Model(offset=converging))
     sizes = [(job, len(names)) for job, names in cluster.submitted]
-    assert sizes[:3] == [("XB_Au_1_ecut", 4), ("XB_Au_1_ecut", 1), ("XB_Au_1_ecut", 1)]
+    assert sizes[:3] == [("XB_Au_1_ecut", 4), ("XB_Au_1_ecut", 3), ("XB_Au_2_kpoints", 4)]
     assert ("XB_Au_4_eos_p1", 7) in sizes
 
 
@@ -221,15 +224,16 @@ def test_hex_vc_relax_shape_at_v0(make_config, cluster):
 
 
 def test_sweep_that_never_converges(make_config, cluster):
-    """No converged point after max_extra added points: the run fails."""
+    """No converged point after max_extra extensions of 3 points: the run fails."""
     config = make_config(convergence={**RUN_YAML["convergence"], "ecutwfc": {"start": 50, "step": 10, "nstep": 3},
                                       "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3},
                                       "max_extra": 2})
     model = Model(offset=lambda ecut, k, v: 1000.0 / ecut)
     status, why, _ = run_to_end(config, cluster, model)
-    assert status == "failed" and "1_ecut" in why and "max_extra = 2" in why
+    assert status == "failed" and "1_ecut" in why
+    assert "after 2 extensions of 3 points (max_extra = 2)" in why
     assert Log().entries[-1][3].startswith("FAILED")
-    assert len(phases(config)["1_ecut"]) == 6          # 4 + 2 added
+    assert len(phases(config)["1_ecut"]) == 10         # 4 + 2 x 3 added
 
 
 def test_lost_task_says_what_slurm_said(make_config, cluster):
@@ -295,19 +299,19 @@ def test_max_passes(make_config, cluster, monkeypatch):
     assert status == "failed" and "1 passes" in why
 
 
-def test_resubmissions_stop_at_max_extra(make_config, cluster):
+def test_resubmissions_stop_at_max_submissions(make_config, cluster):
     """A calculation that keeps failing is submitted again at every restart, but
-    at most 1 + max_extra times in all: then the run fails even if restarted."""
-    config = make_config(convergence={**RUN_YAML["convergence"], "ecutwfc": {"start": 50, "step": 10, "nstep": 3},
-                                      "kpoints": {"start": [4, 4, 4], "step": 2, "nstep": 3},
-                                      "max_extra": 1})
+    at most workflow.MAX_SUBMISSIONS (11) times in all: then the run fails even
+    if restarted (max_extra counts the extensions of a sweep since 2026-12-18)."""
+    from XBulk.workflow import MAX_SUBMISSIONS
+    config = make_config()
     bad = lambda folder: "error" if folder.name.startswith("Au_ecut_60") else "ok"  # noqa: E731
-    for attempt in range(2):                     # the first run and one restart
+    for attempt in range(MAX_SUBMISSIONS):       # the first run and 10 restarts
         status, why, _ = run_to_end(config, cluster, Model(), kind=bad)
         assert status == "failed" and "pw.x error" in why
         Log().run_event(config, "RUN START Au.yaml")
     status, why, _ = run_to_end(config, cluster, Model(), kind=bad)
-    assert status == "failed" and "submitted 2 times" in why
+    assert status == "failed" and f"submitted {MAX_SUBMISSIONS} times" in why
 
 
 # ------------------------------------------------- restarts after max_seconds
@@ -527,3 +531,37 @@ def test_pressure_counts_only_at_v0_and_with_volume_percent(make_config, cluster
     assert (result.ecut, result.eos_passes) == (ecut, passes)
     # the first cutoff sweep is always the energy's: 50 Ry, 4 points
     assert len(phases(config)["1_ecut"]) == 4
+
+
+# ------------------------------------------------------- tags (user, 2026-12-18)
+
+def test_antiferromagnet_with_tags(make_config, cluster, tmp_path):
+    """bcc Cr antiferromagnetic as sc with Cr1 / Cr2, mode vc-relax+relax: every
+    input has two species and the tags in the positions; the relaxes give the tags
+    back (the fake pw.x echoes them, as pw.x does) and the run reaches DONE; the
+    isolated atom is the ELEMENT (one Cr atom), and the cohesive energy counts
+    both tags as Cr."""
+    (tmp_path / "Cr.upf").write_text("fake")
+    config = make_config(
+        structure={"bravais": "sc", "a": 3.24,
+                   "positions_crystal": [["Cr1", 0, 0, 0], ["Cr2", 0.5, 0.5, 0.5]]},
+        pseudos={"Cr": "Cr.upf"}, spin="collinear", mode="vc-relax+relax",
+        starting_magnetization={"Cr1": 0.5, "Cr2": -0.5},
+        isolated_atoms={"tot_magnetization": {"Cr": 6}, "image_distance": 12})
+    status, result, _ = run_to_end(config, cluster, Model(offset=converging))
+    assert status == "done"
+    assert [tag for tag, _ in result.structure.positions] == ["Cr1", "Cr2"]
+    assert result.composition == {"Cr": 2}
+    crystal = [p for p in config.run_folder.rglob("*.pwi") if "_atom_" not in p.name]
+    for path in crystal:
+        text = path.read_text()
+        assert "Cr1 " in text and "Cr2 " in text and "starting_magnetization(2) = -0.5" in text
+    atom = next(p for p in config.run_folder.rglob("*.pwi") if "_atom_Cr_" in p.name)
+    text = atom.read_text()
+    assert "Cr1" not in text and "ntyp             = 1" in text
+    results = (config.run_folder / f"{config.prefix}_results.txt").read_text()
+    assert "Cr1 (Cr, start 0.5), 2 Cr2 (Cr, start -0.5)" in results
+    # the total magnetization of the crystal at V0 reaches the results file and its
+    # NOTE (output.compensated_start; the fake pw.x never prints a total for a crystal)
+    lost = output.text(config, replace(result, crystal_magnetization=2.1, crystal_total=2.0))
+    assert "total 2.00" in lost and "order was LOST" in lost

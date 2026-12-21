@@ -7,9 +7,10 @@ A point of a sweep is converged if:
   |P_j - P_last| < pressure_tol (kbar, pressure_tolerance; infinite = energy
   only) for every j from that point on (user, 2026-12-17; until then the
   spread max - min < tol, stricter by up to a factor 2).
-The chosen value is the FIRST converged point. If there is none, one more
-point is added to the sweep (at most max_extra in total), and the rule is
-applied again when it has been computed.
+The chosen value is the FIRST converged point. If there is none,
+config.EXTRA_POINTS (3) points are added to the sweep with the same step, all
+together (one job array, one wait in the queue; user, 2026-12-18), at most
+max_extra times, and the rule is applied again when they have been computed.
 
 Why the last point: it is the most converged value computed, the best estimate
 of the limit; the difference from it is what the user checks by hand (the
@@ -32,6 +33,9 @@ Only pure functions (no files, no SLURM): workflow.Replay.sweep reads the output
 here, and acts on the answer of next_step (CutoffSweep.value / KpointSweep.grid give the value of an added
 point).
 """
+
+from .config import EXTRA_POINTS
+
 
 def converged_index(energies, pressures, energy_tol, pressure_tol, min_after=3):
     """Index of the first converged point of a sweep, or None.
@@ -59,29 +63,25 @@ def converged_index(energies, pressures, energy_tol, pressure_tol, min_after=3):
     return None
 
 
-def next_step(index, n_points, n_initial, max_extra):
+def next_step(index, extensions, max_extra):
     """What to do with a sweep after converged_index.
-
-    index:     the result of converged_index (None: no converged point)
-    n_points:  points computed so far (initial ones + added ones)
-    n_initial: points of the initial sweep (nstep + 1)
-    max_extra: most points that may be added (config.max_extra)
-
+    index:      the result of converged_index (None: no converged point)
+    extensions: extensions of the sweep already made (0 for the initial sweep)
+    max_extra:  most extensions (config.max_extra)
     Returns one of:
-      ("done", index)        the sweep is converged at that point;
-      ("extend", n_points)   compute one more point, number n_points (counting
-                             from 0: its value is sweep.value(n_points) or
-                             sweep.grid(n_points));
-      ("failed", message)    max_extra points added and still no convergence.
+      ("done", index)          the sweep is converged at that point;
+      ("extend", extensions + 1)  add config.EXTRA_POINTS points with the same
+                               step, computed together (one job array: one wait
+                               in the queue; user, 2026-12-18, as XSurf);
+      ("failed", message)      max_extra extensions made and still no convergence.
     Used by workflow.Replay.sweep.
     """
     if index is not None:
         return ("done", index)
-    added = n_points - n_initial
-    if added < max_extra:
-        return ("extend", n_points)
-    return ("failed", f"not converged after {added} added points (max_extra = {max_extra}): "
-                      "widen the sweep or relax the tolerances")
+    if extensions < max_extra:
+        return ("extend", extensions + 1)
+    return ("failed", f"not converged after {extensions} extensions of {EXTRA_POINTS} points "
+                      f"(max_extra = {max_extra}): widen the sweep or relax the tolerances")
 
 
 def pressure_tolerance(bulk_modulus, volume_percent):

@@ -46,9 +46,8 @@ user guide in README.md.
   beat`: leonardo's 600 s CPU limit per process killed the XSurf daemon); DEAD daemon in
   `status_line` and noted by the next one; `XBulk status` warns NOT advancing and lists the
   calculations ended but not read yet; FAILED lines say why (`parser.scf_diagnosis`,
-  `parser.relax_diagnosis`, `slurm.task_report`). Same change in XBulk and XSurf; awaiting the
-  user's commit.
-- 2026-12-16 (late): `qe.ions.upscale: 1` by default (`qe_input.DEFAULTS`, template, short): the user's conv_thr is kept for the whole relax (pw.x's 100 lowered it to conv_thr/100, below the noise floor of Au_111_smoke_v2). Awaiting the user's commit.
+  `parser.relax_diagnosis`, `slurm.task_report`). Same change in XBulk and XSurf.
+- 2026-12-16 (late): `qe.ions.upscale: 1` by default (`qe_input.DEFAULTS`, template, short): the user's conv_thr is kept for the whole relax (pw.x's 100 lowered it to conv_thr/100, below the noise floor of Au_111_smoke_v2).
 - 2026-12-16: isolated atoms with integer occupations (occupations 'fixed'), optional
   `isolated_atoms.electrons` (default conv_thr 1e-6, config.ATOM_ELECTRONS), electron_maxstep
   500 for every calculation (PLAN.md section 2, cohesive energy; prove_XBulk/smearing_tests,
@@ -56,19 +55,29 @@ user guide in README.md.
   by the scf algorithm.
 - 2026-12-16 (night): isolated atoms in an orthorhombic box d x 1.05d x 1.10d (`structure.isolated_atom`,
   `ATOM_BOX_RATIOS`; vdw_prove: Ni atom with vdW-DF never converged in the fcc box) and the version of
-  XBulk in the results file (`output.code_version`). Awaiting the user's commit.
-- 2026-12-16 (night): the empty `&FCP` and `&RISM` that ASE writes are removed from every pw.x input (`qe_input._drop_unused_namelists`; unknown to pw.x before 7.1, never used; the same in XBulk and XSurf). Awaiting the user's commit.
-- 2026-12-16 (night): `XBulk/__init__.py` sets OPENBLAS/MKL/OMP_NUM_THREADS = 1 for the package itself (OpenBLAS could not allocate its per-core buffers on the login node of a CPU cluster: every command stopped); `slurm.job_environment` removes them (and the mark XBULK_SET_THREADS) from sbatch's environment, so the jobs never see them. Awaiting the user's commit.
+  XBulk in the results file (`output.code_version`).
+- 2026-12-16 (night): the empty `&FCP` and `&RISM` that ASE writes are removed from every pw.x input (`qe_input._drop_unused_namelists`; unknown to pw.x before 7.1, never used; the same in XBulk and XSurf).
+- 2026-12-16 (night): `XBulk/__init__.py` sets OPENBLAS/MKL/OMP_NUM_THREADS = 1 for the package itself (OpenBLAS could not allocate its per-core buffers on the login node of a CPU cluster: every command stopped); `slurm.job_environment` removes them (and the mark XBULK_SET_THREADS) from sbatch's environment, so the jobs never see them.
 - 2026-12-17: convergence rule = every point from N on within tol of the LAST point (`convergence.converged_index`; was the spread max − min), XBulk and XSurf; pressure band in the plots where the pressure counts (`workflow.Record.pressure_tolerance`).
 - 2026-12-17: plots (`plots.py`, `<run>/plots/<prefix>_<phase>_<what>.pdf (e.g. E_vs_V, sigma_vs_N)`, from `workflow.Record`s of
   complete groups only; `XBulk plot <yaml | run folder>` (the run folder holds `<prefix>.yaml`, copied by `run`; no UPF check) = read-only replay, `Replay(dry=True)`), the cost in the results
   file (`output.cost_lines`: elapsed / running / compute per phase from pw.x's stamps), `max_restarts`
   default 10 (electron_maxstep / nstep keep pw.x's meaning, per job: user). Same in XSurf.
-  Awaiting the user's commit.
-- Never run on a real cluster: next is the test cluster (README.md, PLAN.md section 6).
+
+- 2026-12-18 (user): TAGS for antiferro/ferrimagnets (`config.TAG`, `element_of`, `by_tag`,
+  `Config.species`, `qe_input._set_species`; `magnetization_angles` for noncollinear); sweeps
+  extended by `config.EXTRA_POINTS` = 3 points in one job array, `max_extra` = extensions
+  (default 3); resubmissions capped by `workflow.MAX_SUBMISSIONS` = 11. Later: moments per site
+  from pw.x, Hubbard U.
+- 2026-12-21 (user): total magnetization at V0 and a NOTE when an antiferromagnetic start ended
+  ferromagnetic (`output.compensated_start`, `Result.crystal_total`); Hubbard U on hold, open
+  questions in PLAN.md section 6. Everything up to 2026-12-17 is committed; the work of 2026-12-18
+  and this await the user's commit.
+- Run on leonardo since 2026-12-14 (TESI/prove_XBulk: Au, graphite, Si DONE). Not run with a real
+  pw.x yet: tags (`prove_XBulk/limits/lim_Cr_afm.yaml`), extensions of 3 points.
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries
   before stopping the run (today: a failure stops the run; `XBulk run` resubmits, at most
-  1 + max_extra submissions per calculation).
+  `workflow.MAX_SUBMISSIONS` = 11 submissions per calculation).
 
 ## Principles (the user's, 2026-12-12: do not reintroduce what was removed)
 - No checks of the input beyond "everything needed is there" and the k-grid symmetry. No pw.x or

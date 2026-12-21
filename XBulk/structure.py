@@ -13,7 +13,7 @@ from dataclasses import replace
 import numpy as np
 from ase import Atoms
 
-from .config import ConfigError, Structure
+from .config import ConfigError, Structure, element_of
 from .lattice import parameters_from_vectors, primitive_vectors, volume
 
 def build_atoms(structure, volume_factor=1.0):
@@ -45,7 +45,10 @@ def build_atoms(structure, volume_factor=1.0):
     #    so x = r @ cell^-1. This is done BEFORE changing the volume: the user's
     #    Angstrom refer to the user's cell, and from here on the crystal
     #    coordinates stay fixed while the cell is scaled.
-    symbols = [symbol for symbol, _ in structure.positions]
+    # ASE knows only elements: a tag ("Fe1") becomes its element here; the tags
+    # stay in the positions of the Structure, and qe_input._set_species writes them back
+    # into the pw.x input (one species per tag)
+    symbols = [element_of(tag) for tag, _ in structure.positions]
     xyz = np.array([position for _, position in structure.positions])
     if structure.units == "angstrom":
         xyz = xyz @ np.linalg.inv(cell)

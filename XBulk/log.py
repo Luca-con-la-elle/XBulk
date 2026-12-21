@@ -156,7 +156,7 @@ class Log:
     def submissions(self, prefix, phase, point):
         """How many times a calculation has been submitted from scratch (SUBMIT
         lines, the restarts excluded: they have their own limit, max_restarts).
-        Used by workflow.Replay.group: at most 1 + max_extra."""
+        Used by workflow.Replay.group: at most workflow.MAX_SUBMISSIONS."""
         return sum(1 for p, ph, pt, event in self.entries
                    if p == prefix and ph == phase and pt == point
                    and event.startswith("SUBMIT ") and " restart " not in event)

@@ -12,8 +12,9 @@ that restarts goes on by itself.
 The sequence (PLAN.md; config.MODES says which calculations each mode uses):
   1. cutoff sweep, scf at the input cell, middle grid of the k-point sweep   1_ecut
   2. k-point sweep, scf at the chosen cutoff                                2_kpoints
-     (each sweep: convergence.converged_index; a point added with the same
-     step while no point has 3 converged ones after it, at most max_extra;
+     (each sweep: convergence.converged_index; while no point has 3
+     converged ones after it, config.EXTRA_POINTS (3) points added with the
+     same step in one job array, at most max_extra times (user, 2026-12-18);
      energy only: B is not known before the fit, Replay.pressure_tol)
   3. after the sweeps (mode): vc-relax 'all' and/or relax, in order       3_relax_p<n>
      (the vc-relax 'all' repeated from its result while its final scf has
@@ -59,7 +60,7 @@ removed). The output of each stopped part is kept as <name>.part<k>.pwo. The
 log says "SUBMIT <job>_<task> restart <k>": at most config.Config.max_restarts
 restarts per start of the run (log.Log.restarts); then the run stops, and a new
 "XBulk run" (e.g. with more time in the job script) goes on restarting the same
-calculation from where it is. Restarts do not count in the 1 + max_extra
+calculation from where it is. Restarts do not count in the MAX_SUBMISSIONS
 submissions from scratch. Every kind is restarted (scf included: pw.x restarts
 it from its charge density and wavefunctions). A calculation stopped by
 max_seconds with "convergence NOT achieved" in its output is not restarted:
@@ -79,7 +80,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from . import output, plots, slurm
-from .config import MODES
+from .config import EXTRA_POINTS, MODES, element_of
 from .convergence import converged_index, next_step, pressure_tolerance
 from .eos import EosError, fit_eos, pressure_deviation, shape_at_volume
 from .lattice import volume as cell_volume
@@ -89,6 +90,12 @@ from .structure import build_atoms, isolated_atom, relaxed_structure
 
 # Most passes of the relax (3) and of the E(V) + V0 (4-5) before the run stops.
 MAX_PASSES = 3
+
+# Most submissions from scratch of one calculation (a failed calculation is
+# submitted again by a new "XBulk run"; restarts after max_seconds do not count).
+# 11 = the old 1 + max_extra with max_extra 10 (max_extra now counts the
+# extensions of a sweep, user 2026-12-18; as XSurf).
+MAX_SUBMISSIONS = 11
 
 # starting_magnetization written for an isolated atom whose moment
 # (isolated_atoms.tot_magnetization) is not zero (Replay.calc_config; not asked
@@ -176,11 +183,15 @@ class Result:
                                    # V0 (the scf of the last recheck at the chosen values,
                                    # Bohr mag. per cell); None if pw.x computed none.
                                    # For output.magnetization_lines
+    crystal_total: float | None = None   # total magnetization of the same scf (its length in
+                                   # noncollinear): ~0 for an antiferromagnet
+                                   # (output.magnetization_lines, output.compensated_start)
 
     @property
     def composition(self):
-        """element -> number of atoms in the cell (of `structure`)."""
-        return dict(Counter(symbol for symbol, _ in self.structure.positions))
+        """element -> number of atoms in the cell (of `structure`); tags counted
+        with their element (config.element_of: Fe1 and Fe2 are both Fe)."""
+        return dict(Counter(element_of(tag) for tag, _ in self.structure.positions))
 
     def cohesive_energy(self, bulk, column=0):
         """(E_bulk - sum_i n_i E_atom,i) / N in eV/atom, N = atoms in the cell,
@@ -218,7 +229,8 @@ def scaled(structure, factor):
     """The structure with its volume times factor (same shape, same crystal
     coordinates), as a new config.Structure (positions in crystal coordinates)."""
     atoms = build_atoms(structure, factor)
-    positions = tuple(zip(atoms.get_chemical_symbols(),
+    # the tags of structure, not ASE's elements (Fe1 must stay Fe1)
+    positions = tuple(zip([tag for tag, _ in structure.positions],
                           map(tuple, atoms.get_scaled_positions().tolist())))
     return relaxed_structure(structure, atoms.cell.array, positions)
 
@@ -335,7 +347,8 @@ class Replay:
                      **{k: v for k, v in config.atom_electrons.items() if k not in scf_keys}}
         return replace(config, prefix=f"{config.prefix}_atom_{element}",
                        pseudos={element: config.pseudos[element]}, spin=spin,
-                       starting_magnetization=start, thresholds=thresholds,
+                       starting_magnetization=start, magnetization_angles={},
+                       thresholds=thresholds,
                        qe={**config.qe, "system": system, "electrons": electrons})
 
     def name(self, calc):
@@ -352,7 +365,7 @@ class Replay:
                                           at most max_restarts times per start;
           never submitted, or submitted
           before the last RUN START    -> (re)submitted with the others missing,
-                                          at most 1 + max_extra times in all;
+                                          at most MAX_SUBMISSIONS times in all;
           else (ended without a good output) -> FAILED, the run stops.
         Missing calculations are written (<name>.pwi) and submitted as one
         job array; then Wait."""
@@ -388,13 +401,13 @@ class Replay:
                 restarts.add(name)
                 missing.append((calc, name))
             elif submit is None or submit[0] < self.log.last_start(prefix):
-                # submitted again only up to max_extra times (decision of
+                # submitted again only up to MAX_SUBMISSIONS times (decision of
                 # 2026-12-12; the error handling, later, will retry a few
                 # times by itself before stopping the run)
                 times = self.log.submissions(prefix, phase, name)
-                if times > self.config.max_extra:
+                if times >= MAX_SUBMISSIONS:
                     raise Failed(f"{phase}/{name}: submitted {times} times "
-                                 f"(at most 1 + max_extra = {1 + self.config.max_extra})")
+                                 f"(at most {MAX_SUBMISSIONS})")
                 missing.append((calc, name))
             else:
                 why = "; ".join(output.problems) if output else \
@@ -478,8 +491,9 @@ class Replay:
         """A convergence sweep of `parameter` ("ecut" or "kpoints") from `start`,
         with the other parameter `fixed`. Returns (chosen value, most converged
         value computed). Points: start + i * step (same step as the input,
-        config.CutoffSweep / KpointSweep), first nstep + 1 of them, then one
-        more at a time (convergence.next_step) while none is converged. The
+        config.CutoffSweep / KpointSweep), first nstep + 1 of them, then
+        config.EXTRA_POINTS more at a time, in one job array (convergence.next_step),
+        while none is converged, at most max_extra times. The
         pressure counts only after a fit and with volume_percent (pressure_tol)."""
         config = self.config
         if parameter == "ecut":
@@ -490,13 +504,14 @@ class Replay:
             sweep = replace(config.kpoints, start=tuple(start))
             calc = lambda i: Calc("scf", fixed, sweep.grid(i), structure)    # noqa: E731
             value = sweep.grid
-        n_initial = n = sweep.nstep + 1
+        n = sweep.nstep + 1
+        extensions = 0
         while True:
             outputs = self.group(phase, [calc(i) for i in range(n)])
             energies = [o.energy_per_atom * 1000 for o in outputs]           # meV/atom
             pressures = [o.pressure for o in outputs]
             index = converged_index(energies, pressures, config.energy_tol, self.pressure_tol)
-            action, detail = next_step(index, n, n_initial, config.max_extra)
+            action, detail = next_step(index, extensions, config.max_extra)
             # one record per sweep: the last complete iteration replaces the others
             self.records = [r for r in self.records
                             if (r.phase, r.kind) != (phase, f"{parameter}_sweep")]
@@ -508,7 +523,8 @@ class Replay:
                 return value(detail), value(n - 1)
             if action == "failed":
                 raise Failed(f"{phase}: {parameter} {detail}")
-            n += 1
+            extensions = detail
+            n += EXTRA_POINTS
 
     def recheck(self, phase, structure, ecut, kpoints, ecut_max, kpoints_max):
         """Is the convergence kept at this structure? Computes (E*, K*), (Emax, K*)
@@ -686,7 +702,8 @@ class Replay:
             structure=at, relax_passes=relax_passes, eos_passes=eos_passes,
             bulk_energies=tuple(o.energy for o in checked),
             bulk_pressures=tuple(o.pressure for o in checked), atom_energies=atom_energies,
-            atom_magnetizations=moments, crystal_magnetization=checked[0].abs_magnetization)
+            atom_magnetizations=moments, crystal_magnetization=checked[0].abs_magnetization,
+            crystal_total=checked[0].magnetization)
 
     def start_at_v0(self, centre, outputs, v0, point_kind):
         """The structure at V0 where the calculations at V0 start: with vc-relax

@@ -51,13 +51,13 @@ Every entry of [input_template.yaml](input_template.yaml) is explained in the fi
 | `pseudo_dir`, `pseudos` | folder and one UPF file per element |
 | `outdir` | where pw.x writes its big temporary files, e.g. `$SCRATCH/xbulk`: one folder per calculation, never removed by XBulk |
 | `dual` | ecutrho / ecutwfc: usually 4 (norm-conserving), 8–12 (ultrasoft, PAW). The results file reminds you what the UPF files suggest |
-| `spin` | `none`, `collinear`, `noncollinear` (with spin-orbit); `starting_magnetization` if needed |
+| `spin` | `none`, `collinear`, `noncollinear` (with spin-orbit); `starting_magnetization` if needed (by element or by tag); `magnetization_angles` (noncollinear only) |
 | `mode` | what is computed, see below |
-| `convergence` | the two sweeps (start, step, nstep), tolerances (`energy_meV_atom`; optional `volume_percent`), `max_extra` |
+| `convergence` | the two sweeps (start, step, nstep), tolerances (`energy_meV_atom`; optional `volume_percent`), `max_extra` (extensions of 3 points, default 3) |
 | `eos` | number of volumes and their range around the centre |
 | `isolated_atoms` | for the cohesive energy: `tot_magnetization`, the moment of each free atom (Hund's rule: Au 1, C 2), fixed in collinear, expected in noncollinear; `image_distance` (Å): the box is orthorhombic, d × 1.05 d × 1.10 d, with d this distance to the images |
 | `thresholds`, `qe` | pw.x settings: already written at XBulk's defaults; change what you need |
-| `max_restarts` | restarts of a calculation stopped by `max_seconds` (default 20), see section 3 |
+| `max_restarts` | restarts of a calculation stopped by `max_seconds` (default 10), see section 3 |
 | `cluster` | your job script, see section 3 |
 
 Filled examples: [examples/Au_fcc.yaml](examples/Au_fcc.yaml) (mode scf) and
@@ -84,7 +84,8 @@ Filled examples: [examples/Au_fcc.yaml](examples/Au_fcc.yaml) (mode scf) and
 - A point of a sweep is converged when at least 3 later points have been computed and the
   point and all later ones are within `energy_meV_atom` of the last, most converged point
   (|E − E_last|; the pressure, when it counts, the same way). The first converged point is
-  chosen. Until there is one, points are added with the same step, at most `max_extra`.
+  chosen. Until there is one, the sweep is extended by 3 points with the same step, computed
+  together (one job array: one wait in the queue), at most `max_extra` times (default 3).
 - The pressure: a pressure error dP moves V₀ by dV/V = dP / B₀, so a tolerance on the volume
   is a tolerance on the pressure, B₀ × `volume_percent`: 1.65 kbar for Au (165 GPa) with
   0.1 %, 0.02 kbar for graphite without van der Waals (B₀ ≈ 2 GPa), below the numerical
@@ -137,6 +138,32 @@ of the template. If an atom does not converge, add there the scf **algorithm** o
 (`mixing_beta`, `mixing_mode`, `mixing_ndim`, `diagonalization`): the physics stays the same
 for every element. These settings are not in the names of the atoms: to recompute them,
 delete the run's `6_atoms` folder and `XBulk run` again with the same prefix.
+
+**Antiferromagnets and ferrimagnets: tags.** In the positions an atom may be written with a
+**tag** instead of its element, exactly as pw.x wants a species label: the element plus a
+suffix starting with a digit, `_` or `-`, at most 3 characters (`Fe1`, `Fe2`, `Ni_`; `Co`
+stays cobalt). Every tag is one pw.x species with its own `starting_magnetization` (and
+`magnetization_angles` in noncollinear). Pseudopotentials and isolated atoms stay per element.
+You build the magnetic cell; e.g. bcc Cr antiferromagnetic:
+
+```yaml
+structure:
+  bravais: sc
+  a: 2.88
+  positions_crystal: [[Cr1, 0, 0, 0], [Cr2, 0.5, 0.5, 0.5]]
+pseudos: {Cr: Cr.upf}
+starting_magnetization: {Cr1: 0.5, Cr2: -0.5}     # {Cr: 0.5} would give both 0.5
+```
+
+The species order (index i of `starting_magnetization(i)`, `angle1(i)`) is the order in which the
+tags first appear; the results file lists the species with their start. The moments per site
+are not read from pw.x's output yet (later): look at the `.pwo` ("Magnetic moment per site").
+The results file gives the absolute and the total magnetization at V₀: an antiferromagnet has
+total ≈ 0, and if the start was compensated but the total is more than half of the absolute one, a
+NOTE says that the antiferromagnetic order was lost.
+
+**Hubbard U (DFT+U) is not supported yet**: oxides with localized d or f electrons (NiO, MnO)
+come out as plain PBE gives them (PLAN.md, section 6, "Open: Hubbard U").
 
 **The crystal's `starting_magnetization`: in doubt, start magnetic.** With every value 0 a
 magnetic state can never appear (it is a constraint, not a guess); a magnetic start can lose its
@@ -240,7 +267,7 @@ A calculation that ends without a good output (pw.x error, not converged, killed
 output) stops the run: the log says which one and why (`FAILED ...`). Look at its `.pwo`
 and at `slurm-<job>_<task>.out` in its phase folder, fix what is needed (input, job script),
 then `XBulk run Si.yaml` again: the good calculations are kept, the failed ones are
-submitted again. A calculation is submitted at most 1 + `max_extra` times in all (the
+submitted again. A calculation is submitted at most 11 times in all (the
 restarts after `max_seconds` do not count). A calculation that FAILED after `max_restarts`
 restarts goes on from where it is at the next `XBulk run` (give more `--time` or a larger
 `max_restarts`).

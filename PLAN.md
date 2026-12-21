@@ -83,7 +83,8 @@ responsibility of the input to the user.
 - **dual is the user's choice**: the UPF files are read only by `output.upf_note`, for a note
   in the results file (kind of pseudopotential, suggested cutoffs if the file has them).
 - **Failures** stop the run (`FAILED` in the log). `XBulk run` restarts it: good calculations
-  kept, failed ones submitted again, each calculation at most 1 + `max_extra` times in all.
+  kept, failed ones submitted again, each calculation at most `workflow.MAX_SUBMISSIONS` = 11
+  times in all (was 1 + max_extra until 2026-12-18).
   The handling of errors (automatic retries, a few, then stop) is a later phase.
 - **Restarts after max_seconds** (2026-12-15, as XSurf and the user's `scripts/true_restart.sh`):
   a calculation stopped by pw.x at `max_seconds` (`workflow.restartable`: "Maximum CPU time
@@ -91,7 +92,7 @@ responsibility of the input to the user.
   again with the same input and `restart_mode = 'restart'`, same name and outdir; its stopped
   output kept as `<name>.part<k>.pwo`; log `SUBMIT <job>_<task> restart <k>`; at most
   `max_restarts` (default 10, user 2026-12-17; was 20) per `XBulk run` (`log.Log.restarts`),
-  not counted in `max_extra`; after a FAILED for too many restarts, `XBulk run` goes on
+  not counted in those submissions; after a FAILED for too many restarts, `XBulk run` goes on
   restarting. Every kind (scf too). A stop with "convergence NOT achieved" in the output is
   not restarted. Checked on the cluster (vdw_prove, 2026-12-16): pw.x numbers the scf iterations
   on across a restart (#489 → #979) but counts electron_maxstep and nstep per job; the user's
@@ -137,10 +138,12 @@ later ones are within the tolerance of the LAST, most converged one (user, 2026-
 then the spread max − min, stricter by up to 2×): |E_j − E_last| < `energy_meV_atom` and, only at
 V₀ and only with `volume_percent`, |P_j − P_last| < the pressure tolerance
 (`workflow.Replay.pressure_tol`, below; otherwise it is infinite). On the Au k-points of
-`Au_Interface/step_2`: k = 16 (stopping at 20; the spread rule gave 19, stopping at 22). The plots
+`Au_Interface/step_2`: k = 19 stopping at 22 with 3 points per extension (one point at a time:
+16, stopping at 20; the spread rule: 19, stopping at 22). The plots
 show the tolerance as a band centred on the last point (± tol on the differences from it), the pressure
-band only where the pressure counts. The first converged point is chosen. Otherwise one point is added with the same
-step, at most `max_extra`. Why not neighbours: in the Au data (`Au_Interface/step_2`) the pressure
+band only where the pressure counts. The first converged point is chosen. Otherwise the sweep is extended by
+`config.EXTRA_POINTS` = 3 points with the same step, in ONE job array (user, 2026-12-18, as
+XSurf: one wait in the queue instead of three), at most `max_extra` extensions (default 3). Why not neighbours: in the Au data (`Au_Interface/step_2`) the pressure
 changes by 0.05 kbar from k = 16 to 18 but is still 0.59 kbar away from k = 32 (tests/test_convergence.py).
 
 ### Pressure: energy-only sweeps, optional criterion at V₀ (decisions of 2026-12-15)
@@ -291,6 +294,21 @@ cubic crystals with atoms fixed by symmetry the two are equal.
   non-magnetic with these settings, next time a non-magnetic start gives the same result,
   faster), and "non-magnetic by construction" when every starting_magnetization is 0.
 
+### Tags: antiferromagnets and ferrimagnets (user, 2026-12-18)
+
+- An atom may be written with a **tag** as pw.x allows (element + suffix starting with a digit,
+  `_` or `-`, ≤ 3 characters: `Fe1`, `Ni_`; `config.TAG`, `config.element_of`). Each tag is one
+  pw.x species: ASE knows only elements (`structure.build_atoms` gives it the element), and
+  `qe_input._set_species` rewrites ATOMIC_SPECIES (tag, mass and pseudo of its element), ntyp
+  and the labels of ATOMIC_POSITIONS. Species order = first appearance (`Config.species`).
+- `pseudos`, `isolated_atoms.tot_magnetization`: per element. `starting_magnetization` and
+  `magnetization_angles` (new, noncollinear only: pw.x's angle1(i), angle2(i) in degrees): per
+  tag, an element key for all its tags (`config.by_tag`). The isolated atoms get no angles.
+- pw.x prints the tags back: relaxes keep them (`structure.relaxed_structure` compares tags);
+  `Result.composition` counts by element (cohesive energy).
+- LATER (user): the moments per site from pw.x's output (no real AFM output yet, leonardo down),
+  (the NOTE on a lost order uses the total magnetization, 2026-12-21); Hubbard U (section 6, on hold).
+
 ## 3. Conventions
 
 - Internal units Å and eV; ecutwfc, ecutrho, degauss in Ry; pressure kbar; B₀ GPa.
@@ -342,21 +360,41 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
 
 - Slim rewrite, five steps, each committed by the user: 1 input (config, qe_input, template,
   examples), 2 slurm, 3 log + workflow + fake cluster, 4 daemon + cli, 5 output + docs.
-- Never run on a real cluster yet. Next, on the test cluster: `./install.sh`, a small Au fcc run
-  (`examples/Au_fcc.yaml` with a short sweep) up to `DONE`; the daemon across a logout; a deliberate
-  `scancel` (the run stops, `XBulk run` restarts it); `examples/Au_hex.yaml` (c/a must stay √6).
-  Then: the error-handling phase (which errors pw.x and SLURM really give, a few automatic retries).
+- Run on leonardo since 2026-12-14 (`TESI/prove_XBulk`): Au fcc, graphite and Si reached `DONE`.
+  Not run with a real pw.x yet: the tags (`limits/lim_Cr_afm.yaml`) and the extensions of 3 points.
+  Next: the limit tests; then the error-handling phase (which errors pw.x and SLURM really give, a
+  few automatic retries).
 - To check with a real pw.x: reproduce `step_1` (a = 4.0889322 Å, ecut 100, k 16:
   E = −295.45056554 Ry, P = 19.49 kbar), "Noncollinear calculation with spin-orbit" in the output
   with `spin: noncollinear`, the cost of a vc-relax `shape` at a volume that is already relaxed.
 
-### Additions of 2026-12-17 (written, awaiting the user's commit)
+### Open: Hubbard U (user, 2026-12-21: on hold, to be studied first)
+
+- Why it would help: PBE delocalizes localized d / f electrons too much (self-interaction):
+  gaps and moments of NiO, MnO, FeO are wrong. Why not now: the thesis has metals (Au, Ni, Rh)
+  and CH4, NH3, H2O, no localized d / f shell; the tags already give a chosen magnetic order.
+- How pw.x takes it (since 7.1): the card `HUBBARD {ortho-atomic}` with lines `U Fe1-3d 4.6` (eV),
+  keyed by species label, so by tag. A possible input: `hubbard: {projectors: ortho-atomic,
+  U: {Fe-3d: 4.6}}`, an element valid for all its tags (`config.by_tag`).
+- To decide after studying it: where U comes from (the user, literature, or linear response with
+  hp.x); the same U in bulk and slab (XSurf); U or not in the isolated atom of the cohesive
+  energy; metastable occupations (different states along the E(V)); noncollinear on 7.4.1 (to test).
+
+### Additions of 2026-12-21
+
+- **Lost antiferromagnetic order** (`output.compensated_start`, `output.magnetization_lines`,
+  `workflow.Result.crystal_total`): the results file gives total and absolute magnetization at V0;
+  NOTE if the start was compensated (per element, angles included) and |total| >
+  `output.LOST_ORDER` = 0.5 x absolute. A small total does not prove the order: the moments per
+  site do (later).
+
+### Additions of 2026-12-17 (committed)
 
 - **Plots** and **cost** (section 1), `XBulk plot`; `max_restarts` default 10 (section 1,
   Restarts; a cap of electron_maxstep / nstep across restarts was written and removed: user). Later (the user's list): the
   results of XBulk passed to XSurf directly, a comparison of runs, the error handling.
 
-### Additions of 2026-12-16 (written, awaiting the user's commit)
+### Additions of 2026-12-16 (committed)
 
 - **Orthorhombic box of the isolated atoms**, d × 1.05 d × 1.10 d (section 2, cohesive energy):
   calculation names `<prefix>_atom_<El>_ecut_<e>_a_12.0000_b_12.6000_c_13.2000_k_1_1_1`, so the

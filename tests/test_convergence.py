@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from XBulk.config import EXTRA_POINTS
 from XBulk.convergence import converged_index, next_step, pressure_tolerance
 from XBulk.parser import read_output
 
@@ -59,37 +60,39 @@ def test_bad_input(energies, pressures):
 
 # --------------------------------------------------------------------- next_step
 
-@pytest.mark.parametrize("index, n_points, expected", [
-    (3, 9, ("done", 3)),
-    (None, 9, ("extend", 9)),        # 6 initial + 3 added < 10: one more, number 9
-    (None, 15, ("extend", 15)),      # 9 added
+@pytest.mark.parametrize("index, extensions, expected", [
+    (3, 0, ("done", 3)),
+    (None, 0, ("extend", 1)),        # the first extension of 3 points
+    (None, 2, ("extend", 3)),        # the third (max_extra = 3)
 ])
-def test_next_step(index, n_points, expected):
-    assert next_step(index, n_points, n_initial=6, max_extra=10) == expected
+def test_next_step(index, extensions, expected):
+    assert next_step(index, extensions, max_extra=3) == expected
 
 
 def test_next_step_gives_up():
-    action, message = next_step(None, 16, n_initial=6, max_extra=10)
-    assert action == "failed" and "max_extra = 10" in message
+    action, message = next_step(None, 3, max_extra=3)
+    assert action == "failed"
+    assert "after 3 extensions of 3 points (max_extra = 3)" in message
 
 
 # ------------------------------------------- the real Au data quoted in PLAN.md
 
 def simulate(points, start, energy_tol=1.0, pressure_tol=0.5, max_extra=30):
     """Run the rule as the orchestrator will: compute the first `start`
-    points, then add one at a time while next_step says "extend".
+    points, then add EXTRA_POINTS (3) at a time while next_step says "extend".
     points: [(value, energy meV/atom, pressure kbar), ...] in sweep order.
     Returns (chosen value, last value computed)."""
-    n = start
+    n, extensions = start, 0
     while True:
         energies = [p[1] for p in points[:n]]
         pressures = [p[2] for p in points[:n]]
         action, result = next_step(converged_index(energies, pressures, energy_tol,
-                                                   pressure_tol), n, start, max_extra)
+                                                   pressure_tol), extensions, max_extra)
         if action == "done":
             return points[result][0], points[n - 1][0]
         assert action == "extend"
-        n += 1
+        extensions = result
+        n += EXTRA_POINTS
 
 
 def au_points(folder, names):
@@ -111,11 +114,15 @@ def test_au_cutoff_sweep():
 
 @pytest.mark.skipif(not OLD.is_dir(), reason="old calculations not available")
 def test_au_kpoint_sweep():
-    """PLAN.md, section 2: k = 16, stopping at k = 20 (sweep 10, 11, ... from 4 points).
-    With the spread rule (until 2026-12-17) it was k = 19, stopping at 22."""
+    """PLAN.md, section 2: sweep 10, 11, ... from 4 points. Adding one point at a
+    time (until 2026-12-18) it stopped at k = 20 and chose 16; with 3 points per
+    extension (user, 2026-12-18) the sweep stops at 22, and against k = 22 the
+    first point with every later one within 1 meV/atom and 0.5 kbar is 19: the
+    answer of the rule depends on the last point computed (the k-points of a
+    metal oscillate). With the spread rule (until 2026-12-17): 19, stopping at 22."""
     points = au_points("step_2", [(n, f"Au_bulk_fcc_conv_ecut_alat_k_{n}")
                                   for n in range(10, 33)])
-    assert simulate(points, start=4) == (16, 20)
+    assert simulate(points, start=4) == (19, 22)
 
 
 # ------------------------------------------------- tolerance in P, energy only

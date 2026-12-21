@@ -65,6 +65,17 @@ SPIN = {
 # or Cartesian coordinates in Angstrom (converted by structure.build_atoms).
 POSITION_KEYS = {"positions_crystal": "crystal", "positions_angstrom": "angstrom"}
 
+# Tags of the atoms (user, 2026-12-18): in the positions an atom is written with
+# its element ("Fe") or with a TAG as pw.x allows it, the element followed by a
+# suffix ("Fe1", "Fe2", "Fe_", "Cr-a"), at most 3 characters in all. Every tag is
+# one pw.x species (ATOMIC_SPECIES): e.g. the two sublattices of an
+# antiferromagnet, Fe1 with starting magnetization +0.5 and Fe2 with -0.5. The
+# suffix must start with a digit, "_" or "-", so that "Co" is cobalt and not
+# C + "o" (pw.x would read it the same way; a letter right after the symbol is
+# refused here). element_of reads the element of a tag with this pattern.
+TAG = re.compile(r"^([A-Z][a-z]?)([0-9_-][0-9A-Za-z_-]*)?$")
+TAG_LENGTH = 3                 # pw.x's limit on the length of a species label
+
 # pw.x namelists (the "&..." blocks) of the "qe" section; qe_input._settings
 # fills the same five.
 NAMELISTS = ("control", "system", "electrons", "ions", "cell")
@@ -127,6 +138,13 @@ MAX_SECONDS_FRACTION = 0.9
 # one calculation, enough for a costly relax. electron_maxstep and nstep keep
 # pw.x's meaning (per job: the user's choice, 2026-12-17).
 DEFAULT_MAX_RESTARTS = 10
+
+# Extensions of a sweep that has no converged point (workflow.Replay.sweep,
+# convergence.next_step; user, 2026-12-18, as XSurf): each one adds
+# EXTRA_POINTS points with the same step, computed together (one job array: one
+# wait in the queue instead of three); at most max_extra extensions, then FAILED.
+EXTRA_POINTS = 3
+DEFAULT_MAX_EXTRA = 3
 
 
 class ConfigError(ValueError):
@@ -195,14 +213,15 @@ class Config:
     pseudos: dict                  # element -> file name; -> qe_input.pw_input
     dual: float                    # ecutrho / ecutwfc; -> qe_input._settings
     spin: str                      # key of SPIN; -> qe_input._settings
-    starting_magnetization: dict   # {} if not given; -> qe_input._set_magnetization
+    starting_magnetization: dict   # tag or element -> value; {} if not given (by_tag);
+                                   # -> qe_input._set_magnetization
     mode: str                      # key of MODES
     ecutwfc: CutoffSweep
     kpoints: KpointSweep
     energy_tol: float              # meV/atom, convergence rule (convergence.converged_index)
     volume_tol: float | None       # percent: |dV0/V0| tolerated at V0 (convergence.pressure_tolerance);
                                    # None: the pressure is only reported (workflow.Replay.pressure_tol)
-    max_extra: int                 # points that may be added to a sweep (convergence.next_step)
+    max_extra: int                 # extensions of EXTRA_POINTS points of a sweep (convergence.next_step)
     max_restarts: int              # restarts of a calculation stopped by max_seconds (workflow.Replay.group)
     eos_points: int                # number of volumes of the E(V)
     volume_range: float            # 0.05: volumes from 0.95 to 1.05 x the centre
@@ -220,12 +239,24 @@ class Config:
     # with the user's isolated_atoms.electrons over it (workflow.Replay.calc_config)
     atom_electrons: dict = field(default_factory=lambda: dict(ATOM_ELECTRONS))
     source: Path | None = None     # the YAML file that was read
+    # tag or element -> (angle1, angle2) in degrees: the direction of the starting
+    # moment with spin noncollinear (by_tag; qe_input._set_magnetization); {} if not given
+    magnetization_angles: dict = field(default_factory=dict)
 
     @property
     def elements(self):
-        """The elements of the crystal, in order of first appearance."""
+        """The elements of the crystal (tags read by element_of), in order of
+        first appearance: the keys of pseudos and isolated_atoms."""
         # dict.fromkeys removes repeated elements and keeps the order
-        return tuple(dict.fromkeys(symbol for symbol, _ in self.structure.positions))
+        return tuple(dict.fromkeys(element_of(tag) for tag, _ in self.structure.positions))
+
+    @property
+    def species(self):
+        """The tags of the crystal in order of first appearance: one pw.x species
+        each, and this order is their index i in starting_magnetization(i),
+        angle1(i), ... (qe_input._set_species, _set_magnetization). Without tags
+        the same as elements."""
+        return tuple(dict.fromkeys(tag for tag, _ in self.structure.positions))
 
     @property
     def run_folder(self):
@@ -262,6 +293,30 @@ class Config:
 
 
 # --------------------------------------------------------------------- helpers
+
+def element_of(tag):
+    """The element of an atom's tag: "Fe1" -> "Fe", "Cr-a" -> "Cr", "Co" -> "Co"
+    (TAG). ConfigError if the tag is longer than TAG_LENGTH or its symbol is not
+    an element. Used by Config.elements, load_config, structure.build_atoms,
+    qe_input._set_species, workflow.Result.composition."""
+    from ase.data import chemical_symbols
+    match = TAG.match(str(tag))
+    if len(str(tag)) > TAG_LENGTH or match is None or match[1] not in chemical_symbols[1:]:
+        raise ConfigError(f"structure: {tag!r} is not an element or a tag of one (element + "
+                          f"suffix starting with a digit, _ or -, at most {TAG_LENGTH} "
+                          "characters, e.g. Fe1)")
+    return match[1]
+
+
+def by_tag(values, tag):
+    """The value of a per-tag entry (starting_magnetization, magnetization_angles)
+    for one tag: its own value, else the value of its element, else None
+    ({"Fe": 0.5} applies to Fe1 and Fe2; {"Fe1": 0.5, "Fe2": -0.5} sets each).
+    Used by qe_input._set_magnetization."""
+    if tag in values:
+        return values[tag]
+    return values.get(element_of(tag))
+
 
 def walltime_seconds(script):
     """Seconds of the "#SBATCH --time=..." (or "-t ...") line of a job script,
@@ -366,7 +421,7 @@ def load_config(path, check_pseudos=True):
     Optional entries get their default:
     prefix (file name), starting_magnetization ({}), energy tolerance
     (1 meV/atom), volume_percent (None: the pressure is only reported),
-    max_extra (10), max_restarts (DEFAULT_MAX_RESTARTS), eos (9 points, 0.05),
+    max_extra (DEFAULT_MAX_EXTRA), magnetization_angles ({}), max_restarts (DEFAULT_MAX_RESTARTS), eos (9 points, 0.05),
     thresholds (THRESHOLDS), qe ({}), run_dir (the YAML's folder),
     isolated_atoms.electrons (ATOM_ELECTRONS, the user's keys over it).
     """
@@ -376,7 +431,8 @@ def load_config(path, check_pseudos=True):
     _need(data, REQUIRED, path.name)
 
     structure = _structure(data["structure"])
-    elements = tuple(dict.fromkeys(symbol for symbol, _ in structure.positions))
+    # element_of: the element of each tag (ConfigError for a wrong one)
+    elements = tuple(dict.fromkeys(element_of(tag) for tag, _ in structure.positions))
 
     # pseudopotentials: one existing file per element (the file is not read)
     pseudo_dir = _folder(data["pseudo_dir"], base)
@@ -424,13 +480,15 @@ def load_config(path, check_pseudos=True):
         dual=float(data["dual"]),
         spin=data["spin"],
         starting_magnetization=_given(data.get("starting_magnetization")),
+        magnetization_angles={k: tuple(float(a) for a in v) for k, v in
+                              _given(data.get("magnetization_angles")).items()},
         mode=data["mode"],
         ecutwfc=CutoffSweep(float(ecut["start"]), float(ecut["step"]), int(ecut["nstep"])),
         kpoints=KpointSweep(tuple(int(n) for n in kpts["start"]), int(kpts["step"]),
                             int(kpts["nstep"])),
         energy_tol=float(conv.get("energy_meV_atom", 1.0)),
         volume_tol=float(conv["volume_percent"]) if "volume_percent" in conv else None,
-        max_extra=int(conv.get("max_extra", 10)),
+        max_extra=int(conv.get("max_extra", DEFAULT_MAX_EXTRA)),
         max_restarts=int(data.get("max_restarts", DEFAULT_MAX_RESTARTS)),
         eos_points=int(eos.get("n_points", 9)),
         volume_range=float(eos.get("volume_range", 0.05)),

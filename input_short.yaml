@@ -13,14 +13,17 @@ structure:                         # R  bravais + parameters, OR cell_vectors
   beta:
   gamma:
   cell_vectors:                    #    3 rows [x, y, z], Angstrom
-  positions_crystal:               #    rows [Element, x, y, z], crystal coordinates; OR:
-  positions_angstrom:              #    rows [Element, x, y, z], Angstrom
+  positions_crystal:               #    rows [Element or tag, x, y, z], crystal coordinates; OR:
+  positions_angstrom:              #    rows [Element or tag, x, y, z], Angstrom
+                                   #    tag = element + suffix (digit, _ or -), <= 3 characters:
+                                   #    Fe1, Fe2 = two pw.x species of Fe (antiferromagnet); template
 
 pseudo_dir:                        # R  folder of the UPF files
-pseudos:                           # R  {Element: file, ...}
+pseudos:                           # R  {Element: file, ...} (per element, also with tags)
 dual:                              # R  ecutrho / ecutwfc: 4 NC, 8-12 US/PAW
 spin:                              # R  none | collinear | noncollinear (with spin-orbit)
-starting_magnetization:            # O  {Element: -1..1}; in doubt magnetic (template)
+starting_magnetization:            # O  {Element or tag: -1..1}; in doubt magnetic (template)
+magnetization_angles:              # O  {Element or tag: [angle1, angle2]}, degrees; noncollinear only
 isolated_atoms:                    # R  for the cohesive energy
   tot_magnetization:               # R  {Element: Bohr magnetons}, Hund, e.g. {Au: 1}: fixed (collinear) / expected (noncollinear)
   image_distance:                  # R  Angstrom between the atom and its images (box d x 1.05d x 1.10d), e.g. 12
@@ -40,7 +43,7 @@ convergence:                       # R
     nstep: 5                       #    nstep + 1 grids
   energy_meV_atom: 1.0             # O  tolerance, meV/atom
   volume_percent:                  # O  e.g. 0.1 (%): pressure also a criterion at V0 (= B0 x this); none: only reported
-  max_extra: 10                    # O  points that may be added to a sweep
+  max_extra: 3                     # O  extensions of 3 points of a sweep (one job array each)
 
 eos:                               # O
   n_points: 9                      #    volumes of the E(V)

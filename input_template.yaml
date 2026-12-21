@@ -119,8 +119,33 @@ structure:
   # ---------------------------------------------------------------------------
   # The atoms: EITHER positions_crystal OR positions_angstrom.
   # ---------------------------------------------------------------------------
-  # Syntax: one row per atom,  - [Element, x, y, z]
+  # Syntax: one row per atom,  - [Element or tag, x, y, z]
   #   Element: chemical symbol (Au, not AU); each element needs a pseudopotential.
+  #   Tag (user, 2026-12-18): the element followed by a suffix, written exactly as
+  #   pw.x wants a species label: Fe1, Fe2, Ni_, O3, ... AT MOST 3 CHARACTERS
+  #   in all (pw.x's limit). The suffix must start with a digit, "_" or "-":
+  #   XBulk reads the element as the symbol before it (config.element_of), so
+  #       Fe1, Fe2, Fe_, Cr- -> Fe, Fe, Fe, Cr        Co -> cobalt, never C + "o"
+  #       Fea (a letter after the symbol), Fe12 (4 characters), fe1 -> refused.
+  #   What a tag is for: every tag is ONE pw.x species (a row of ATOMIC_SPECIES)
+  #   with its own starting magnetization (and angles, see below). Atoms of one
+  #   element written with two tags are two species: the two sublattices of an
+  #   antiferromagnet (Fe1 up, Fe2 down), or of a ferrimagnet (different
+  #   moments). Without tags (only elements) nothing changes: one species per
+  #   element, as always.
+  #   Pseudopotentials and isolated atoms stay per ELEMENT: Fe1 and Fe2 use the
+  #   pseudopotential of Fe, and the cohesive energy counts them as Fe.
+  #   The order of the species is the order in which each tag first appears in
+  #   these rows: species i of pw.x (starting_magnetization(i), angle1(i), ...).
+  #   The magnetic cell is YOURS to build: an antiferromagnet needs a cell that
+  #   contains both sublattices, e.g. bcc Cr (one atom in the bcc primitive
+  #   cell) antiferromagnetic = simple cubic with two atoms:
+  #     bravais: sc
+  #     a: 2.88
+  #     positions_crystal:
+  #       - [Cr1, 0.0, 0.0, 0.0]
+  #       - [Cr2, 0.5, 0.5, 0.5]
+  #   with starting_magnetization: {Cr1: 0.5, Cr2: -0.5} (below).
   # positions_crystal:  fractions of the three PRIMITIVE vectors (x a1 + y a2 + z a3)
   # positions_angstrom: Cartesian coordinates in Angstrom, same axes as the cell
   # What XBulk does (structure.build_atoms): Angstrom are converted to crystal
@@ -138,7 +163,8 @@ structure:
 # pseudo_dir, pseudos                                        REQUIRED
 # =============================================================================
 # Syntax:   pseudo_dir: <folder>
-#           pseudos: {Element: file name, ...}      one entry per element
+#           pseudos: {Element: file name, ...}      one entry per ELEMENT (also
+#                    with tags: Fe1 and Fe2 both use the file of Fe)
 # A relative folder starts from the folder of THIS file; "~" and $VARIABLES work.
 # What XBulk does: checks that each file exists, and writes the folder in the
 # pw.x inputs. The files are NOT read to decide anything: only the results file
@@ -179,10 +205,17 @@ spin:
 # =============================================================================
 # starting_magnetization                                     OPTIONAL
 # =============================================================================
-# Syntax:   starting_magnetization: {Element: value, ...}
-# Values from -1 (all spins down) to 1 (all up); elements left out start at 0.
-# Written as starting_magnetization(i), i = position of the element in
+# Syntax:   starting_magnetization: {Element or tag: value, ...}
+# Values from -1 (all spins down) to 1 (all up); species left out start at 0.
+# A key may be an ELEMENT or a TAG (see structure): an element gives its value to
+# every tag of that element that has no value of its own (config.by_tag):
+#   {Fe: 0.5}                every Fe (Fe, Fe1, Fe2, ...) at 0.5: ferromagnet
+#   {Fe1: 0.5, Fe2: -0.5}    two sublattices with opposite moments: antiferromagnet
+#   {Fe: 0.5, Fe2: -0.3}     Fe1 at 0.5 (from Fe), Fe2 at -0.3: ferrimagnet
+# Written as starting_magnetization(i), i = position of the species (tag) in
 # ATOMIC_SPECIES (qe_input._set_magnetization: ASE would write 0.0).
+# An antiferromagnet whose moments are along z needs only these signs, also with
+# spin noncollinear; magnetization_angles (below) only for other directions.
 # The rule (PLAN.md, 2026-12-15): IN DOUBT, START MAGNETIC. Every value 0 is not
 # a starting point but a constraint: a magnetic state can never appear (in
 # noncollinear pw.x then has no magnetization density at all). A magnetic start
@@ -191,7 +224,26 @@ spin:
 # these settings, and a start with 0 gives the same result: ~10x faster in
 # noncollinear, ~2x with spin none instead of collinear). Leave it empty (or 0)
 # only for systems known to be non-magnetic.
-starting_magnetization:                  # e.g. {Fe: 0.5}
+starting_magnetization:                  # e.g. {Fe: 0.5}, or {Fe1: 0.5, Fe2: -0.5}
+
+
+# =============================================================================
+# magnetization_angles                                       OPTIONAL
+# =============================================================================
+# Syntax:   magnetization_angles: {Element or tag: [angle1, angle2], ...}
+# Only with spin: noncollinear (ignored otherwise). The DIRECTION of the starting
+# moment of each species, in degrees (pw.x's angle1(i), angle2(i)):
+#   angle1  between the moment and the z axis (0 = along +z, 90 = in the xy
+#           plane, 180 = along -z);
+#   angle2  of its projection in the xy plane, from the x axis.
+# The length is starting_magnetization; keys as there (an element for all its
+# tags, a tag for itself). Species without angles: pw.x's defaults (0, 0), along z.
+# Examples:  {Fe: [90, 0]}                    every Fe moment along x
+#            {Cr1: [90, 0], Cr2: [90, 180]}   antiferromagnet in the xy plane
+#            (with starting_magnetization {Cr: 0.5}: same length, opposite directions)
+# With spin-orbit the energy depends on the direction (magnetic anisotropy) and
+# the direction lowers the symmetry of the crystal: pw.x finds it by itself.
+magnetization_angles:                    # e.g. {Fe1: [90, 0], Fe2: [90, 180]}
 
 
 # =============================================================================
@@ -323,8 +375,10 @@ mode:
 # The rule: a point is converged when at least 3 later points have been computed
 # and the point and ALL later ones are within energy_meV_atom of the LAST, most
 # converged point: |E_j - E_last| < energy_meV_atom (user, 2026-12-17). The chosen value is the first converged point. If none is
-# converged yet, one point is added with the same step, at most max_extra points
-# per sweep (then the run stops).
+# converged yet, the sweep is EXTENDED: 3 more points with the same step, all
+# computed together (one job array: one wait in the queue; user, 2026-12-18), at
+# most max_extra extensions (then the run stops: widen the sweep or relax the
+# tolerance). The rule is applied again when the 3 new points are done.
 #
 # The pressure: a pressure error dP moves the equilibrium volume by
 # dV0/V0 = dP / B0, so a tolerance on the VOLUME is a tolerance on the pressure:
@@ -357,7 +411,7 @@ convergence:
     nstep: 5                     # nstep + 1 grids
   energy_meV_atom: 1.0           # OPTIONAL, default 1.0 meV/atom
   volume_percent:                # OPTIONAL, e.g. 0.1 (%): the pressure is a criterion at V0
-  max_extra: 10                  # OPTIONAL, default 10: points that may be added to a sweep
+  max_extra: 3                   # OPTIONAL, default 3: extensions of 3 points of a sweep
 
 
 # =============================================================================

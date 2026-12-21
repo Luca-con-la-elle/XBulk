@@ -36,7 +36,9 @@ import time
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
-from .config import ANGLES
+import numpy as np
+
+from .config import ANGLES, EXTRA_POINTS, by_tag, element_of
 from . import log as run_log
 from .convergence import pressure_tolerance
 from .kpoints import spacings
@@ -58,6 +60,12 @@ NONCOLLINEAR_TOLERANCE = 0.25
 # is non-magnetic with these settings (magnetization_lines; user, 2026-12-15).
 # The order of MOMENT_TOLERANCE; a real moment is tenths of a Bohr magneton or more.
 VANISHED_MOMENT = 0.05
+
+# An antiferromagnetic start (compensated_start) should end with total
+# magnetization ~0; a total above this fraction of the absolute one means that
+# the order was lost, the moments are mostly parallel (magnetization_lines;
+# user, 2026-12-21). 1 = a perfect ferromagnet, 0 = a perfect antiferromagnet.
+LOST_ORDER = 0.5
 
 # Usual ecutrho / ecutwfc per kind of pseudopotential (UPF pseudo_type).
 USUAL_DUAL = {"NC": "4", "SL": "4", "US": "8-12", "PAW": "8-12"}
@@ -112,7 +120,28 @@ def _volume_error(dp, b0, volume_tol):
     return f"{abs(dp):8.4f} kbar = {percent:.3f} % of V0{note}"
 
 
-def magnetization_lines(spin, starting_magnetization, absolute, what="the crystal"):
+def compensated_start(config):
+    """True if the starting moments are those of an antiferromagnet: not all
+    zero, and summing to zero over the atoms of EACH element (vectors with
+    magnetization_angles in noncollinear, signs along z otherwise). Per element
+    because starting_magnetization is a fraction of the valence electrons: values
+    of different elements are different moments and do not cancel. A ferromagnet
+    or a ferrimagnet is False. Used by text, for the note on a lost order."""
+    sums, started = {}, False
+    for tag, _ in config.structure.positions:
+        value = by_tag(config.starting_magnetization, tag) or 0.0
+        polar, azimuth = 0.0, 0.0
+        if config.spin == "noncollinear":
+            polar, azimuth = np.radians(by_tag(config.magnetization_angles, tag) or (0.0, 0.0))
+        moment = value * np.array([np.sin(polar) * np.cos(azimuth),
+                                   np.sin(polar) * np.sin(azimuth), np.cos(polar)])
+        sums[element_of(tag)] = sums.get(element_of(tag), 0.0) + moment
+        started = started or value != 0
+    return started and all(np.linalg.norm(total) < 1e-6 for total in sums.values())
+
+
+def magnetization_lines(spin, starting_magnetization, absolute, what="the crystal",
+                        total=None, compensated=False):
     """The lines on the magnetization of `what` for the results file: its
     absolute magnetization and a note from the rule of PLAN.md (user,
     2026-12-15). The rule: in doubt, start magnetic. A start with every
@@ -122,6 +151,10 @@ def magnetization_lines(spin, starting_magnetization, absolute, what="the crysta
     can lose its moment; if it did, the system is non-magnetic with these
     settings, and the same result comes faster without the magnetization.
     spin: config.spin; absolute: Bohr mag. per cell or None (not computed).
+    total: the total magnetization (its length in noncollinear), written if given.
+    compensated: the start was antiferromagnetic (compensated_start): a NOTE if
+    total > LOST_ORDER x absolute, the scf went to a ferro- or ferrimagnetic
+    state. The opposite is not proof of the order: only the moments per site are.
     [] for spin none. Used by text (and by XSurf's output, copied)."""
     if spin == "none":
         return []
@@ -131,7 +164,8 @@ def magnetization_lines(spin, starting_magnetization, absolute, what="the crysta
                 "non-magnetic by construction, a magnetic state cannot appear)"]
     if absolute is None:
         return [f"magnetization of {what}: ? (not found in the pw.x output)"]
-    lines = [f"magnetization of {what}: absolute {absolute:.2f} Bohr mag per cell"]
+    lines = [f"magnetization of {what}: absolute {absolute:.2f} Bohr mag per cell"
+             + (f", total {total:.2f}" if total is not None else "")]
     if absolute < VANISHED_MOMENT:
         faster = ("starting_magnetization 0 (no magnetization density, time reversal: "
                   "~10x faster, and no scf noise of m(r) in a vacuum)"
@@ -140,6 +174,11 @@ def magnetization_lines(spin, starting_magnetization, absolute, what="the crysta
                      f"{what} is non-magnetic with these settings. Starting magnetic was "
                      f"right (in doubt, start magnetic); for this system {faster} gives the "
                      "same result.")
+    elif compensated and total is not None and total > LOST_ORDER * absolute:
+        lines.append(f"NOTE: the antiferromagnetic order was LOST: the start was compensated "
+                     f"but the total magnetization is {total:.2f} of {absolute:.2f} (absolute). "
+                     "The results are those of another magnetic state: look at the "
+                     "\"Magnetic moment per site\" in the .pwo files.")
     return lines
 
 
@@ -271,8 +310,22 @@ def text(config, result, plots=None):
     add(f"mode: {config.mode}    spin: {config.spin}    atoms per cell: {n}")
     add("pseudopotentials: " + ", ".join(f"{e} {config.pseudos[e]}" for e in config.elements)
         + f"  (folder {config.pseudo_dir})")
+    if config.species != config.elements:
+        # tags (config.TAG): one pw.x species each, in this order (index i of
+        # starting_magnetization(i), angle1(i), angle2(i))
+        def describe(i, tag):
+            start = by_tag(config.starting_magnetization, tag)
+            angles = by_tag(config.magnetization_angles, tag)
+            text = f"{i} {tag} ({element_of(tag)}"
+            text += f", start {start:g}" if start is not None else ""
+            text += (f", angles {angles[0]:g} {angles[1]:g}"
+                     if angles is not None and config.spin == "noncollinear" else "")
+            return text + ")"
+        add("species (tags): " + ", ".join(describe(i, tag) for i, tag in
+                                           enumerate(config.species, start=1)))
     for line in magnetization_lines(config.spin, config.starting_magnetization,
-                                    result.crystal_magnetization, "the crystal at V0"):
+                                    result.crystal_magnetization, "the crystal at V0",
+                                    result.crystal_total, compensated_start(config)):
         add(line)
 
     add("\n== Equilibrium (Birch-Murnaghan fit) ==")
@@ -293,7 +346,7 @@ def text(config, result, plots=None):
     for row in atoms.cell.array:
         add("    " + "  ".join(f"{x:12.6f}" for x in row))
     add("  atoms (crystal coordinates):")
-    for symbol, x in zip(atoms.get_chemical_symbols(), atoms.get_scaled_positions()):
+    for symbol, x in zip([tag for tag, _ in structure.positions], atoms.get_scaled_positions()):
         add(f"    {symbol:3s}" + "".join(f"{c:12.6f}" for c in x))
 
     coh, ecut_error, k_error = result.cohesive
@@ -370,7 +423,7 @@ def text(config, result, plots=None):
                                          spacings(atoms.cell.array, result.kpoints))
         + " 1/A")
     add(f"tolerances: {config.energy_tol:g} meV/atom (every sweep and recheck);"
-        f"  max_extra = {config.max_extra}")
+        f"  max_extra = {config.max_extra} extensions of {EXTRA_POINTS} points")
     if config.volume_tol is None:
         add("  pressure: not a criterion (no volume_percent): only reported above")
     else:

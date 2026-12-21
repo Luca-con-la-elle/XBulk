@@ -26,7 +26,7 @@ import re
 import numpy as np
 from ase.io.espresso import write_espresso_in
 
-from .config import ANGLES, LATTICE_PARAMETERS, NAMELISTS, SPIN
+from .config import ANGLES, LATTICE_PARAMETERS, NAMELISTS, SPIN, by_tag, element_of
 from .kpoints import check_grid
 from .lattice import volume
 from .structure import build_atoms
@@ -132,22 +132,63 @@ def _settings(config, ecutwfc, calculation, prefix, outdir, restart=False):
     return settings
 
 
-def _set_magnetization(text, values):
-    """Put the user's starting magnetization in the input text. Used by pw_input.
+def _set_species(text, config):
+    """Write the user's tags into the pw.x input text. Used by pw_input.
+
+    ASE knows only elements (structure.build_atoms gives it "Fe" for "Fe1"), so
+    its text has one species per element. pw.x needs one species per TAG
+    (config.TAG): the two sublattices of an antiferromagnet are two species with
+    their own starting magnetization. Three changes, nothing else:
+    1. ATOMIC_SPECIES: one row per tag, in config.Config.species order (first
+       appearance in the positions: the index i of starting_magnetization(i)),
+       with the mass and the pseudopotential of its element (ASE's rows);
+    2. ntyp = the number of tags;
+    3. ATOMIC_POSITIONS: the first column of each row is the atom's tag (ASE
+       writes the atoms in the order of the positions of the input).
+    Without tags (every tag an element) the text is the same as ASE's, except
+    for the order of the species rows (first appearance)."""
+    head, rest = text.split("ATOMIC_SPECIES\n")
+    rows, tail = rest.split("\n\n", 1)
+    by_element = {row.split()[0]: row.split()[1:] for row in rows.splitlines()}
+    species = "\n".join(f"{tag} {' '.join(by_element[element_of(tag)])}"
+                         for tag in config.species)
+    head = re.sub(r"^(\s*ntyp\s*=\s*)\d+", rf"\g<1>{len(config.species)}", head, flags=re.M)
+    before, positions = tail.split("ATOMIC_POSITIONS crystal\n")
+    lines = positions.split("\n")
+    tags = [tag for tag, _ in config.structure.positions]
+    for i, tag in enumerate(tags):
+        lines[i] = tag + " " + lines[i].split(None, 1)[1]
+    return (head + "ATOMIC_SPECIES\n" + species + "\n\n" + before
+            + "ATOMIC_POSITIONS crystal\n" + "\n".join(lines))
+
+
+def _set_magnetization(text, config):
+    """Put the user's starting magnetization (and, with spin noncollinear, its
+    direction) in the input text. Used by pw_input, after _set_species.
 
     Needed because ASE replaces it with 0.0 without any warning.
-    values is config.starting_magnetization, e.g. {"Au": 0.1}.
+    config.starting_magnetization and config.magnetization_angles are keyed by
+    tag or by element (config.by_tag: {"Fe": 0.5} for every Fe, {"Fe1": 0.5,
+    "Fe2": -0.5} for an antiferromagnet). The index i of starting_magnetization(i),
+    angle1(i), angle2(i) is the position (from 1) of the tag in ATOMIC_SPECIES.
+    angle1: degrees between the moment and z; angle2: degrees of its projection
+    in the xy plane from x (pw.x's meaning); only with noncolin, as pw.x reads them.
     """
     # 1. Remove the lines written by ASE. flags=re.M makes ^ match at the start
     #    of every line, not only at the start of the text.
     text = re.sub(r"^\s*starting_magnetization\(\d+\).*\n", "", text, flags=re.M)
-    # 2. Read the species: the index in starting_magnetization(i) is the
-    #    position (from 1) of the element in this list
-    species = text.split("ATOMIC_SPECIES\n")[1].split("\n\n")[0].splitlines()
-    # 3. Write one line per element that has a value
-    lines = "".join(
-        f"   starting_magnetization({i}) = {values[row.split()[0]]}\n"
-        for i, row in enumerate(species, start=1) if row.split()[0] in values)
+    # 2. Read the species (the tags, _set_species): their order is the index
+    species = [row.split()[0] for row in
+               text.split("ATOMIC_SPECIES\n")[1].split("\n\n")[0].splitlines()]
+    # 3. One line per species that has a value
+    lines = ""
+    for i, tag in enumerate(species, start=1):
+        value = by_tag(config.starting_magnetization, tag)
+        if value is not None:
+            lines += f"   starting_magnetization({i}) = {value}\n"
+        angles = by_tag(config.magnetization_angles, tag)
+        if angles is not None and config.spin == "noncollinear":
+            lines += f"   angle1({i}) = {angles[0]:g}\n   angle2({i}) = {angles[1]:g}\n"
     return text.replace("&SYSTEM\n", "&SYSTEM\n" + lines)
 
 
@@ -235,5 +276,5 @@ def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0, out
         pseudopotentials=config.pseudos,
         kpts=kpoints, koffset=(0, 0, 0),     # no shift: the grid contains Gamma
         crystal_coordinates=True)
-    return _set_magnetization(_drop_unused_namelists(buffer.getvalue()),
-                              config.starting_magnetization)
+    text = _set_species(_drop_unused_namelists(buffer.getvalue()), config)
+    return _set_magnetization(text, config)

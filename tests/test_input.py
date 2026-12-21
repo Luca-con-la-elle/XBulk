@@ -1,5 +1,6 @@
 """Tests of XBulk/lattice.py and XBulk/qe_input.py."""
 
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -15,17 +16,18 @@ from XBulk.qe_input import calculation_name, pw_input
 # A Config made by hand, without reading any file. Keywords make clear which
 # field is which; only the fields used by qe_input matter here.
 def make_config(positions, magnetization, structure=None, spin="collinear", prefix="t",
-                cluster="#!/bin/bash\n#SBATCH --time=02:00:00\npw.x\n"):
+                cluster="#!/bin/bash\n#SBATCH --time=02:00:00\npw.x\n", angles=None):
     structure = structure or Structure("hex", {"a": 3.0, "c": 5.0}, None, positions)
     return Config(
         structure=structure, prefix=prefix, spin=spin, pseudo_dir=Path("/pp"),
-        pseudos={"Ni": "Ni.upf", "Au": "Au.upf"}, dual=4.0,
+        pseudos={"Ni": "Ni.upf", "Au": "Au.upf", "Cr": "Cr.upf"}, dual=4.0,
         starting_magnetization=magnetization, mode="scf", ecutwfc=CutoffSweep(50, 10, 1),
         kpoints=KpointSweep((8, 8, 4), 1, 1), energy_tol=1.0, volume_tol=None, max_extra=10,
         max_restarts=20,
         eos_points=9, volume_range=0.05, thresholds=THRESHOLDS, qe={},
         cluster=cluster, run_dir=Path("/runs"), outdir=Path("/scratch"),
-        atom_moment={"Ni": 2, "Au": 1}, atom_distance=12.0)
+        atom_moment={"Ni": 2, "Au": 1, "Cr": 6}, atom_distance=12.0,
+        magnetization_angles=angles or {})
 
 
 # ------------------------------------------------------------------ lattice.py
@@ -78,6 +80,57 @@ def test_magnetization_follows_species_order():
         value = {"Ni": 0.6, "Au": -0.2}[row.split()[0]]
         assert f"starting_magnetization({i}) = {value}" in text
     assert text.count("starting_magnetization") == 2
+
+
+# Tags (user, 2026-12-18): bcc Cr antiferromagnetic, written as sc with Cr1 / Cr2
+AFM = Structure("sc", {"a": 2.88}, None, (("Cr1", (0, 0, 0)), ("Cr2", (0.5, 0.5, 0.5))))
+
+
+def test_tags_are_species():
+    """One pw.x species per tag (order of first appearance), with the mass and
+    pseudopotential of its element; the positions carry the tags; the starting
+    magnetization of each tag at its index."""
+    text = pw_input(make_config(None, {"Cr1": 0.5, "Cr2": -0.5}, structure=AFM), 50, (8, 8, 8))
+    assert re.search(r"ntyp\s*=\s*2", text)
+    species = text.split("ATOMIC_SPECIES\n")[1].split("\n\n")[0].splitlines()
+    assert [row.split()[0] for row in species] == ["Cr1", "Cr2"]
+    assert all(row.split()[2] == "Cr.upf" and float(row.split()[1]) == pytest.approx(51.9961)
+               for row in species)
+    positions = text.split("ATOMIC_POSITIONS crystal\n")[1].splitlines()[:2]
+    assert [row.split()[0] for row in positions] == ["Cr1", "Cr2"]
+    assert [float(x) for x in positions[1].split()[1:]] == pytest.approx([0.5, 0.5, 0.5])
+    assert "starting_magnetization(1) = 0.5" in text
+    assert "starting_magnetization(2) = -0.5" in text
+
+
+def test_element_value_applies_to_its_tags():
+    """{Cr: 0.3} gives every Cr tag 0.3; a tag's own value wins."""
+    text = pw_input(make_config(None, {"Cr": 0.3, "Cr2": -0.4}, structure=AFM), 50, (8, 8, 8))
+    assert "starting_magnetization(1) = 0.3" in text
+    assert "starting_magnetization(2) = -0.4" in text
+
+
+def test_angles_only_noncollinear():
+    """magnetization_angles -> angle1(i), angle2(i) of each tag, only with spin
+    noncollinear (pw.x reads them only with noncolin)."""
+    angles = {"Cr1": (90, 0), "Cr2": (90, 180)}
+    text = pw_input(make_config(None, {"Cr": 0.5}, structure=AFM, spin="noncollinear",
+                                angles=angles), 50, (8, 8, 8))
+    for line in ("angle1(1) = 90", "angle2(1) = 0", "angle1(2) = 90", "angle2(2) = 180"):
+        assert line in text
+    collinear = pw_input(make_config(None, {"Cr": 0.5}, structure=AFM, angles=angles),
+                         50, (8, 8, 8))
+    assert "angle1" not in collinear
+
+
+def test_without_tags_the_input_is_ase_s():
+    """Elements only: the same species and positions as ASE writes them."""
+    positions = (("Ni", (0, 0, 0)), ("Au", (1 / 3, 2 / 3, 0.5)))
+    text = pw_input(make_config(positions, {}), 50, (8, 8, 4))
+    species = text.split("ATOMIC_SPECIES\n")[1].split("\n\n")[0].splitlines()
+    assert [row.split()[0] for row in species] == ["Ni", "Au"]
+    rows = text.split("ATOMIC_POSITIONS crystal\n")[1].splitlines()[:2]
+    assert [row.split()[0] for row in rows] == ["Ni", "Au"]
 
 
 # Grid, units and ecutrho = dual * ecutwfc (4 * 50)

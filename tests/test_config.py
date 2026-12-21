@@ -44,7 +44,7 @@ def test_base_input_and_defaults(write):
     assert config.elements == ("Au",)
     assert config.ecutwfc.values == [50, 60, 70, 80]
     assert config.kpoints.grids[-1] == (10, 10, 10)
-    assert (config.energy_tol, config.volume_tol, config.max_extra) == (1.0, None, 10)
+    assert (config.energy_tol, config.volume_tol, config.max_extra) == (1.0, None, 3)
     assert config.max_restarts == 10                     # user, 2026-12-17 (was 20)
     assert config.atom_moment == {"Au": 1} and config.atom_distance == 12
     assert config.atom_electrons == ATOM_ELECTRONS        # isolated_atoms.electrons not given
@@ -209,3 +209,49 @@ def test_examples(write, name):
     data["pseudo_dir"] = "."                  # the fake Au.upf of the fixture
     config = load_config(write(data, name))
     assert config.mode in MODES
+
+
+# ------------------------------------------------------- tags (user, 2026-12-18)
+
+@pytest.mark.parametrize("tag, element", [
+    ("Fe", "Fe"), ("Fe1", "Fe"), ("Fe_", "Fe"), ("Cr-a", None),   # Cr-a: 4 characters
+    ("C1", "C"), ("Co", "Co"), ("O12", "O"), ("Ni2", "Ni")])
+def test_element_of(tag, element):
+    from XBulk.config import element_of
+    if element is None:
+        with pytest.raises(ConfigError, match="at most 3"):
+            element_of(tag)
+    else:
+        assert element_of(tag) == element
+
+
+@pytest.mark.parametrize("tag", ["Fea", "Xx1", "fe1", "1Fe", "Fe12"])
+def test_wrong_tags(tag):
+    """A letter right after the symbol (Fea), not an element (Xx), lower case,
+    a digit first, more than 3 characters: refused."""
+    from XBulk.config import element_of
+    with pytest.raises(ConfigError):
+        element_of(tag)
+
+
+def test_tags_in_the_input(write, tmp_path):
+    """bcc Cr antiferromagnetic as sc with two tags: elements (keys of pseudos and
+    isolated_atoms) vs species (one per tag, in order); per-tag values, angles."""
+    (tmp_path / "Cr.upf").write_text("fake")
+    data = {**BASE, "structure": {"bravais": "sc", "a": 2.88, "positions_crystal": [
+                ["Cr1", 0, 0, 0], ["Cr2", 0.5, 0.5, 0.5]]},
+            "pseudos": {"Cr": "Cr.upf"}, "spin": "noncollinear",
+            "starting_magnetization": {"Cr1": 0.5, "Cr2": -0.5},
+            "magnetization_angles": {"Cr": [90, 0]},
+            "isolated_atoms": {"tot_magnetization": {"Cr": 6}, "image_distance": 12}}
+    config = load_config(write(data, "Cr.yaml"))
+    assert config.elements == ("Cr",) and config.species == ("Cr1", "Cr2")
+    assert config.pseudos == {"Cr": "Cr.upf"} and config.atom_moment == {"Cr": 6}
+    assert config.magnetization_angles == {"Cr": (90.0, 0.0)}
+    from XBulk.config import by_tag
+    assert [by_tag(config.starting_magnetization, t) for t in config.species] == [0.5, -0.5]
+    assert by_tag(config.magnetization_angles, "Cr2") == (90.0, 0.0)
+    # a tag that is not an element + suffix stops the input
+    with pytest.raises(ConfigError, match="structure: 'Crx'"):
+        load_config(write({**data, "structure": {**data["structure"], "positions_crystal": [
+            ["Crx", 0, 0, 0]]}}, "Crx.yaml"))

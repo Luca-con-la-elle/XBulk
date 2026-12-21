@@ -18,7 +18,7 @@ convergence:
   kpoints: {start: [12, 12, 12], step: 1, nstep: 8}  # 12x12x12 ... 20x20x20
   energy_meV_atom: 1.0
   volume_percent: 0.1                    # pressure also a criterion at V0: ~1.7 kbar with B0 ~ 170 GPa
-  max_extra: 10
+  max_extra: 3                   # extensions of 3 points of a sweep
 eos: {n_points: 9, volume_range: 0.05}   # volumes from 0.95 to 1.05 x the starting one
 isolated_atoms:
   tot_magnetization: {Au: 1}             # 5d10 6s1: one unpaired electron, moment fixed

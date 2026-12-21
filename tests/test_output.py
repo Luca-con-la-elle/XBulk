@@ -153,3 +153,40 @@ def test_magnetization_note(make_config, cluster):
     assert closed == ["magnetization of the crystal: not computed (every starting_magnetization 0: "
                       "non-magnetic by construction, a magnetic state cannot appear)"]
     assert magnetization_lines("collinear", {"Au": 0.0}, 0.0)[0].endswith("cannot appear)")
+
+
+@pytest.mark.parametrize("spin, start, angles, expected", [
+    ("collinear", {"Cr1": 0.5, "Cr2": -0.5}, {}, True),                          # antiferromagnet
+    ("collinear", {"Cr": 0.5}, {}, False),                                       # ferromagnet
+    ("collinear", {"Cr1": 0.5, "Cr2": -0.3}, {}, False),                         # ferrimagnet
+    ("collinear", {}, {}, False),                                                # no moment
+    ("noncollinear", {"Cr": 0.5}, {"Cr1": (90, 0), "Cr2": (90, 180)}, True),     # in the plane
+    ("noncollinear", {"Cr": 0.5}, {"Cr1": (90, 0), "Cr2": (90, 90)}, False),     # canted
+    ("collinear", {"Cr": 0.5}, {"Cr1": (90, 0), "Cr2": (90, 180)}, False),       # angles ignored
+])
+def test_compensated_start(make_config, spin, start, angles, expected):
+    """output.compensated_start: only an antiferromagnetic start (user, 2026-12-21)."""
+    from dataclasses import replace
+    from XBulk.config import Structure
+    from XBulk.output import compensated_start
+    crystal = Structure("sc", {"a": 2.88}, None, (("Cr1", (0, 0, 0)), ("Cr2", (0.5, 0.5, 0.5))))
+    config = replace(make_config(), structure=crystal, spin=spin,
+                     starting_magnetization=start, magnetization_angles=angles)
+    assert compensated_start(config) is expected
+
+
+def test_lost_antiferromagnetic_order():
+    """The NOTE of output.magnetization_lines: a compensated start that ended with
+    a large total magnetization; not for a kept order, a ferromagnet, or a
+    moment that vanished (its own NOTE)."""
+    from XBulk.output import magnetization_lines
+    start = {"Cr1": 0.5, "Cr2": -0.5}
+
+    def lines(absolute, total, compensated=True):
+        return magnetization_lines("collinear", start, absolute, total=total,
+                                   compensated=compensated)
+    lost = lines(2.1, 2.0)
+    assert lost[0].endswith("absolute 2.10 Bohr mag per cell, total 2.00")
+    assert "order was LOST" in lost[1]
+    assert len(lines(2.1, 0.01)) == 1 and len(lines(2.1, 2.0, compensated=False)) == 1
+    assert "vanished" in lines(0.0, 0.0)[1] and len(lines(0.0, 0.0)) == 2
