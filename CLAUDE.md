@@ -70,8 +70,8 @@ user guide in README.md.
   (default 3); resubmissions capped by `workflow.MAX_SUBMISSIONS` = 11. Later: Hubbard U.
 - 2026-12-21 (user): moments per atom from pw.x (`parser._site_moments`), magnetic order of EVERY
   calculation of the crystal against the start (`workflow.Replay.keep`, `output.order_lines`,
-  `output.changed_order`), as XSurf; Hubbard U on hold, open questions in PLAN.md section 6. The
-  moments await the user's commit.
+  `output.changed_order`), as XSurf; Hubbard U on hold, open questions in PLAN.md section 6.
+  All committed (d68e6b8). Handoff for the next session: TESI/prove_XSurf/NOTES_2026-12-21.md.
 - Run on leonardo since 2026-12-14 (TESI/prove_XBulk: Au, graphite, Si DONE). Not run with a real
   pw.x yet: tags (`prove_XBulk/limits/lim_Cr_afm.yaml`), extensions of 3 points.
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries
