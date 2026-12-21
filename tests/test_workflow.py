@@ -4,7 +4,6 @@ recheck after a relax and at V0, failures, restarts, and the replay (a run
 that goes on beat after beat from the files and the log only)."""
 
 from collections import Counter
-from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -12,7 +11,7 @@ import pytest
 from XBulk.lattice import parameters_from_vectors
 from XBulk.log import Log
 from XBulk.structure import build_atoms
-from XBulk import output, workflow
+from XBulk import workflow
 from XBulk.workflow import advance
 
 from conftest import RUN_YAML, Model, run_to_end
@@ -561,7 +560,3 @@ def test_antiferromagnet_with_tags(make_config, cluster, tmp_path):
     assert "Cr1" not in text and "ntyp             = 1" in text
     results = (config.run_folder / f"{config.prefix}_results.txt").read_text()
     assert "Cr1 (Cr, start 0.5), 2 Cr2 (Cr, start -0.5)" in results
-    # the total magnetization of the crystal at V0 reaches the results file and its
-    # NOTE (output.compensated_start; the fake pw.x never prints a total for a crystal)
-    lost = output.text(config, replace(result, crystal_magnetization=2.1, crystal_total=2.0))
-    assert "total 2.00" in lost and "order was LOST" in lost

@@ -156,11 +156,13 @@ starting_magnetization: {Cr1: 0.5, Cr2: -0.5}     # {Cr: 0.5} would give both 0.
 ```
 
 The species order (index i of `starting_magnetization(i)`, `angle1(i)`) is the order in which the
-tags first appear; the results file lists the species with their start. The moments per site
-are not read from pw.x's output yet (later): look at the `.pwo` ("Magnetic moment per site").
-The results file gives the absolute and the total magnetization at V₀: an antiferromagnet has
-total ≈ 0, and if the start was compensated but the total is more than half of the absolute one, a
-NOTE says that the antiferromagnetic order was lost.
+tags first appear; the results file lists the species with their start. XBulk reads the **moment of every atom** from pw.x's output. The results file gives those of the crystal
+at V₀, the absolute magnetization of each E(V) point, and compares EVERY calculation of the crystal
+(sweeps, relaxes, E(V), rechecks) with the order of the start: a NOTE lists those where some atom
+is turned against the others (every spin reversed is the same order) or lost its moment, and
+which atoms. If E(V) points are in the list, the fit mixes two magnetic states: do not trust V₀ and B₀;
+narrow `eos.volume_range` or change the start. Without tags (a ferromagnet) only the calculations
+that lost the whole moment while others have one are listed.
 
 **Hubbard U (DFT+U) is not supported yet**: oxides with localized d or f electrons (NiO, MnO)
 come out as plain PBE gives them (PLAN.md, section 6, "Open: Hubbard U").

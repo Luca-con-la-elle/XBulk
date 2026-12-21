@@ -269,3 +269,48 @@ def test_absolute_magnetization():
     assert parse_text("\n".join(lines + end)).abs_magnetization == 0.0
     assert parse_text("\n".join(lines[:2] + end)).abs_magnetization == 0.54
     assert parse_text("\n".join(end)).abs_magnetization is None
+
+
+# ----------------------------------------------------- moments per atom (2026-12-21)
+
+# Excerpts of real pw.x 7.4.1 outputs: TESI/prove_XSurf Au_111_us_v2 (nspin = 2; the
+# numbers changed, Au has no moment) and Ni_111_nc (noncollinear).
+COLLINEAR = """
+     number of atoms/cell      =            2
+     Magnetic moment per site  (integrated on atomic sphere of radius R)
+     atom   1 (R=0.412)  charge=  9.4064  magn=  0.1000
+     atom   2 (R=0.412)  charge=  9.4613  magn=  0.2000
+
+     Magnetic moment per site  (integrated on atomic sphere of radius R)
+     atom   1 (R=0.412)  charge=  9.4064  magn=  0.7306
+     atom   2 (R=0.412)  charge=  9.4613  magn= -0.7187
+"""
+NONCOLLINEAR = """
+     number of atoms/cell      =            2
+ ==============================================================================
+     atom number    1 relative position :    0.0000  -0.0000   2.8203
+     charge :    16.636574  (integrated on a sphere of radius 0.412)
+     magnetization :          0.000000   -0.000000    0.729988
+     magnetization/charge:    0.000000   -0.000000    0.043878
+     polar coord.: r, theta, phi [deg] :     0.729988    0.000000  360.000000
+
+ ==============================================================================
+
+ ==============================================================================
+     atom number    2 relative position :   -0.0000   0.5774   3.6249
+     charge :    16.709835  (integrated on a sphere of radius 0.412)
+     magnetization :          0.000000   -0.000000   -0.718104
+     magnetization/charge:    0.000000   -0.000000    0.042975
+     polar coord.: r, theta, phi [deg] :     0.718104    0.000000  360.000000
+"""
+
+
+def test_site_moments():
+    """The last report counts; numbers with nspin = 2, vectors in noncollinear; None
+    without spin or if some atom is missing."""
+    assert parse_text(COLLINEAR).site_moments == (0.7306, -0.7187)
+    assert parse_text(NONCOLLINEAR).site_moments == ((0.0, 0.0, 0.729988), (0.0, 0.0, -0.718104))
+    assert parse_text(COLLINEAR.rsplit("     atom   2", 1)[0]).site_moments is None
+    assert parse_text(NONCOLLINEAR.rsplit("     atom number", 1)[0]).site_moments is None
+    assert read_output(DATA / "Au_scf_ecut100.pwo").site_moments is None or \
+        len(read_output(DATA / "Au_scf_ecut100.pwo").site_moments) == 1

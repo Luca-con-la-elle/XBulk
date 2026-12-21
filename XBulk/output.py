@@ -38,7 +38,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .config import ANGLES, EXTRA_POINTS, by_tag, element_of
+from .config import ANGLES, EXTRA_POINTS, by_tag, element_of, start_moments
 from . import log as run_log
 from .convergence import pressure_tolerance
 from .kpoints import spacings
@@ -63,8 +63,8 @@ VANISHED_MOMENT = 0.05
 
 # An antiferromagnetic start (compensated_start) should end with total
 # magnetization ~0; a total above this fraction of the absolute one means that
-# the order was lost, the moments are mostly parallel (magnetization_lines;
-# user, 2026-12-21). 1 = a perfect ferromagnet, 0 = a perfect antiferromagnet.
+# the order was lost, the moments are mostly parallel (order_lines, only
+# without the moments per atom; user, 2026-12-21). 1 = a perfect ferromagnet, 0 = a perfect antiferromagnet.
 LOST_ORDER = 0.5
 
 # Usual ecutrho / ecutwfc per kind of pseudopotential (UPF pseudo_type).
@@ -126,22 +126,98 @@ def compensated_start(config):
     magnetization_angles in noncollinear, signs along z otherwise). Per element
     because starting_magnetization is a fraction of the valence electrons: values
     of different elements are different moments and do not cancel. A ferromagnet
-    or a ferrimagnet is False. Used by text, for the note on a lost order."""
-    sums, started = {}, False
-    for tag, _ in config.structure.positions:
-        value = by_tag(config.starting_magnetization, tag) or 0.0
-        polar, azimuth = 0.0, 0.0
-        if config.spin == "noncollinear":
-            polar, azimuth = np.radians(by_tag(config.magnetization_angles, tag) or (0.0, 0.0))
-        moment = value * np.array([np.sin(polar) * np.cos(azimuth),
-                                   np.sin(polar) * np.sin(azimuth), np.cos(polar)])
-        sums[element_of(tag)] = sums.get(element_of(tag), 0.0) + moment
-        started = started or value != 0
-    return started and all(np.linalg.norm(total) < 1e-6 for total in sums.values())
+    or a ferrimagnet is False. Used by order_lines."""
+    moments = start_moments(config)
+    sums = {}
+    for tag, _ in config.structure.positions if moments else ():
+        element = element_of(tag)
+        sums[element] = sums.get(element, 0.0) + np.atleast_1d(moments[tag])
+    return bool(moments) and all(np.linalg.norm(total) < 1e-6 for total in sums.values())
+
+
+def changed_order(species, sites, moments):
+    """How the moments of the atoms (sites: parser.PwOutput.site_moments) differ from
+    the order of the start (moments: config.start_moments, by tag). Returns
+    (turned, vanished), numbers of atoms from 1, only atoms that started magnetic:
+    - vanished: |m| < VANISHED_MOMENT;
+    - turned: atoms whose moment is parallel to one it should be opposite to, or
+      the contrary. Only RELATIVE orientations count (the sign of m_i . m_j against
+      s_i . s_j): with every spin reversed, or all turned together as spin-orbit can
+      do, the order is the same. Reference: the atom that agrees with most others.
+    As XSurf's. Used by order_lines."""
+    start = np.array([np.atleast_1d(moments[s]) for s in species], float)
+    found = np.array([np.atleast_1d(m) for m in sites], float)
+    magnetic = np.linalg.norm(start, axis=1) > 0
+    alive = magnetic & (np.linalg.norm(found, axis=1) >= VANISHED_MOMENT)
+    vanished = [int(i) + 1 for i in np.flatnonzero(magnetic & ~alive)]
+    index = np.flatnonzero(alive)
+    if len(index) < 2:
+        return [], vanished
+    wanted, real = start[index] @ start[index].T, found[index] @ found[index].T
+    agree = wanted * real >= 0                      # perpendicular at the start: anything goes
+    reference = int(np.argmax(agree.sum(axis=1)))
+    return [int(i) + 1 for i, ok in zip(index, agree[reference]) if not ok], vanished
+
+
+def order_lines(config, result):
+    """The NOTEs on the magnetic state of every calculation of the crystal
+    (Result.magnetic_states: sweeps, relaxes, E(V), rechecks), a list of lines, []
+    if they all have the state of the start (user, 2026-12-21). The energies of a
+    sweep or of an E(V) that mix two magnetic states are not one curve: a kink in
+    the fit, a wrong B0.
+    - tags (or an antiferromagnet): atoms turned against the others, or without
+      moment (changed_order); without the moments per atom in the output, the total
+      magnetization of an antiferromagnet (LOST_ORDER);
+    - any magnetic start: calculations with no moment at all while others have
+      one (e.g. the small volumes of an E(V), where the bands are wider).
+    A crystal without moment everywhere is magnetization_lines' NOTE. Used by text."""
+    moments = start_moments(config)
+    states = result.magnetic_states
+    if not moments or not any((s.absolute or 0.0) >= VANISHED_MOMENT for s in states):
+        return []
+    species = [tag for tag, _ in config.structure.positions]
+    antiferromagnet = compensated_start(config)
+    ordered = antiferromagnet or config.species != config.elements
+    lost, dead = [], []
+    for state in states:
+        where = f"  {state.phase}/{state.name}"
+        if state.absolute is not None and state.absolute < VANISHED_MOMENT:
+            dead.append(f"{where}: no moment at all")
+        elif ordered and state.sites is not None:
+            turned, vanished = changed_order(species, state.sites, moments)
+            if turned:
+                lost.append(f"{where}: atoms {', '.join(map(str, turned))} against the others")
+            if vanished:
+                dead.append(f"{where}: atoms {', '.join(map(str, vanished))}")
+        elif antiferromagnet and state.absolute and state.total is not None \
+                and state.total > LOST_ORDER * state.absolute:
+            lost.append(f"{where}: total {state.total:.2f} of {state.absolute:.2f}")
+    lines = []
+    if lost:
+        lines += ["NOTE: the magnetic order of the start was LOST in the calculations below: their "
+                  "energies are those of another state (in an E(V) or a sweep they spoil the "
+                  "whole curve):"] + lost
+    if dead:
+        lines += [f"NOTE: moments vanished (< {VANISHED_MOMENT:g} Bohr mag) in:"] + dead
+    return lines
+
+
+def site_lines(config, sites):
+    """The moments per atom of the crystal at V0 (Result.crystal_sites), in the order
+    of the positions; [] if there is nothing magnetic. Used by text."""
+    if sites is None or max(np.linalg.norm(np.atleast_1d(m)) for m in sites) < VANISHED_MOMENT:
+        return []
+    lines = ["magnetic moments per atom at V0 (Bohr mag, integrated by pw.x on a sphere: their "
+             "sum is not exactly the total):"]
+    for i, ((tag, _), m) in enumerate(zip(config.structure.positions, sites), start=1):
+        value = f"{m:+9.4f}" if np.ndim(m) == 0 else \
+            " ".join(f"{x:+9.4f}" for x in m) + f"   |m| {np.linalg.norm(m):.4f}"
+        lines.append(f"  atom {i:3d}  {tag:3s} {value}")
+    return lines
 
 
 def magnetization_lines(spin, starting_magnetization, absolute, what="the crystal",
-                        total=None, compensated=False):
+                        total=None):
     """The lines on the magnetization of `what` for the results file: its
     absolute magnetization and a note from the rule of PLAN.md (user,
     2026-12-15). The rule: in doubt, start magnetic. A start with every
@@ -152,9 +228,7 @@ def magnetization_lines(spin, starting_magnetization, absolute, what="the crysta
     settings, and the same result comes faster without the magnetization.
     spin: config.spin; absolute: Bohr mag. per cell or None (not computed).
     total: the total magnetization (its length in noncollinear), written if given.
-    compensated: the start was antiferromagnetic (compensated_start): a NOTE if
-    total > LOST_ORDER x absolute, the scf went to a ferro- or ferrimagnetic
-    state. The opposite is not proof of the order: only the moments per site are.
+    The magnetic order: order_lines.
     [] for spin none. Used by text (and by XSurf's output, copied)."""
     if spin == "none":
         return []
@@ -174,11 +248,6 @@ def magnetization_lines(spin, starting_magnetization, absolute, what="the crysta
                      f"{what} is non-magnetic with these settings. Starting magnetic was "
                      f"right (in doubt, start magnetic); for this system {faster} gives the "
                      "same result.")
-    elif compensated and total is not None and total > LOST_ORDER * absolute:
-        lines.append(f"NOTE: the antiferromagnetic order was LOST: the start was compensated "
-                     f"but the total magnetization is {total:.2f} of {absolute:.2f} (absolute). "
-                     "The results are those of another magnetic state: look at the "
-                     "\"Magnetic moment per site\" in the .pwo files.")
     return lines
 
 
@@ -325,7 +394,9 @@ def text(config, result, plots=None):
                                            enumerate(config.species, start=1)))
     for line in magnetization_lines(config.spin, config.starting_magnetization,
                                     result.crystal_magnetization, "the crystal at V0",
-                                    result.crystal_total, compensated_start(config)):
+                                    result.crystal_total):
+        add(line)
+    for line in site_lines(config, result.crystal_sites) + order_lines(config, result):
         add(line)
 
     add("\n== Equilibrium (Birch-Murnaghan fit) ==")
@@ -406,10 +477,15 @@ def text(config, result, plots=None):
         add(f"  {label:<{width}s} {_volume_error(dp, fit.b0, config.volume_tol)}")
 
     add("\n== E(V) points ==")
-    add(f"{'V (A^3/cell)':>14s} {'E (eV/cell)':>16s} {'P (kbar)':>10s} {'P - P_fit':>10s}")
-    for v, e, p, d in sorted(zip(result.volumes, result.energies, result.pressures,
-                                 result.deviation)):
-        add(f"{v:14.4f} {e:16.6f} {p:10.3f} {d:10.3f}")
+    # the absolute magnetization of each point, if the crystal has one: a jump with
+    # the volume (a moment that collapses) is a kink in the E(V)
+    magnetic = any((m or 0.0) >= VANISHED_MOMENT for m in result.eos_magnetizations)
+    add(f"{'V (A^3/cell)':>14s} {'E (eV/cell)':>16s} {'P (kbar)':>10s} {'P - P_fit':>10s}"
+        + (f" {'abs. mag.':>10s}" if magnetic else ""))
+    moments = result.eos_magnetizations if magnetic else (None,) * len(result.volumes)
+    for v, e, p, d, m in sorted(zip(result.volumes, result.energies, result.pressures,
+                                    result.deviation, moments), key=lambda row: row[0]):
+        add(f"{v:14.4f} {e:16.6f} {p:10.3f} {d:10.3f}" + (f" {m:10.2f}" if m is not None else ""))
 
     add("\n== Convergence parameters ==")
     add(f"ecutwfc  = {result.ecut:g} Ry   (most converged computed: {result.ecut_max:g} Ry)")

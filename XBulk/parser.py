@@ -63,6 +63,15 @@ MAGNETIZATION = re.compile(rf"total magnetization\s*=\s*((?:{NUMBER}\s+){{1,3}})
 # scf iteration (nspin = 2 and noncollinear with magnetization); 0 only if there
 # is no moment anywhere (the total is 0 also for an antiferromagnet)
 ABS_MAGNETIZATION = re.compile(rf"absolute magnetization\s*=\s*({NUMBER})\s*Bohr mag/cell")
+# The moment of each atom, integrated on a sphere around it (its radius R in alat),
+# printed at the end of every scf. nspin = 2: a header, then one row per atom
+#      atom   1 (R=0.412)  charge=  9.4064  magn= -0.0000
+# noncollinear: a block per atom, "atom number    1 relative position : ...", its
+# charge, "magnetization :   mx   my   mz" (_site_moments).
+SITE_HEADER = "Magnetic moment per site"
+SITE_ROW = re.compile(rf"^\s*atom:?\s+(\d+)\s.*?magn[=:]\s*({NUMBER})", re.M)
+SITE_BLOCK = re.compile(rf"atom number\s+(\d+)\s+relative position[^\n]*\n[^\n]*\n"
+                        rf"\s*magnetization\s*:\s*({NUMBER})\s+({NUMBER})\s+({NUMBER})")
 # celldm(1) is alat in bohr with 6 decimals ("lattice parameter (alat)" has only 4)
 ALAT = re.compile(rf"celldm\(1\)\s*=\s*({NUMBER})")
 # "a(1) = (  -0.500000   0.000000   0.500000 )", in units of alat
@@ -137,6 +146,10 @@ class PwOutput:
     magnetization: float | None = None  # last total magnetization, Bohr magnetons per cell
                                    # (the length of the vector if noncollinear); None
                                    # without spin. Shown for the isolated atoms (output.text)
+    site_moments: tuple | None = None  # moment of each atom, in the order of the input, at the
+                                   # end of the last scf (_site_moments, as XSurf): numbers
+                                   # with nspin = 2, (mx, my, mz) in noncollinear. For
+                                   # output.order_lines and output.site_lines
     abs_magnetization: float | None = None  # last absolute magnetization, Bohr magnetons
                                    # per cell; None if pw.x computed no magnetization
                                    # (nspin = 1, or noncollinear with every
@@ -267,6 +280,27 @@ def _final_positions(block, cell, alat):
     return tuple((label, tuple(x)) for label, x in zip(labels, coords.tolist()))
 
 
+def _site_moments(text, n_atoms):
+    """The moment of every atom in the last report of the output (SITE_ROW,
+    SITE_BLOCK), Bohr magnetons, or None: without spin, or if the report is not of
+    all the n_atoms atoms (an output cut in the middle). Integrated on a sphere:
+    the sum is close to the total magnetization, not equal (on the user's runs ~6 %
+    more, median: the density between the atoms is polarized the other way); the
+    signs and the differences between planes are what matters. Used by parse_text."""
+    if not n_atoms:
+        return None
+    start = text.rfind(SITE_HEADER)
+    if start >= 0:
+        rows = SITE_ROW.findall(text, start)[:n_atoms]
+        found = [(int(i), float(m)) for i, m in rows]
+    else:
+        rows = SITE_BLOCK.findall(text)[-n_atoms:]
+        found = [(int(i), tuple(float(x) for x in m)) for i, *m in rows]
+    if [i for i, _ in found] != list(range(1, n_atoms + 1)):
+        return None
+    return tuple(m for _, m in found)
+
+
 def scf_diagnosis(text):
     """Why the last scf that did not converge failed, in one line, or None if
     every scf converged (2026-12-16: "an scf did not converge" alone did not
@@ -379,6 +413,7 @@ def parse_text(text, calculation="scf"):
         positions=positions,
         magnetization=magnetization,
         abs_magnetization=_last(ABS_MAGNETIZATION, text),
+        site_moments=_site_moments(text, _last(ATOMS, text, int)),
         scf_detail=scf_diagnosis(text),
         relax_detail=None if calculation == "scf" or BFGS_CONVERGED in text
         else relax_diagnosis(text),

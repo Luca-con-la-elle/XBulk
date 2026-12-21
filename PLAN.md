@@ -306,8 +306,8 @@ cubic crystals with atoms fixed by symmetry the two are equal.
   tag, an element key for all its tags (`config.by_tag`). The isolated atoms get no angles.
 - pw.x prints the tags back: relaxes keep them (`structure.relaxed_structure` compares tags);
   `Result.composition` counts by element (cohesive energy).
-- LATER (user): the moments per site from pw.x's output (no real AFM output yet, leonardo down),
-  (the NOTE on a lost order uses the total magnetization, 2026-12-21); Hubbard U (section 6, on hold).
+- The moments per atom are read and compared with the start (2026-12-21, section 6). LATER: Hubbard U
+  (section 6, on hold).
 
 ## 3. Conventions
 
@@ -382,11 +382,16 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
 
 ### Additions of 2026-12-21
 
-- **Lost antiferromagnetic order** (`output.compensated_start`, `output.magnetization_lines`,
-  `workflow.Result.crystal_total`): the results file gives total and absolute magnetization at V0;
-  NOTE if the start was compensated (per element, angles included) and |total| >
-  `output.LOST_ORDER` = 0.5 x absolute. A small total does not prove the order: the moments per
-  site do (later).
+- **Moments per atom and magnetic order** (user; as XSurf): `parser._site_moments` reads pw.x's report
+  at the end of each scf (nspin = 2 and noncollinear); `workflow.Replay.keep` notes the state of every
+  calculation of the crystal (`workflow.MagneticState`, `Result.magnetic_states`);
+  `output.order_lines` lists those whose order is not the start's (`output.changed_order`: the sign of
+  m_i·m_j against the start's, so a global reversal or rotation is the same order) or whose moment
+  vanished while others have one (`output.VANISHED_MOMENT`). All of them, not only V0: a sweep or an
+  E(V) that mixes two states is not one curve. Without the report: |total| > `output.LOST_ORDER` =
+  0.5 x absolute for an antiferromagnetic start (`output.compensated_start`). In the results also
+  the moments at V0 (`output.site_lines`) and the absolute magnetization of the E(V) points. A NOTE,
+  never a stop: the user judges.
 
 ### Additions of 2026-12-17 (committed)
 

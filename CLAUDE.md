@@ -67,12 +67,11 @@ user guide in README.md.
 - 2026-12-18 (user): TAGS for antiferro/ferrimagnets (`config.TAG`, `element_of`, `by_tag`,
   `Config.species`, `qe_input._set_species`; `magnetization_angles` for noncollinear); sweeps
   extended by `config.EXTRA_POINTS` = 3 points in one job array, `max_extra` = extensions
-  (default 3); resubmissions capped by `workflow.MAX_SUBMISSIONS` = 11. Later: moments per site
-  from pw.x, Hubbard U.
-- 2026-12-21 (user): total magnetization at V0 and a NOTE when an antiferromagnetic start ended
-  ferromagnetic (`output.compensated_start`, `Result.crystal_total`); Hubbard U on hold, open
-  questions in PLAN.md section 6. Everything up to 2026-12-17 is committed; the work of 2026-12-18
-  and this await the user's commit.
+  (default 3); resubmissions capped by `workflow.MAX_SUBMISSIONS` = 11. Later: Hubbard U.
+- 2026-12-21 (user): moments per atom from pw.x (`parser._site_moments`), magnetic order of EVERY
+  calculation of the crystal against the start (`workflow.Replay.keep`, `output.order_lines`,
+  `output.changed_order`), as XSurf; Hubbard U on hold, open questions in PLAN.md section 6. The
+  moments await the user's commit.
 - Run on leonardo since 2026-12-14 (TESI/prove_XBulk: Au, graphite, Si DONE). Not run with a real
   pw.x yet: tags (`prove_XBulk/limits/lim_Cr_afm.yaml`), extensions of 3 points.
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries

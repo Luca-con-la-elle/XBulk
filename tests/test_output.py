@@ -175,18 +175,82 @@ def test_compensated_start(make_config, spin, start, angles, expected):
     assert compensated_start(config) is expected
 
 
-def test_lost_antiferromagnetic_order():
-    """The NOTE of output.magnetization_lines: a compensated start that ended with
-    a large total magnetization; not for a kept order, a ferromagnet, or a
-    moment that vanished (its own NOTE)."""
-    from XBulk.output import magnetization_lines
-    start = {"Cr1": 0.5, "Cr2": -0.5}
+START = {"Cr1": 0.5, "Cr2": -0.5}
 
-    def lines(absolute, total, compensated=True):
-        return magnetization_lines("collinear", start, absolute, total=total,
-                                   compensated=compensated)
-    lost = lines(2.1, 2.0)
-    assert lost[0].endswith("absolute 2.10 Bohr mag per cell, total 2.00")
-    assert "order was LOST" in lost[1]
-    assert len(lines(2.1, 0.01)) == 1 and len(lines(2.1, 2.0, compensated=False)) == 1
-    assert "vanished" in lines(0.0, 0.0)[1] and len(lines(0.0, 0.0)) == 2
+
+@pytest.mark.parametrize("sites, turned, vanished", [
+    ((1.0, -1.0, 1.0, -1.0), [], []),                 # kept
+    ((-1.0, 1.0, -1.0, 1.0), [], []),                 # every spin reversed: the same order
+    ((1.0, -1.0, 1.0, 1.0), [4], []),                 # one atom turned
+    ((1.0, -1.0, 0.01, -1.0), [], [3]),               # one without moment
+    ((1.0, 1.0, 1.0, 1.0), [2, 4], []),               # ferromagnetic
+])
+def test_changed_order(sites, turned, vanished):
+    from XBulk.output import changed_order
+    assert changed_order(["Cr1", "Cr2", "Cr1", "Cr2"], sites, START) == (turned, vanished)
+
+
+def cr_run(make_config, cluster, tmp_path, sites, **changes):
+    """bcc Cr as sc with Cr1 / Cr2, mode scf, moments per atom sites(V per atom):
+    (result, results file)."""
+    (tmp_path / "Cr.upf").write_text("fake")
+    config = make_config(**{**dict(
+        structure={"bravais": "sc", "a": 3.24,
+                   "positions_crystal": [["Cr1", 0, 0, 0], ["Cr2", 0.5, 0.5, 0.5]]},
+        pseudos={"Cr": "Cr.upf"}, spin="collinear", starting_magnetization=START,
+        isolated_atoms={"tot_magnetization": {"Cr": 6}, "image_distance": 12}), **changes})
+    status, result, _ = run_to_end(config, cluster, Model(v0=17.0, sites=sites))
+    assert status == "done", result
+    return result, results_path(config).read_text()
+
+
+def test_kept_order(make_config, cluster, tmp_path):
+    """No NOTE; the moments of the two atoms at V0 and the magnetization of each E(V) point."""
+    result, text = cr_run(make_config, cluster, tmp_path, lambda v: (1.1, -1.1))
+    assert result.crystal_sites == (1.1, -1.1)
+    assert "NOTE: the magnetic order" not in text and "moments vanished" not in text
+    assert "  atom   1  Cr1   +1.1000\n  atom   2  Cr2   -1.1000\n" in text
+    assert "absolute 2.20 Bohr mag per cell, total 0.00" in text
+    rows = text.split("== E(V) points ==")[1].split("==")[0].strip().splitlines()
+    assert rows[0].endswith("abs. mag.") and all(row.endswith(" 2.20") for row in rows[1:])
+
+
+def test_order_lost_in_part_of_the_eos(make_config, cluster, tmp_path):
+    """The large volumes of the E(V) end ferromagnetic, the smallest without moment:
+    V0 itself is right, so only the check of every calculation sees it."""
+    def sites(v):
+        return (0.0, 0.0) if v < 16.3 else (1.1, -1.1) if v < 17.4 else (2.0, 2.0)
+    result, text = cr_run(make_config, cluster, tmp_path, sites)
+    assert result.crystal_sites == (1.1, -1.1)
+    lost = text.split("was LOST in")[1].split("NOTE")[0]
+    dead = text.split("NOTE: moments vanished")[1].split("\n== ")[0]
+    assert "4_eos_p1/" in lost and "atoms 2 against the others" in lost
+    assert "4_eos_p1/" in dead and "no moment at all" in dead
+    assert "5_check" not in lost + dead and "_atom_" not in lost + dead
+
+
+def test_ferromagnet_that_loses_its_moment(make_config, cluster, tmp_path):
+    """Without tags only a total loss is reported (the order has nothing to lose)."""
+    _, text = cr_run(make_config, cluster, tmp_path,
+                     lambda v: (0.0, 0.0) if v < 16.3 else (1.0, 1.0),
+                     structure={"bravais": "sc", "a": 3.24,
+                                "positions_crystal": [["Cr", 0, 0, 0], ["Cr", 0.5, 0.5, 0.5]]},
+                     starting_magnetization={"Cr": 0.5})
+    assert "was LOST" not in text and "no moment at all" in text
+
+
+def test_order_from_the_total(make_config):
+    """Without the moments per atom: total against absolute, for an antiferromagnet."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from XBulk.config import Structure
+    from XBulk.output import order_lines
+    from XBulk.workflow import MagneticState
+    crystal = Structure("sc", {"a": 2.88}, None, (("Cr1", (0, 0, 0)), ("Cr2", (0.5, 0.5, 0.5))))
+    config = replace(make_config(), structure=crystal, spin="collinear",
+                     starting_magnetization=START)
+
+    def lines(total):
+        return order_lines(config, SimpleNamespace(magnetic_states=(
+            MagneticState("4_eos_p1", "a", 2.1, total, None),)))
+    assert lines(0.01) == [] and "a: total 2.00 of 2.10" in lines(2.0)[1]

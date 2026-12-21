@@ -90,7 +90,10 @@ class Model:
     printed when its input has a starting_magnetization (output.magnetization_lines)."""
 
     def __init__(self, e0=-3.2, v0=17.0, b0=166.0, b0_prime=5.8, offset=None, gamma=0.0,
-                 e_atom=0.4, pulay=None, crystal_moment=0.0):
+                 e_atom=0.4, pulay=None, crystal_moment=0.0, sites=None):
+        # moments per atom: sites(volume per atom) -> one per atom; then the absolute
+        # magnetization is the sum of their sizes
+        self.sites = sites
         self.e0, self.v0, self.b0, self.b0_prime, self.gamma = e0, v0, b0, b0_prime, gamma
         self.e_atom = e_atom
         self.offset = offset or (lambda ecutwfc, kpoints, volume: 0.0)
@@ -121,6 +124,13 @@ def read_input(path):
             "kpoints": tuple(int(n) for n in kpoints),
             "cell": np.array([[float(x) for x in row.split()] for row in cell]),
             "atoms": atoms}
+
+
+def site_report(sites):
+    """pw.x's report of the moments per atom with nspin = 2."""
+    return ["     Magnetic moment per site  (integrated on atomic sphere of radius R)",
+            *(f"     atom {i:3d} (R=0.412)  charge=  9.4064  magn= {m:7.4f}"
+              for i, m in enumerate(sites, start=1))]
 
 
 def fake_output(model, inp, reference, kind="ok"):
@@ -169,7 +179,12 @@ def fake_output(model, inp, reference, kind="ok"):
              f"     unit-cell volume          =     {v_in / Bohr ** 3:.8f} (a.u.)^3",
              f"     kinetic-energy cutoff     =     {inp['ecutwfc']:.4f}  Ry",
              f"!    total energy              = {energy / Ry:20.10f} Ry"]
-    if inp["magnetic"]:
+    if inp["magnetic"] and model.sites is not None:
+        sites = model.sites(volume / n)
+        lines[-1:-1] = site_report(sites) + [
+            f"     total magnetization       =     {abs(sum(sites)):.2f} Bohr mag/cell",
+            f"     absolute magnetization    =     {sum(map(abs, sites)):.2f} Bohr mag/cell"]
+    elif inp["magnetic"]:
         lines.insert(-1, f"     absolute magnetization    =     {model.crystal_moment:.2f} Bohr mag/cell")
     if inp["calculation"] in ("relax", "vc-relax"):
         lines += ["     bfgs converged in   3 scf cycles and   2 bfgs steps",

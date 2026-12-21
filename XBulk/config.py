@@ -23,6 +23,7 @@ This is what makes input_template.yaml usable as it is.
 import os
 import re
 from dataclasses import dataclass, field
+from math import cos, radians, sin
 from pathlib import Path
 
 import yaml
@@ -316,6 +317,26 @@ def by_tag(values, tag):
     if tag in values:
         return values[tag]
     return values.get(element_of(tag))
+
+
+def start_moments(config):
+    """{tag: starting moment} of every species; {} for spin none, or if nothing starts
+    magnetic. collinear: a number, starting_magnetization (its sign is up / down);
+    noncollinear: a vector (x, y, z), starting_magnetization along
+    magnetization_angles (default z), on the axes of the cell. As XSurf's.
+    Used by output.compensated_start, output.changed_order (through order_lines)."""
+    if config.spin == "none":
+        return {}
+    out = {}
+    for tag in config.species:
+        value = by_tag(config.starting_magnetization, tag) or 0.0
+        if config.spin == "noncollinear":
+            polar, azimuth = (radians(a) for a in by_tag(config.magnetization_angles, tag) or (0, 0))
+            out[tag] = (value * sin(polar) * cos(azimuth), value * sin(polar) * sin(azimuth),
+                        value * cos(polar))
+        else:
+            out[tag] = float(value)
+    return out if any(by_tag(config.starting_magnetization, t) for t in config.species) else {}
 
 
 def walltime_seconds(script):

@@ -158,6 +158,17 @@ class Calc:
 
 
 @dataclass(frozen=True)
+class MagneticState:
+    """The magnetization of one calculation of the crystal (Replay.keep), for
+    output.order_lines. None where pw.x printed nothing (spin none)."""
+    phase: str
+    name: str
+    absolute: float | None         # Bohr mag. per cell
+    total: float | None            # Bohr mag. per cell (length of the vector in noncollinear)
+    sites: tuple | None            # one per atom (parser._site_moments)
+
+
+@dataclass(frozen=True)
 class Result:
     """What the run found. Made by Replay.walk; written by output.write."""
     ecut: float                    # chosen cutoff, Ry
@@ -186,6 +197,9 @@ class Result:
     crystal_total: float | None = None   # total magnetization of the same scf (its length in
                                    # noncollinear): ~0 for an antiferromagnet
                                    # (output.magnetization_lines, output.compensated_start)
+    crystal_sites: tuple | None = None   # moment of each atom in the same scf (output.site_lines)
+    eos_magnetizations: tuple = ()  # absolute magnetization of each E(V) point (None: no spin)
+    magnetic_states: tuple = ()    # MagneticState of every calculation of the crystal
 
     @property
     def composition(self):
@@ -255,6 +269,7 @@ class Replay:
         self.bulk_modulus = None
         self.dry = dry                 # read only (XBulk plot): no squeue, log, submission
         self.records = []              # complete groups, for plots.write (Record)
+        self.magnetic = {}             # (phase, name) -> MagneticState of every calculation read (keep)
         self.pending = None            # dry: (phase, done, of) where the walk stopped
 
     @property
@@ -425,7 +440,7 @@ class Replay:
             waiting = True
         if waiting:
             raise Wait
-        return [outputs[self.name(calc)] for calc in calcs]
+        return self.keep(phase, calcs, [outputs[self.name(calc)] for calc in calcs])
 
     def _read_only(self, phase, calcs):
         """group for a dry replay: the outputs if every calculation has a good
@@ -440,6 +455,19 @@ class Replay:
         if len(outputs) < len(calcs):
             self.pending = (phase, len(outputs), len(calcs))
             raise Wait
+        return self.keep(phase, calcs, outputs)
+
+    def keep(self, phase, calcs, outputs):
+        """outputs as they are, after noting the magnetic state of each crystal
+        (self.magnetic -> Result.magnetic_states -> output.order_lines): every
+        energy compared or fitted in the run must come from the same state. Not
+        the isolated atoms (their moment has its own check). Used by group."""
+        for calc, output in zip(calcs, outputs):
+            if phase != "6_atoms":
+                name = self.name(calc)
+                self.magnetic[(phase, name)] = MagneticState(
+                    phase, name, output.abs_magnetization, output.magnetization,
+                    output.site_moments)
         return outputs
 
     def parts(self, phase, name):
@@ -703,7 +731,9 @@ class Replay:
             bulk_energies=tuple(o.energy for o in checked),
             bulk_pressures=tuple(o.pressure for o in checked), atom_energies=atom_energies,
             atom_magnetizations=moments, crystal_magnetization=checked[0].abs_magnetization,
-            crystal_total=checked[0].magnetization)
+            crystal_total=checked[0].magnetization, crystal_sites=checked[0].site_moments,
+            eos_magnetizations=tuple(o.abs_magnetization for o in outputs),
+            magnetic_states=tuple(self.magnetic.values()))
 
     def start_at_v0(self, centre, outputs, v0, point_kind):
         """The structure at V0 where the calculations at V0 start: with vc-relax
