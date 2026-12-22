@@ -267,3 +267,46 @@ def test_problems_of_a_broken_output(tmp_path):
     path.write_text(json.dumps({"kind": "scf", "finished": True, "error": None,
                                 "energies": [-1.0], "pressure": None, "n_atoms": 1}))
     assert mlip.read_output(path).problems == ["no final energy or pressure in the output"]
+
+
+# ------------------------------------------------------------------ the job
+
+def test_main_computes_the_group_and_frees_the_threads(config, calc, tmp_path, monkeypatch):
+    """main: the names from XBULK_NAMES, the phase folder = the working folder; the
+    thread variables that XBulk/__init__.py set for itself are removed (torch must
+    not inherit OMP_NUM_THREADS=1), a variable of the user stays."""
+    from XBulk import THREAD_MARK
+    c = config()
+    names = [calc(c, "scf", bulk("Au", "fcc", a=a), name=f"p{i}") for i, a in enumerate((4.0, 4.1))]
+    monkeypatch.chdir(tmp_path / "phase")
+    monkeypatch.setattr(mlip, "compute", lambda folder, n, out: computed.append((folder, n)))
+    computed = []
+    import XBulk
+    monkeypatch.setattr(XBulk, "THREAD_VARIABLES_SET", ("OMP_NUM_THREADS",))
+    environ = {"XBULK_NAMES": ":".join(names), "OMP_NUM_THREADS": "1",
+               THREAD_MARK: "OMP_NUM_THREADS", "MKL_NUM_THREADS": "4"}
+    mlip.main(environ)
+    assert computed == [(tmp_path / "phase", names)]
+    assert environ == {"XBULK_NAMES": "p0:p1", "MKL_NUM_THREADS": "4"}
+
+
+def test_job_script_runs_the_group(config, calc, tmp_path):
+    """job.sh as XBulk writes it for the engine mlip, run by bash as SLURM would
+    (working folder = phase folder, XBULK_NAMES set): every .mlo is written by the
+    real "python -m XBulk.mlip", and its report goes to the job's output."""
+    import os
+    import subprocess
+    from pathlib import Path
+    from XBulk.slurm import write_job_script
+    c = config()
+    names = [calc(c, "scf", bulk("Au", "fcc", a=a), name=f"p{i}") for i, a in enumerate((4.0, 4.1))]
+    script = write_job_script(c)
+    environment = {**os.environ, "XBULK_NAMES": ":".join(names),
+                   # the job imports XBulk from this folder, as the installed package would
+                   "PYTHONPATH": str(Path(__file__).parents[1])}
+    done = subprocess.run(["bash", str(script)], cwd=tmp_path / "phase", env=environment,
+                          capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith("model emt on cpu") and "p1: scf, E = " in done.stdout
+    for name in names:
+        assert mlip.read_output(tmp_path / "phase" / name / f"{name}.mlo").ok

@@ -46,9 +46,26 @@ def test_script_without_final_newline():
 
 
 def test_write_job_script(tmp_path):
-    config = SimpleNamespace(run_folder=tmp_path / "Au", cluster=SCRIPT)
+    config = SimpleNamespace(run_folder=tmp_path / "Au", cluster=SCRIPT, engine="qe")
     path = write_job_script(config)
     assert path == tmp_path / "Au" / "job.sh" and path.read_text() == job_script(SCRIPT)
+
+
+MLIP_SCRIPT = "#!/bin/bash\n#SBATCH --time=00:30:00\n#SBATCH --gres=gpu:1\nmodule load cuda"
+
+
+@pytest.mark.parametrize("launcher, start", [("", ""), ("time srun", "time srun ")])
+def test_mlip_job_script(tmp_path, launcher, start):
+    """Engine mlip (2026-12-22): the user's script as it is (header and setup), then
+    the command XBulk adds: [launcher] <this python> -m XBulk.mlip; no TASK_LINES
+    (the one task computes the whole group in the phase folder)."""
+    import shlex
+    import sys
+    config = SimpleNamespace(run_folder=tmp_path / "Au", cluster=MLIP_SCRIPT, engine="mlip",
+                             launcher=launcher)
+    text = write_job_script(config).read_text()
+    assert text == MLIP_SCRIPT + "\n" + f"{start}{shlex.quote(sys.executable)} -m XBulk.mlip\n"
+    assert TASK_LINES not in text
 
 
 def test_each_task_runs_its_calculation(tmp_path):
@@ -76,6 +93,15 @@ def test_submit():
     assert run.commands == [["sbatch", "--parsable", "--array=0-2", "--job-name=XB_Au_1_ecut_0",
                              "--chdir=/run/Au/1_ecut", "--export=ALL,XBULK_NAMES=a:b:c",
                              "/run/Au/job.sh"]]
+
+
+def test_submit_one_task():
+    """Engine mlip: one task for the whole group, every name in XBULK_NAMES."""
+    run = FakeRun("4243\n")
+    submit(Path("/run/Au/job.sh"), Path("/run/Au/4_eos_p1"), "XB_Au_4_eos_p1",
+           ["a", "b", "c"], run=run, one_task=True)
+    assert run.commands[0][2] == "--array=0-0"
+    assert run.commands[0][5] == "--export=ALL,XBULK_NAMES=a:b:c"
 
 
 @pytest.mark.parametrize("stdout", [

@@ -71,6 +71,19 @@ E(V) points and their fit); a group with anything missing adds nothing, so the
 plots (plots.write) never mix done and pending points. Replay(dry=True) reads
 only the files: no squeue, no log, no submission (the "XBulk plot" command).
 Used by daemon.beat and cli.cmd_plot.
+
+Engine mlip (config.ENGINES; user, 2026-12-22): the same walk with the
+calculations made by a machine-learning potential (mlip.py). What changes:
+  - each calculation has <name>.json / <name>.mlo (mlip.write_input,
+    mlip.read_output, which gives a parser.PwOutput as pw.x's) and its name has
+    no cutoff and no grid (mlip.calculation_name); a group is ONE task of a job
+    array (slurm.submit, one_task: the model loaded once), every name logged as
+    SUBMIT <job>_0; no outdir, no restarts (time_limit is never set);
+  - steps 1-2 and the rechecks after step 3 are skipped (nothing to converge:
+    the values are None); at V0 the "recheck" is one scf (5_check_p<n>, reconverge):
+    the energy of the crystal for the cohesive energy; the passes end after one;
+  - step 6: each element as ONE atom without a cell (pbc False), one scf: the
+    energy is the model's reference E0 (config.REQUIRED_MLIP); no spin.
 """
 
 import subprocess
@@ -78,8 +91,9 @@ from collections import Counter
 from dataclasses import dataclass, replace
 
 import numpy as np
+from ase import Atoms
 
-from . import output, plots, slurm
+from . import mlip, output, plots, slurm
 from .config import EXTRA_POINTS, MODES, element_of
 from .convergence import converged_index, next_step, pressure_tolerance
 from .eos import EosError, fit_eos, pressure_deviation, shape_at_volume
@@ -149,7 +163,8 @@ class Record:
 @dataclass(frozen=True)
 class Calc:
     """One calculation: kind (qe_input.CALCULATIONS), cutoff (Ry), grid, structure;
-    atom = the element of an isolated atom (step 6), None for the crystal."""
+    atom = the element of an isolated atom (step 6), None for the crystal.
+    Engine mlip: cutoff and grid None; an isolated atom has no structure (None)."""
     kind: str
     ecut: float
     kpoints: tuple
@@ -171,10 +186,10 @@ class MagneticState:
 @dataclass(frozen=True)
 class Result:
     """What the run found. Made by Replay.walk; written by output.write."""
-    ecut: float                    # chosen cutoff, Ry
-    kpoints: tuple                 # chosen grid
-    ecut_max: float                # most converged cutoff computed
-    kpoints_max: tuple             # most converged grid computed
+    ecut: float | None             # chosen cutoff, Ry (None: engine mlip, for all four)
+    kpoints: tuple | None          # chosen grid
+    ecut_max: float | None         # most converged cutoff computed
+    kpoints_max: tuple | None      # most converged grid computed
     fit: object                    # eos.EosFit, per cell
     n_atoms: int
     volumes: tuple                 # E(V) points, Angstrom^3 per cell
@@ -184,11 +199,13 @@ class Result:
     structure: object              # config.Structure at V0 (after the calculations at V0)
     relax_passes: int              # passes of step 3 (0: the mode has no relax)
     eos_passes: int                # passes of steps 4-5
-    bulk_energies: tuple           # eV per cell, scf at `structure` (the last recheck):
+    bulk_energies: tuple           # eV per cell, scf at `structure` (the last recheck;
+                                   # engine mlip: its one scf, a single value):
                                    # (ecut, kpoints), (ecut_max, kpoints), (ecut, kpoints_max)
     bulk_pressures: tuple          # kbar, the same three scf: their differences are
                                    # reported as volume errors (output.text)
     atom_energies: dict            # element -> (eV at ecut, eV at ecut_max), isolated atom
+                                   # (engine mlip: (eV, None), the model's E0)
     atom_magnetizations: dict      # element -> total magnetization found by pw.x (Bohr mag.)
     crystal_magnetization: float | None = None   # absolute magnetization of the crystal at
                                    # V0 (the scf of the last recheck at the chosen values,
@@ -224,8 +241,12 @@ class Result:
           cutoff: E_coh with crystal AND atoms at ecut_max, minus E_coh;
           k:      the crystal at kpoints_max minus at kpoints, per atom
                   (the atoms are computed at Gamma only: no k error there).
+        Engine mlip: one bulk energy (the scf at V0) and no convergence
+        parameters, so (E_coh, None, None).
         Used by output.text."""
         coh = self.cohesive_energy(self.bulk_energies[0])
+        if len(self.bulk_energies) == 1:
+            return coh, None, None
         return (coh, self.cohesive_energy(self.bulk_energies[1], 1) - coh,
                 (self.bulk_energies[2] - self.bulk_energies[0]) / sum(self.composition.values()))
 
@@ -268,6 +289,7 @@ class Replay:
         self.folder = config.run_folder
         self.bulk_modulus = None
         self.dry = dry                 # read only (XBulk plot): no squeue, log, submission
+        self.mlip = config.engine == "mlip"    # engine mlip (module docstring)
         self.records = []              # complete groups, for plots.write (Record)
         self.magnetic = {}             # (phase, name) -> MagneticState of every calculation read (keep)
         self.pending = None            # dry: (phase, done, of) where the walk stopped
@@ -367,8 +389,24 @@ class Replay:
                        qe={**config.qe, "system": system, "electrons": electrons})
 
     def name(self, calc):
-        """The calculation's name (qe_input.calculation_name), at its structure."""
+        """The calculation's name (qe_input.calculation_name), at its structure;
+        engine mlip: mlip.calculation_name (calc_config is pw.x's: not used)."""
+        if self.mlip:
+            config = (self.config if calc.structure is None
+                      else replace(self.config, structure=calc.structure))
+            return mlip.calculation_name(config, calc.kind, atom=calc.atom)
         return calculation_name(self.calc_config(calc), calc.kind, calc.ecut, calc.kpoints)
+
+    def output_path(self, phase, name):
+        """The output file of a calculation: <name>.pwo, or <name>.mlo with engine
+        mlip (mlip.OUTPUT). Used by group and _read_only."""
+        suffix = mlip.OUTPUT if self.mlip else ".pwo"
+        return self.folder / phase / name / f"{name}{suffix}"
+
+    def read(self, path, kind):
+        """An output as a parser.PwOutput: parser.read_output for pw.x,
+        mlip.read_output for the engine mlip. Used by group and _read_only."""
+        return (mlip.read_output if self.mlip else read_output)(path, kind)
 
     def group(self, phase, calcs):
         """The outputs (parser.PwOutput) of calcs, in order, once all are good.
@@ -391,8 +429,7 @@ class Replay:
         restarts = set()                   # names of the calculations to restart
         for calc in calcs:
             name = self.name(calc)
-            folder = self.folder / phase / name
-            pwo = folder / f"{name}.pwo"
+            pwo = self.output_path(phase, name)
             submit = self.log.last_submit(prefix, phase, name)
             state = None if submit is None else slurm.task_state(self.states, submit[1], submit[2])
             last = self.log.last_event(prefix, phase, name)
@@ -401,7 +438,7 @@ class Replay:
                     self.log.write(self.config, phase, name, "RUNNING")
                 waiting = True
                 continue
-            output = read_output(pwo, calc.kind) if pwo.exists() else None
+            output = self.read(pwo, calc.kind) if pwo.exists() else None
             if output is not None and output.ok:
                 if last != "OK":
                     self.log.write(self.config, phase, name, "OK")
@@ -448,8 +485,8 @@ class Replay:
         outputs = []
         for calc in calcs:
             name = self.name(calc)
-            pwo = self.folder / phase / name / f"{name}.pwo"
-            output = read_output(pwo, calc.kind) if pwo.exists() else None
+            pwo = self.output_path(phase, name)
+            output = self.read(pwo, calc.kind) if pwo.exists() else None
             if output is not None and output.ok:
                 outputs.append(output)
         if len(outputs) < len(calcs):
@@ -483,11 +520,23 @@ class Replay:
         becomes <name>.part<k>.pwo and their input gets restart_mode = 'restart'
         (log: "SUBMIT <job>_<task> restart <k>"). The others start from scratch:
         an old output and old parts are removed (a new start, e.g. after a
-        FAILED and a new "XBulk run")."""
+        FAILED and a new "XBulk run").
+        Engine mlip: <name>.json (mlip.write_input, the atoms of mlip_atoms)
+        instead of the .pwi, an old .mlo removed, no outdir, no restarts; the
+        group is ONE task (slurm.submit, one_task), so every name gets
+        "SUBMIT <job>_0"."""
         names, notes = [], []
         for calc, name in missing:
             folder = self.folder / phase / name
             folder.mkdir(parents=True, exist_ok=True)
+            if self.mlip:
+                (folder / f"{name}{mlip.OUTPUT}").unlink(missing_ok=True)
+                atoms, labels = self.mlip_atoms(calc)
+                mlip.write_input(folder / f"{name}{mlip.INPUT}", self.config, calc.kind,
+                                 atoms, labels)
+                names.append(name)
+                notes.append("")
+                continue
             pwo = folder / f"{name}.pwo"
             restart = name in restarts
             if restart:
@@ -509,9 +558,21 @@ class Replay:
             (folder / f"{name}.pwi").write_text(text)
             names.append(name)
         job = slurm.submit(self.folder / slurm.JOB_SCRIPT, self.folder / phase,
-                           f"XB_{self.config.prefix}_{phase}", names, run=self.run)
+                           f"XB_{self.config.prefix}_{phase}", names, run=self.run,
+                           one_task=self.mlip)
         for task, (name, note) in enumerate(zip(names, notes)):
+            task = 0 if self.mlip else task          # engine mlip: one task for all
             self.log.write(self.config, phase, name, f"SUBMIT {job}_{task}{note}")
+
+    @staticmethod
+    def mlip_atoms(calc):
+        """(ASE Atoms, labels) of a calculation of the engine mlip: the crystal
+        (structure.build_atoms) with its tags as labels, or an isolated atom
+        alone without a cell (pbc False: no neighbour within the model's cutoff,
+        so its energy is the model's E0). Used by _submit."""
+        if calc.atom is not None:
+            return Atoms(calc.atom, pbc=False), [calc.atom]
+        return build_atoms(calc.structure), [tag for tag, _ in calc.structure.positions]
 
     # ----------------------------------------------------------------- the sweeps
 
@@ -573,6 +634,11 @@ class Replay:
         """After a recheck: (cutoff lost, grid lost) -> new values, swept again at
         this structure from the chosen ones, in the recheck's folder (its points
         are reused). Returns (values, changed?, the recheck's three outputs)."""
+        if self.mlip:
+            # engine mlip: nothing to converge; one scf at this structure (its
+            # energy is E_bulk of the cohesive energy, Result.bulk_energies)
+            output, = self.group(phase, [Calc("scf", None, None, structure)])
+            return values, False, (output,)
         ecut, kpoints, ecut_max, kpoints_max = values
         ecut_lost, k_lost, checked = self.recheck(phase, structure, *values)
         if ecut_lost:
@@ -594,8 +660,15 @@ class Replay:
         Gamma is also the bulk's k-point density in a box s times larger, n/s,
         in the limit of a large box. The k-point error is the crystal's alone
         (Result.cohesive). Spin as in calc_config. One job array, folder 6_atoms.
-        Returns ({element: (eV at ecut, eV at ecut_max)}, {element: magnetization})."""
+        Returns ({element: (eV at ecut, eV at ecut_max)}, {element: magnetization}).
+        Engine mlip: one atom alone without a cell per element (mlip_atoms), one
+        scf: ({element: (eV, None)}, {element: None}) (no cutoff, no spin)."""
         config = self.config
+        if self.mlip:
+            calcs = [Calc("scf", None, None, None, atom=element) for element in config.elements]
+            outputs = self.group("6_atoms", calcs)
+            return ({e: (o.energy, None) for e, o in zip(config.elements, outputs)},
+                    {e: None for e in config.elements})
         calcs = [Calc("scf", e, (1, 1, 1),
                       isolated_atom(element, config.atom_distance), atom=element)
                  for element in config.elements for e in (ecut, ecut_max)]
@@ -666,12 +739,17 @@ class Replay:
         after, point_kind, at_v0 = MODES[config.mode]
         structure = config.structure
 
-        # 1-2. convergence sweeps at the input cell
-        middle = config.kpoints.grid(config.kpoints.nstep // 2)
-        ecut, ecut_max = self.sweep("1_ecut", "ecut", structure, config.ecutwfc.start, middle)
-        kpoints, kpoints_max = self.sweep("2_kpoints", "kpoints", structure,
-                                          config.kpoints.start, ecut)
-        values = (ecut, kpoints, ecut_max, kpoints_max)
+        # 1-2. convergence sweeps at the input cell (engine mlip: none, nothing
+        #      to converge)
+        if self.mlip:
+            values = (None, None, None, None)
+        else:
+            middle = config.kpoints.grid(config.kpoints.nstep // 2)
+            ecut, ecut_max = self.sweep("1_ecut", "ecut", structure, config.ecutwfc.start,
+                                        middle)
+            kpoints, kpoints_max = self.sweep("2_kpoints", "kpoints", structure,
+                                              config.kpoints.start, ecut)
+            values = (ecut, kpoints, ecut_max, kpoints_max)
 
         # 3. relax / vc-relax after the convergence, until the convergence holds there
         relax_passes = 0
@@ -679,6 +757,8 @@ class Replay:
             for relax_passes in range(1, MAX_PASSES + 1):
                 structure = self.relaxations(f"3_relax_p{relax_passes}", after, structure,
                                              *values[:2])
+                if self.mlip:              # no convergence to recheck
+                    break
                 values, changed, _ = self.reconverge(f"3_check_p{relax_passes}", structure,
                                                      values)
                 if not changed:
@@ -723,8 +803,9 @@ class Replay:
         atom_energies, moments = self.isolated_atoms(at, values[0], values[2])
 
         return Result(
-            ecut=values[0], kpoints=tuple(values[1]), ecut_max=values[2],
-            kpoints_max=tuple(values[3]), fit=fit, n_atoms=outputs[0].n_atoms,
+            ecut=values[0], kpoints=None if values[1] is None else tuple(values[1]),
+            ecut_max=values[2], kpoints_max=None if values[3] is None else tuple(values[3]),
+            fit=fit, n_atoms=outputs[0].n_atoms,
             volumes=tuple(volumes), energies=tuple(energies), pressures=tuple(pressures),
             deviation=tuple(pressure_deviation(fit, volumes, pressures).tolist()),
             structure=at, relax_passes=relax_passes, eos_passes=eos_passes,

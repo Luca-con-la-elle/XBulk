@@ -9,8 +9,8 @@ a pw.x output. Only who computes energy, forces and stress changes:
     <run>/<phase>/<name>/<name>.json   the input  (write_input, by the workflow)
     <run>/<phase>/<name>/<name>.mlo    the output (compute, in the job; JSON)
 
-The job runs "<python of XBulk's venv> -m XBulk.mlip" (the main of this module,
-planned; the line is written by XBulk in job.sh, never by the user, and it is no
+The job runs "<python of XBulk's venv> -m XBulk.mlip" (main, the main of this
+module; the line is written by XBulk in job.sh, never by the user, and it is no
 command of the CLI: the user only ever types "XBulk run"), which runs compute
 for ALL the calculations
 of a group in one process: the model is loaded once (seconds) and each
@@ -46,9 +46,9 @@ stress is (1/V) dE/d(strain) and pw.x prints minus that.
 Backends (config.MLIP_DEFAULTS): "ase", here; "torchsim" (the group in one batch
 on the GPU) is planned: until then its calculations end with an error.
 
-Who uses this module: workflow.Replay (calculation_name, write_input, read_output;
-planned), the job through "python -m XBulk.mlip" (compute; planned),
-output.cost_lines (run_interval; planned).
+Who uses this module: workflow.Replay (calculation_name, write_input, read_output,
+OUTPUT), the job through "python -m XBulk.mlip" (main), output.cost_lines
+(run_interval), output.model_record (OUTPUT) and output.mlip_text (criteria).
 Tests: tests/test_mlip.py (with ASE's EMT instead of a MACE model).
 """
 
@@ -91,7 +91,7 @@ def calculation_name(config, calculation, volume_factor=1.0, atom=None):
       atom:     <prefix>_atom_<element>_mlip   (one atom, no cell)
     The model and its settings are not in the name: they are the same for the
     whole run (a new model needs a new prefix, as any change of qe with pw.x).
-    Used by workflow.Replay (planned)."""
+    Used by workflow.Replay.name."""
     if calculation not in CALCULATIONS:
         raise ValueError(f"calculation must be one of {CALCULATIONS}, got {calculation!r}")
     if atom is not None:
@@ -103,7 +103,8 @@ def calculation_name(config, calculation, volume_factor=1.0, atom=None):
 def criteria(config):
     """The convergence criteria of a relax, from the user's thresholds (the same
     numbers as for pw.x, converted to eV and Angstrom) and qe.control.nstep (the
-    most steps, default qe_input.DEFAULTS). Used by write_input."""
+    most steps, default qe_input.DEFAULTS). Used by write_input and
+    output.mlip_text."""
     relax = config.thresholds["relax"]
     nstep = config.qe.get("control", {}).get("nstep", DEFAULTS["control"]["nstep"])
     return {
@@ -123,7 +124,7 @@ def write_input(path, config, kind, atoms, labels):
             written back in the output, so that the workflow can check them
     The file has everything compute needs (it does not read the YAML): the
     geometry, the kind, the criteria (criteria) and the model (config.Mlip).
-    Used by workflow.Replay._submit (planned)."""
+    Used by workflow.Replay._submit."""
     if kind not in CALCULATIONS:
         raise ValueError(f"kind must be one of {CALCULATIONS}, got {kind!r}")
     periodic = bool(atoms.pbc.any())
@@ -314,7 +315,7 @@ def compute(folder, names, calculator=None, out=print):
     the others go on; the workflow reports it as FAILED. If the model cannot be
     loaded every output gets that error. out: where the one-line report of each
     calculation goes (the job's output, slurm-<job>_0.out).
-    Used by the job, "python -m XBulk.mlip" (planned)."""
+    Used by main, the job ("python -m XBulk.mlip")."""
     folder = Path(folder)
     inputs = {name: json.loads((folder / name / f"{name}{INPUT}").read_text())
               for name in names}
@@ -358,7 +359,7 @@ def read_output(path, calculation="scf"):
     "mlip" (so that PwOutput.problems reports what this calculation can lack:
     PwOutput.mlip_problems). An output that cannot be read
     (it should not happen: _write is atomic) is a run that did not finish.
-    Used by workflow.Replay.group (planned)."""
+    Used by workflow.Replay.read (group, _read_only)."""
     try:
         data = json.loads(Path(path).read_text())
     except (OSError, ValueError) as error:
@@ -398,8 +399,37 @@ def _time(text):
 def run_interval(path):
     """(start, end, approximate) of one calculation, as parser.run_interval for
     a pw.x output: from the times compute wrote; (None, None, True) if they are
-    not there. Used by output.cost_lines (planned)."""
+    not there. Used by output.cost_lines."""
     output = read_output(path)
     if output.started is None or output.ended is None:
         return None, None, True
     return output.started, output.ended, False
+
+
+# ------------------------------------------------------------------ the job
+
+def main(environ=os.environ):
+    """What the job of a group runs, through the line that XBulk adds to job.sh
+    ("<launcher> <python> -m XBulk.mlip", slurm.mlip_command): compute every
+    calculation of XBULK_NAMES (the names of the group, "a:b:c", from sbatch's
+    --export, slurm.submit) in the working folder, which is the phase folder
+    (sbatch --chdir).
+
+    Before anything is computed, the thread variables that XBulk/__init__.py set
+    for the package itself are removed (only those: a value of the user, e.g. an
+    "export OMP_NUM_THREADS=8" in mlip.cluster, stays): importing the package
+    sets them to 1 against OpenBLAS on login nodes, but torch reads them when it
+    is imported (make_calculator, after this) and would compute with one thread
+    on a CPU. Each line of report is flushed at once, so that the job's output
+    (slurm-<job>_0.out) shows the progress while the job runs.
+    environ: os.environ (the tests give a dict)."""
+    from . import THREAD_MARK, THREAD_VARIABLES_SET
+    for name in (*THREAD_VARIABLES_SET, THREAD_MARK):
+        environ.pop(name, None)
+    names = environ["XBULK_NAMES"].split(":")
+    compute(Path.cwd(), names, out=lambda line: print(line, flush=True))
+
+
+# "python -m XBulk.mlip" runs this file as the module __main__
+if __name__ == "__main__":
+    main()

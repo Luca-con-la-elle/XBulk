@@ -137,9 +137,17 @@ def test_cost_counts_parallel_runs_once(make_config):
         file.write("2026-12-16 08:00:00 | Au | Au | Au.upf | 1_ecut | a | SUBMIT 1_0\n")
     lines = cost_lines(config)
     row = next(line for line in lines if line.startswith("1_ecut"))
-    assert row.split()[1:] == ["2", "1", "4.00", "3.00", "3.50"]
+    assert row.split()[1:] == ["2", "1", "4:00:00", "3:00:00", "3:30:00"]
     run = next(line for line in lines if line.startswith("run"))
-    assert run.split()[1:] == ["2", "1", "5.00", "3.00", "3.50"]     # from RUN START 7:00
+    assert run.split()[1:] == ["2", "1", "5:00:00", "3:00:00", "3:30:00"]   # from RUN START 7:00
+    assert "h:mm:ss" in lines[1]
+
+
+@pytest.mark.parametrize("seconds, text", [(0, "0:00:00"), (4.6, "0:00:05"), (59.5, "0:01:00"),
+                                           (3725.4, "1:02:05"), (93600, "26:00:00")])
+def test_duration(seconds, text):
+    from XBulk.output import duration
+    assert duration(seconds) == text
 
 
 # ------------------------------------------------- plot from the run folder alone

@@ -16,6 +16,10 @@ $XBULK_NAME.pwi and writes $XBULK_NAME.pwo. SLURM's own output of task i is
 <phase folder>/slurm-<job>_<i>.out (sbatch opens it before the script runs,
 so it cannot be inside the task's folder).
 
+Engine mlip (user, 2026-12-22): job.sh is mlip.cluster (header and setup only)
+with the line of mlip_command at its end, and every group is an array of ONE
+task (submit, one_task) that computes all its calculations in one process.
+
 Job states come from squeue only, never sacct (the user's choice, 2026-12-11):
 a task that squeue no longer lists has ended (whether it went well is read in
 its .pwo); a squeue that fails raises SlurmError, never an empty answer, so a
@@ -29,7 +33,9 @@ per beat for all runs) and cli.py (write_job_script, queue and cancel).
 import getpass
 import os
 import re
+import shlex
 import subprocess
+import sys
 from pathlib import Path
 
 JOB_SCRIPT = "job.sh"
@@ -79,16 +85,36 @@ def _call(command, run, env=None):
     return done.stdout
 
 
-def job_script(cluster):
-    """The text of job.sh: the user's script with TASK_LINES after its header.
+def mlip_command(config):
+    """The line XBulk adds at the end of the job script with engine mlip (user,
+    2026-12-22): "<launcher> <python> -m XBulk.mlip". The python is the one
+    running XBulk now (sys.executable: the python of XBulk's virtual
+    environment, where mace is installed), so the job never depends on which
+    python the node has; launcher = mlip.launcher (config.Config.launcher), e.g.
+    "srun" or "time srun", or nothing. The user writes only the header and the
+    setup (module load, export) in mlip.cluster. shlex.quote: a path with spaces
+    stays one word. Used by write_job_script."""
+    command = f"{shlex.quote(sys.executable)} -m XBulk.mlip"
+    return f"{config.launcher} {command}".strip()
 
-    The header is the first lines that are comments or empty: the "#!" line
-    and the #SBATCH lines, which sbatch reads only BEFORE the first command.
-    So the two lines go right after it, before the user's first command.
+
+def job_script(cluster, command=None):
+    """The text of job.sh.
+
+    pw.x (command None): the user's script with TASK_LINES after its header. The
+    header is the first lines that are comments or empty: the "#!" line and the
+    #SBATCH lines, which sbatch reads only BEFORE the first command. So the two
+    lines go right after it, before the user's first command.
+    engine mlip (command = mlip_command): the user's script, then the command as
+    its last line. No TASK_LINES: the one task of the job computes every
+    calculation of the group (mlip.main reads XBULK_NAMES) in the phase folder,
+    its working folder (--chdir).
     Used by write_job_script."""
     lines = cluster.splitlines(keepends=True)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += "\n"
+    if command is not None:
+        return "".join(lines) + command + "\n"
     header = 0
     while header < len(lines) and (not lines[header].strip()
                                    or lines[header].lstrip().startswith("#")):
@@ -97,17 +123,22 @@ def job_script(cluster):
 
 
 def write_job_script(config):
-    """Write <run folder>/job.sh (job_script of config.Config.cluster) and
-    return its path. Written by "XBulk run" (cli.cmd_run), and
-    the same for every job of the run."""
+    """Write <run folder>/job.sh (job_script of config.Config.cluster, with the
+    command of mlip_command for engine mlip) and return its path. Written by
+    "XBulk run" (cli.cmd_run), and the same for every job of the run."""
     path = Path(config.run_folder) / JOB_SCRIPT
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(job_script(config.cluster))
+    command = mlip_command(config) if config.engine == "mlip" else None
+    path.write_text(job_script(config.cluster, command))
     return path
 
 
-def submit(script, folder, job_name, names, run=subprocess.run):
+def submit(script, folder, job_name, names, run=subprocess.run, one_task=False):
     """Submit one job array, task i = calculation names[i], and return its id.
+    one_task (engine mlip): an array of ONE task (--array=0-0) that computes
+    every name (mlip.main, the model loaded once); an array and not a plain job,
+    so that squeue still shows "<job>_0" and task_state, task_report and the log
+    ("SUBMIT <job>_0" for every name) work as for pw.x.
 
     script:   path of job.sh (write_job_script)
     folder:   the phase folder; each name has its subfolder there, with
@@ -125,7 +156,8 @@ def submit(script, folder, job_name, names, run=subprocess.run):
     look ended).
     """
     names = list(names)
-    output = _call(["sbatch", "--parsable", f"--array=0-{len(names) - 1}",
+    last = 0 if one_task else len(names) - 1
+    output = _call(["sbatch", "--parsable", f"--array=0-{last}",
                     f"--job-name={job_name}", f"--chdir={folder}",
                     f"--export=ALL,XBULK_NAMES={':'.join(names)}", str(script)], run,
                    env=job_environment())

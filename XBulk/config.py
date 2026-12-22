@@ -184,7 +184,7 @@ MLIP_REQUIRED = ("model", "cluster")
 
 # mlip.launcher (optional, user, 2026-12-22): free text that XBulk puts in front of
 # the command it adds at the end of job.sh ("<launcher> <python> -m XBulk.mlip";
-# slurm.write_job_script, planned), e.g. "srun" or "time". The user writes only the
+# slurm.mlip_command), e.g. "srun" or "time". The user writes only the
 # header and the setup (module load, export) in mlip.cluster: the command itself is
 # always the same (the python of XBulk's venv), so XBulk writes it; whatever must
 # go in front of it on the same line goes here. Default: nothing.
@@ -257,8 +257,8 @@ class KpointSweep:
 @dataclass(frozen=True)
 class Mlip:
     """The "mlip" section (engine mlip; MLIP_DEFAULTS). Made by _mlip; written into
-    every input of a calculation by mlip.write_input (planned), read by
-    mlip.compute (planned) in the job."""
+    every input of a calculation by mlip.write_input, read by
+    mlip.compute in the job."""
     model: str                     # absolute path of a model file, a name known to
                                    # mace_mp (downloaded: needs internet), or EMT_MODEL
     dtype: str = "float64"
@@ -311,7 +311,7 @@ class Config:
     engine: str = "qe"             # key of ENGINES
     mlip: Mlip | None = None       # the "mlip" section with engine mlip, else None
     launcher: str = DEFAULT_LAUNCHER   # mlip.launcher: in front of the command of the job
-                                   # (engine mlip; slurm.write_job_script, planned)
+                                   # (engine mlip; slurm.mlip_command)
 
     @property
     def elements(self):
@@ -495,7 +495,7 @@ REQUIRED = ("structure", "pseudo_dir", "pseudos", "dual", "spin", "mode", "conve
 # sweeps (they are pw.x's: if written they are ignored, as any entry XBulk does not
 # use), and the job script is mlip.cluster instead of cluster. No isolated_atoms
 # either (user, 2026-12-22): with a local potential the isolated atom is ONE atom
-# without a cell (pbc False, mlip.compute, planned). It has no neighbour within
+# without a cell (pbc False, workflow.Replay.mlip_atoms). It has no neighbour within
 # the cutoff of the model, so its energy is exactly the model's reference E0(Z),
 # with no box to converge; a periodic box would add nothing for MACE (images
 # beyond r_cut = 6 A are not seen) and would be wrong with D3, whose cutoff
@@ -562,7 +562,7 @@ def load_config(path, check_pseudos=True):
       the magnetism is ignored: spin "none", no starting_magnetization,
       magnetization_angles or atom moments, whatever the YAML says. cluster =
       mlip.cluster. thresholds and qe are still read: the relax thresholds and
-      qe.control.nstep are converted for the optimizer (mlip.write_input, planned).
+      qe.control.nstep are converted for the optimizer (mlip.criteria).
     Relative folders start from the folder of the YAML (pseudo_dir, outdir,
     run_dir, a model file; outdir is not checked nor created here:
     workflow.Replay creates each calculation's folder in it).

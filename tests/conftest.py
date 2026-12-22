@@ -29,6 +29,7 @@ import pytest
 import yaml
 from ase.units import GPa, Bohr, Ry
 
+from XBulk import mlip
 from XBulk.config import load_config
 from XBulk.eos import birch_murnaghan, birch_murnaghan_pressure
 from XBulk.log import Log
@@ -215,7 +216,10 @@ class FakeCluster:
     squeue:  the lines of `queue` ("<job>_<task>|<state>"); fails if squeue_fails;
     scancel: removes the tasks of the jobs from the queue (cancelled: no output).
     finish(...) runs the pending tasks: writes their .pwo with fake_output and
-    removes them from the queue."""
+    removes them from the queue.
+    Engine mlip (the group's inputs are <name>.json, 2026-12-22): ONE task
+    "<job>_0" for the whole group, as slurm.submit(one_task=True); finish runs
+    the real mlip.compute on it (the model of the inputs: EMT in the tests)."""
 
     def __init__(self):
         self.next_id = 1000
@@ -224,6 +228,7 @@ class FakeCluster:
         self.submitted = []                # (job name, [names])
         self.cancelled = []                # job ids given to scancel
         self.squeue_fails = False
+        self.groups = {}                   # "<job>_0" -> (phase folder, names): engine mlip
 
     def __call__(self, command, **kwargs):
         if command[0] == "squeue":
@@ -240,6 +245,13 @@ class FakeCluster:
         names = options["export"].split("XBULK_NAMES=")[1].split(":")
         job = str(self.next_id)
         self.next_id += 1
+        folder = Path(options["chdir"])
+        if (folder / names[0] / f"{names[0]}.json").exists():     # engine mlip
+            assert options["array"] == "0-0"
+            self.queue[f"{job}_0"] = "PENDING"
+            self.groups[f"{job}_0"] = (folder, names)
+            self.submitted.append((options["job-name"], names))
+            return _answer(f"{job}\n")
         for task, name in enumerate(names):
             self.queue[f"{job}_{task}"] = "PENDING"
             self.tasks[f"{job}_{task}"] = Path(options["chdir"]) / name
@@ -251,6 +263,12 @@ class FakeCluster:
         "timeout" | "stagnating" (fake_output) | "lost" (no output at all, as a
         node that died)."""
         for key in list(self.queue):
+            if key in self.groups:                 # engine mlip: the whole group
+                phase, names = self.groups[key]
+                if kind(phase / names[0]) != "lost":
+                    mlip.compute(phase, names, out=lambda line: None)
+                del self.queue[key]
+                continue
             folder = self.tasks[key]
             what = kind(folder)
             if what != "lost":

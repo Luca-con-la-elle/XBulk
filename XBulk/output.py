@@ -26,10 +26,16 @@ before "DONE" in the log). Plain text, for a person to read:
      pseudopotential files suggest: upf_note), grid and its spacings, the most
      converged values computed, tolerances, max_extra, pw.x thresholds, passes.
 
+Engine mlip (user, 2026-12-22): mlip_text, the same sections without what
+belongs to pw.x (pseudopotentials, cutoff, k-points, convergence of the
+parameters, magnetism), with the model (model_record: from the outputs) and the
+isolated atom as the model gives it (its reference energy E0).
+
 The UPF files are read here and only here, and only for the note on dual
 (decision of 2026-12-12): nothing of the calculation depends on them.
 """
 
+import json
 import re
 import subprocess
 import time
@@ -40,6 +46,7 @@ import numpy as np
 
 from .config import ANGLES, EXTRA_POINTS, by_tag, element_of, start_moments
 from . import log as run_log
+from . import mlip
 from .convergence import pressure_tolerance
 from .kpoints import spacings
 from .parser import run_interval
@@ -311,14 +318,20 @@ def cost_lines(config, log_path=None):
                every .pwo and .part<k>.pwo is one run): time with one running;
       compute  the sum of the pw.x runs: what the allocation pays (x the GPUs or
                cores the job script asks for).
-    The run's line: elapsed from the first RUN START. Used by text."""
+    The run's line: elapsed from the first RUN START.
+    Engine mlip: the same from the .mlo outputs (mlip.run_interval: the times
+    written by mlip.compute); the calculations of a group run one after the
+    other in one task, so there running = compute. Used by text and mlip_text."""
     folder = Path(config.run_folder)
     started, submits = run_log.times(config.prefix, log_path)
     phases = {}                            # phase -> [(start, end)], calculations, parts
     approximate = False
-    for pwo in folder.glob("*/*/*.pwo"):
+    engine = "mlip" if config.engine == "mlip" else "pw.x"
+    pattern, interval = (f"*/*/*{mlip.OUTPUT}", mlip.run_interval) if engine == "mlip" \
+        else ("*/*/*.pwo", run_interval)
+    for pwo in folder.glob(pattern):
         phase = pwo.parent.parent.name
-        begin, end, approx = run_interval(pwo)
+        begin, end, approx = interval(pwo)
         if begin is None:
             continue
         approximate |= approx
@@ -329,10 +342,10 @@ def cost_lines(config, log_path=None):
     if not phases:
         return []
     order = sorted(phases, key=lambda ph: min(s for s, _ in phases[ph][0]))
-    hours = lambda seconds: f"{seconds / 3600:8.2f}"         # noqa: E731
-    out = ["", "== Cost (time of the pw.x runs, hours) ==",
-           f"{'phase':14s} {'calcs':>5s} {'restarts':>8s} {'elapsed':>8s} {'running':>8s} "
-           f"{'compute':>8s}"]
+    clock = lambda seconds: f"{duration(seconds):>10s}"      # noqa: E731
+    out = ["", f"== Cost (time of the {engine} runs, h:mm:ss) ==",
+           f"{'phase':14s} {'calcs':>5s} {'restarts':>8s} {'elapsed':>10s} {'running':>10s} "
+           f"{'compute':>10s}"]
     every = []
     for phase in order:
         runs, calcs, parts = phases[phase]
@@ -340,21 +353,30 @@ def cost_lines(config, log_path=None):
         last = max(e for _, e in runs)
         first = submits.get(phase, min(s for s, _ in runs))
         out.append(f"{phase:14s} {len(calcs):5d} {parts[0]:8d} "
-                   f"{hours((last - first).total_seconds())} {hours(_union(runs))} "
-                   f"{hours(sum((e - s).total_seconds() for s, e in runs))}")
+                   f"{clock((last - first).total_seconds())} {clock(_union(runs))} "
+                   f"{clock(sum((e - s).total_seconds() for s, e in runs))}")
     last = max(e for _, e in every)
     first = started or min(s for s, _ in every)
     out.append(f"{'run':14s} {sum(len(phases[p][1]) for p in order):5d} "
                f"{sum(phases[p][2][0] for p in order):8d} "
-               f"{hours((last - first).total_seconds())} {hours(_union(every))} "
-               f"{hours(sum((e - s).total_seconds() for s, e in every))}")
+               f"{clock((last - first).total_seconds())} {clock(_union(every))} "
+               f"{clock(sum((e - s).total_seconds() for s, e in every))}")
     out.append("elapsed: first submission -> last end (queue included; the run: from RUN "
-               "START, pauses after a FAILED too); running: at least one pw.x run active; "
+               f"START, pauses after a FAILED too); running: at least one {engine} run active; "
                "compute: sum of the runs (x the resources of your job script)")
     if approximate:
         out.append("~ some run has no end stamp (killed or still running): it ends at the "
                    "time its output was last written")
     return out
+
+
+def duration(seconds):
+    """Seconds as hours:minutes:seconds, e.g. 3725.4 -> "1:02:05" (user,
+    2026-12-22: minutes and seconds too, not only hours with 2 decimals, which
+    showed 0.00 for the short calculations of the engine mlip). Hours are not
+    limited to 24 ("26:00:00"). Rounded to the second. Used by cost_lines."""
+    total = int(round(seconds))
+    return f"{total // 3600}:{total % 3600 // 60:02d}:{total % 60:02d}"
 
 
 def plots_line(made):
@@ -366,8 +388,65 @@ def plots_line(made):
     return f"plots: {Path(made[0]).parent}  ({len(made)} files)"
 
 
+def equilibrium_lines(result):
+    """Section 2 of the results file: the Birch-Murnaghan fit (V0, E0, B0, B0')
+    and the structure at V0. The same for both engines. Used by text and
+    mlip_text."""
+    fit, n = result.fit, result.n_atoms
+    structure = result.structure
+    atoms = build_atoms(structure)
+    out = []
+    add = out.append
+    add("\n== Equilibrium (Birch-Murnaghan fit) ==")
+    add(f"V0  = {fit.v0:.4f} +- {fit.v0_error:.4f} A^3 per cell"
+        f"   ({fit.v0 / n:.4f} A^3/atom)")
+    add(f"E0  = {fit.e0:.6f} +- {fit.e0_error:.6f} eV per cell   ({fit.e0 / n:.6f} eV/atom)")
+    add(f"B0  = {fit.b0:.2f} +- {fit.b0_error:.2f} GPa")
+    add(f"B0' = {fit.b0_prime:.3f} +- {fit.b0_prime_error:.3f}")
+    if not fit.inside:
+        add("NOTE: V0 is outside the computed volumes (an extrapolation): choose a centre "
+            "closer to it")
+    add("structure at V0:")
+    if structure.bravais is not None:
+        add(f"  bravais {structure.bravais}: " + ", ".join(
+            f"{k} = {v:.3f} deg" if k in ANGLES else f"{k} = {v:.5f} A"
+            for k, v in structure.parameters.items()))
+    add("  primitive vectors (A):")
+    for row in atoms.cell.array:
+        add("    " + "  ".join(f"{x:12.6f}" for x in row))
+    add("  atoms (crystal coordinates):")
+    for symbol, x in zip([tag for tag, _ in structure.positions], atoms.get_scaled_positions()):
+        add(f"    {symbol:3s}" + "".join(f"{c:12.6f}" for c in x))
+    return out
+
+
+def eos_lines(result):
+    """Section 5: the E(V) points (with the absolute magnetization of each, if
+    the crystal has one). The same for both engines. Used by text and
+    mlip_text."""
+    fit, n = result.fit, result.n_atoms
+    structure = result.structure
+    atoms = build_atoms(structure)
+    out = []
+    add = out.append
+    add("\n== E(V) points ==")
+    # the absolute magnetization of each point, if the crystal has one: a jump with
+    # the volume (a moment that collapses) is a kink in the E(V)
+    magnetic = any((m or 0.0) >= VANISHED_MOMENT for m in result.eos_magnetizations)
+    add(f"{'V (A^3/cell)':>14s} {'E (eV/cell)':>16s} {'P (kbar)':>10s} {'P - P_fit':>10s}"
+        + (f" {'abs. mag.':>10s}" if magnetic else ""))
+    moments = result.eos_magnetizations if magnetic else (None,) * len(result.volumes)
+    for v, e, p, d, m in sorted(zip(result.volumes, result.energies, result.pressures,
+                                    result.deviation, moments), key=lambda row: row[0]):
+        add(f"{v:14.4f} {e:16.6f} {p:10.3f} {d:10.3f}" + (f" {m:10.2f}" if m is not None else ""))
+    return out
+
+
 def text(config, result, plots=None):
-    """The text of the results file (see the module docstring). Used by write."""
+    """The text of the results file (see the module docstring); engine mlip:
+    mlip_text. Used by write."""
+    if config.engine == "mlip":
+        return mlip_text(config, result, plots)
     fit, n = result.fit, result.n_atoms
     structure = result.structure
     atoms = build_atoms(structure)
@@ -399,26 +478,7 @@ def text(config, result, plots=None):
     for line in site_lines(config, result.crystal_sites) + order_lines(config, result):
         add(line)
 
-    add("\n== Equilibrium (Birch-Murnaghan fit) ==")
-    add(f"V0  = {fit.v0:.4f} +- {fit.v0_error:.4f} A^3 per cell"
-        f"   ({fit.v0 / n:.4f} A^3/atom)")
-    add(f"E0  = {fit.e0:.6f} +- {fit.e0_error:.6f} eV per cell   ({fit.e0 / n:.6f} eV/atom)")
-    add(f"B0  = {fit.b0:.2f} +- {fit.b0_error:.2f} GPa")
-    add(f"B0' = {fit.b0_prime:.3f} +- {fit.b0_prime_error:.3f}")
-    if not fit.inside:
-        add("NOTE: V0 is outside the computed volumes (an extrapolation): choose a centre "
-            "closer to it")
-    add("structure at V0:")
-    if structure.bravais is not None:
-        add(f"  bravais {structure.bravais}: " + ", ".join(
-            f"{k} = {v:.3f} deg" if k in ANGLES else f"{k} = {v:.5f} A"
-            for k, v in structure.parameters.items()))
-    add("  primitive vectors (A):")
-    for row in atoms.cell.array:
-        add("    " + "  ".join(f"{x:12.6f}" for x in row))
-    add("  atoms (crystal coordinates):")
-    for symbol, x in zip([tag for tag, _ in structure.positions], atoms.get_scaled_positions()):
-        add(f"    {symbol:3s}" + "".join(f"{c:12.6f}" for c in x))
+    out.extend(equilibrium_lines(result))
 
     coh, ecut_error, k_error = result.cohesive
     add("\n== Cohesive energy ==")
@@ -476,16 +536,7 @@ def text(config, result, plots=None):
     for label, dp in rows:                         # aligned labels
         add(f"  {label:<{width}s} {_volume_error(dp, fit.b0, config.volume_tol)}")
 
-    add("\n== E(V) points ==")
-    # the absolute magnetization of each point, if the crystal has one: a jump with
-    # the volume (a moment that collapses) is a kink in the E(V)
-    magnetic = any((m or 0.0) >= VANISHED_MOMENT for m in result.eos_magnetizations)
-    add(f"{'V (A^3/cell)':>14s} {'E (eV/cell)':>16s} {'P (kbar)':>10s} {'P - P_fit':>10s}"
-        + (f" {'abs. mag.':>10s}" if magnetic else ""))
-    moments = result.eos_magnetizations if magnetic else (None,) * len(result.volumes)
-    for v, e, p, d, m in sorted(zip(result.volumes, result.energies, result.pressures,
-                                    result.deviation, moments), key=lambda row: row[0]):
-        add(f"{v:14.4f} {e:16.6f} {p:10.3f} {d:10.3f}" + (f" {m:10.2f}" if m is not None else ""))
+    out.extend(eos_lines(result))
 
     add("\n== Convergence parameters ==")
     add(f"ecutwfc  = {result.ecut:g} Ry   (most converged computed: {result.ecut_max:g} Ry)")
@@ -516,6 +567,103 @@ def text(config, result, plots=None):
             f"{namelist}: " + ", ".join(f"{k} = {v}" for k, v in values.items())
             for namelist, values in config.qe.items()))
     # the plots and the cost (both after everything else: they describe the run)
+    add("")
+    add(plots_line(plots) if plots is not None else "plots: XBulk plot <file>.yaml")
+    out.extend(cost_lines(config))
+    return "\n".join(out) + "\n"
+
+
+def model_record(config):
+    """What identifies the model of an engine-mlip run, as mlip.compute wrote it in
+    the outputs (mlip.model_info): its settings, the sha256 of the model file, the
+    library versions; and the devices the jobs ran on (all of them: "auto" may
+    have given cuda to a job and cpu to another). From the outputs in their
+    order of phase and name; None if none can be read. Used by mlip_text."""
+    record, devices = None, []
+    for path in sorted(Path(config.run_folder).glob(f"*/*/*{mlip.OUTPUT}")):
+        try:
+            model = json.loads(path.read_text()).get("model") or {}
+        except (OSError, ValueError):
+            continue
+        record = record or model
+        if model.get("device") and model["device"] not in devices:
+            devices.append(model["device"])
+    return None if record is None else {**record, "devices": devices}
+
+
+def mlip_text(config, result, plots=None):
+    """The results file of a run of the engine mlip (user, 2026-12-22): the
+    sections of text without what belongs to pw.x (pseudopotentials, cutoff,
+    k-points, convergence of the parameters, magnetism):
+      1. the run, the model and how it was used (model_record);
+      2. the equilibrium (equilibrium_lines, as pw.x);
+      3. the cohesive energy, with the isolated atom as the model gives it: one
+         atom alone without a cell, i.e. its reference energy E0 (no errors of
+         cutoff or k-points: there are none);
+      4. the quality of the fit: rms of E - E_fit against energy_meV_atom, the
+         largest |P - P_fit| as a volume error;
+      5. the E(V) points (eos_lines);
+      6. the settings: criteria of the optimizer (pw.x's thresholds in eV/A),
+         E(V), passes;
+      7. plots and cost (cost_lines).
+    Nothing is corrected: what the model gives is reported as it is.
+    Used by text."""
+    fit, n = result.fit, result.n_atoms
+    out = []
+    add = out.append
+    add(f"XBulk results: {config.prefix}    ({time.strftime('%Y-%m-%d %H:%M')})")
+    add(f"written by: {code_version()}")
+    add(f"input: {config.source}")
+    add(f"engine: mlip    mode: {config.mode}    atoms per cell: {n}")
+    m = config.mlip
+    add(f"model: {m.model}")
+    record = model_record(config)
+    if record is not None:
+        if record.get("sha256"):
+            add(f"  sha256 {record['sha256']}")
+        versions = ", ".join(f"{k} {v}" for k, v in (record.get("versions") or {}).items() if v)
+        add(f"  devices: {', '.join(record['devices']) or '?'};  {versions}")
+    add(f"  backend {m.backend}, dtype {m.dtype}, device {m.device}, "
+        f"D3 dispersion {'on' if m.dispersion else 'off'}, optimizer {m.optimizer}"
+        + (f", launcher '{config.launcher}'" if config.launcher else ""))
+    add("  the model is used as it is (its training limits are not corrected); "
+        "no magnetism: spin and starting magnetization are not used")
+
+    out.extend(equilibrium_lines(result))
+
+    coh, _, _ = result.cohesive
+    add("\n== Cohesive energy ==")
+    add(f"E_coh = (E_bulk - sum_i n_i E_atom,i) / N = {coh:.4f} eV/atom"
+        "   (negative: the crystal is bound)")
+    add("  E_bulk: scf at the structure at V0")
+    add(f"  with E0 of the fit instead of the scf: "
+        f"{result.cohesive_energy(fit.e0):.4f} eV/atom")
+    add("isolated atoms: one atom alone without a cell, no neighbour within the cutoff of "
+        "the model: its energy is the model's reference energy E0 of the element, as the "
+        "model gives it (a parameter of its training, not a computed free atom)")
+    for element in config.elements:
+        energy, _ = result.atom_energies[element]
+        add(f"  {element:3s} x {result.composition[element]}: E = {energy:.6f} eV")
+
+    rms = fit.rms / n
+    deviation = max(abs(d) for d in result.deviation)
+    add("\n== Quality of the fit ==")
+    add(f"rms of E - E_fit:        {rms:8.4f} meV/atom   tolerance {config.energy_tol:g}"
+        f"   {_check(rms, config.energy_tol)}")
+    add(f"largest |P - P_fit| as a volume error, dV/V = dP / B0 (B0 = {fit.b0:.2f} GPa): "
+        + _volume_error(deviation, fit.b0, config.volume_tol))
+
+    out.extend(eos_lines(result))
+
+    add("\n== Settings ==")
+    c = mlip.criteria(config)
+    add(f"optimizer criteria (the same as a relax with QE): every force component <= {c['fmax']:.3g} eV/A "
+        f"(forc_conv_thr {config.thresholds['relax']['forc_conv_thr']:g} Ry/bohr), "
+        f"energy change <= {c['etot']:.3g} eV "
+        f"(etot_conv_thr {config.thresholds['relax']['etot_conv_thr']:g} Ry), "
+        f"stress <= {c['press']:g} kbar (press_conv_thr), at most {c['max_steps']} steps")
+    add(f"E(V): {config.eos_points} points, volume_range {config.volume_range:g}")
+    add(f"passes: relax {result.relax_passes}, E(V) {result.eos_passes}")
     add("")
     add(plots_line(plots) if plots is not None else "plots: XBulk plot <file>.yaml")
     out.extend(cost_lines(config))
