@@ -147,6 +147,46 @@ DEFAULT_MAX_RESTARTS = 10
 EXTRA_POINTS = 3
 DEFAULT_MAX_EXTRA = 3
 
+# The engines that compute energies, forces and stress (user, 2026-12-22):
+# "qe" = pw.x (the default, everything above); "mlip" = a machine-learning
+# interatomic potential (a MACE foundation model) through ASE, run by
+# "XBulk compute" in a job (mlip.compute). The sequence of the run is the same;
+# with "mlip" there is nothing to converge (no cutoff, no k-points: the
+# sweeps and the rechecks are skipped, workflow.Replay.walk) and the magnetism
+# is ignored (spin "none"). The model is used as it is: its limits (training,
+# softening) are not corrected (user's rule, 2026-12-22).
+ENGINES = ("qe", "mlip")
+
+# The "mlip" section: entry -> (default, allowed values or None = any). Only the
+# entries the code branches on have a list (as mode and spin); model and
+# cluster are required (MLIP_REQUIRED).
+#   dtype:      precision of the model; float64 by default: the run compares
+#               small differences of energy (meV/atom, sigma in meV/A^2), and
+#               float32 noise is of the same order
+#   backend:    "ase" (one structure at a time, symmetry kept by FixSymmetry,
+#               BFGS or FIRE) or "torchsim" (the whole group in one batch on the
+#               GPU, FIRE only)
+#   device:     "auto" = cuda if the job sees a GPU (the gres of mlip.cluster),
+#               otherwise cpu; or "cuda" / "cpu"
+#   dispersion: True = D3(BJ) added to the model (mace_mp); a choice of the
+#               physics, as vdw_corr with pw.x: False by default
+#   optimizer:  "bfgs" (as pw.x) or "fire": the algorithm, tunable when a relax
+#               does not converge (never the physics)
+MLIP_DEFAULTS = {
+    "dtype": ("float64", ("float32", "float64")),
+    "backend": ("ase", ("ase", "torchsim")),
+    "device": ("auto", ("auto", "cuda", "cpu")),
+    "dispersion": (False, (False, True)),
+    "optimizer": ("bfgs", ("bfgs", "fire")),
+}
+MLIP_REQUIRED = ("model", "cluster")
+
+# The model "emt": ASE's EMT calculator (effective medium theory: Al, Cu, Ag,
+# Au, Ni, Pd, Pt, plus H, C, N, O), instead of a MACE model. Only to test the
+# chain of a run (the tests, a first try on a cluster) in seconds and without
+# a GPU: not a physics choice.
+EMT_MODEL = "emt"
+
 
 class ConfigError(ValueError):
     """Something needed is missing from the input (or a k-point grid breaks
@@ -206,19 +246,33 @@ class KpointSweep:
 
 
 @dataclass(frozen=True)
+class Mlip:
+    """The "mlip" section (engine mlip; MLIP_DEFAULTS). Made by _mlip; written into
+    every input of a calculation by mlip.write_input (planned), read by
+    mlip.compute (planned) in the job."""
+    model: str                     # absolute path of a model file, a name known to
+                                   # mace_mp (downloaded: needs internet), or EMT_MODEL
+    dtype: str = "float64"
+    backend: str = "ase"
+    device: str = "auto"
+    dispersion: bool = False
+    optimizer: str = "bfgs"
+
+
+@dataclass(frozen=True)
 class Config:
     """The whole input: the result of load_config."""
     structure: Structure           # -> structure.build_atoms
     prefix: str                    # start of every calculation name (qe_input.calculation_name)
-    pseudo_dir: Path               # -> qe_input._settings
+    pseudo_dir: Path | None        # -> qe_input._settings; None with engine mlip
     pseudos: dict                  # element -> file name; -> qe_input.pw_input
-    dual: float                    # ecutrho / ecutwfc; -> qe_input._settings
+    dual: float | None             # ecutrho / ecutwfc; -> qe_input._settings; None with mlip
     spin: str                      # key of SPIN; -> qe_input._settings
     starting_magnetization: dict   # tag or element -> value; {} if not given (by_tag);
                                    # -> qe_input._set_magnetization
     mode: str                      # key of MODES
-    ecutwfc: CutoffSweep
-    kpoints: KpointSweep
+    ecutwfc: CutoffSweep | None    # None with engine mlip: nothing to converge
+    kpoints: KpointSweep | None    # None with engine mlip
     energy_tol: float              # meV/atom, convergence rule (convergence.converged_index)
     volume_tol: float | None       # percent: |dV0/V0| tolerated at V0 (convergence.pressure_tolerance);
                                    # None: the pressure is only reported (workflow.Replay.pressure_tol)
@@ -228,14 +282,16 @@ class Config:
     volume_range: float            # 0.05: volumes from 0.95 to 1.05 x the centre
     thresholds: dict               # {"scf": {...}, "relax": {...}, "vc_relax": {...}}, see THRESHOLDS
     qe: dict                       # {namelist: {key: value}}: free pw.x settings
-    cluster: str                   # the job script, as written by the user
+    cluster: str                   # the job script of the engine, as written by the user:
+                                   # "cluster" for qe, "mlip.cluster" for mlip
     run_dir: Path                  # parent of the run folder
     outdir: Path                   # parent of pw.x's outdirs (e.g. on $SCRATCH): see scratch_folder
     atom_moment: dict              # element -> tot_magnetization of its isolated atom (Bohr
                                    # magnetons): the moment is FIXED, one per element (required)
-    atom_distance: float           # Angstrom, shortest distance between an isolated atom and
+    atom_distance: float | None    # Angstrom, shortest distance between an isolated atom and
                                    # its images: the box is the bulk cell at V0 scaled to it
-                                   # (structure.isolated_atom)
+                                   # (structure.isolated_atom); None with engine mlip: the
+                                   # atom is alone without a cell (REQUIRED_MLIP)
     # &ELECTRONS of the isolated atoms on top of the crystal's: ATOM_ELECTRONS
     # with the user's isolated_atoms.electrons over it (workflow.Replay.calc_config)
     atom_electrons: dict = field(default_factory=lambda: dict(ATOM_ELECTRONS))
@@ -243,6 +299,8 @@ class Config:
     # tag or element -> (angle1, angle2) in degrees: the direction of the starting
     # moment with spin noncollinear (by_tag; qe_input._set_magnetization); {} if not given
     magnetization_angles: dict = field(default_factory=dict)
+    engine: str = "qe"             # key of ENGINES
+    mlip: Mlip | None = None       # the "mlip" section with engine mlip, else None
 
     @property
     def elements(self):
@@ -422,23 +480,79 @@ def _folder(value, base):
 REQUIRED = ("structure", "pseudo_dir", "pseudos", "dual", "spin", "mode", "convergence",
             "isolated_atoms", "outdir", "cluster")
 
+# Required with engine mlip (user, 2026-12-22): no pseudopotentials, dual, spin or
+# sweeps (they are pw.x's: if written they are ignored, as any entry XBulk does not
+# use), and the job script is mlip.cluster instead of cluster. No isolated_atoms
+# either (user, 2026-12-22): with a local potential the isolated atom is ONE atom
+# without a cell (pbc False, mlip.compute, planned). It has no neighbour within
+# the cutoff of the model, so its energy is exactly the model's reference E0(Z),
+# with no box to converge; a periodic box would add nothing for MACE (images
+# beyond r_cut = 6 A are not seen) and would be wrong with D3, whose cutoff
+# (~50 A) reaches the images.
+REQUIRED_MLIP = ("structure", "mode", "outdir", "mlip")
+
+
+def _model(value, base, check):
+    """mlip.model -> Mlip.model. EMT_MODEL stays as it is. A path (it has a "/" or
+    ends in ".model") is expanded as the folders (_folder: $VARIABLES, ~, relative to
+    the YAML) and, if check, must exist, as a pseudopotential file. Anything else is a
+    name for mace_mp (e.g. "medium-mpa-0"), downloaded by mace in the job: the compute
+    nodes of leonardo have no internet, so a file is the safe choice.
+    Used by _mlip."""
+    text = str(value)
+    if text == EMT_MODEL:
+        return text
+    if "/" in text or text.endswith(".model"):
+        path = _folder(text, base)
+        if check and not path.is_file():
+            raise ConfigError(f"mlip.model: file not found: {path}")
+        return str(path)
+    return text
+
+
+def _mlip(data, base, check):
+    """The "mlip" section -> (Mlip, its job script). Needs MLIP_REQUIRED; every
+    other entry gets its default from MLIP_DEFAULTS and must be one of its allowed
+    values (the code branches on them, as on mode and spin: a typo would otherwise
+    silently pick a branch). check: as load_config's check_pseudos, for the model
+    file. Used by load_config."""
+    data = _given(data)
+    _need(data, MLIP_REQUIRED, "mlip")
+    values = {}
+    for key, (default, allowed) in MLIP_DEFAULTS.items():
+        value = data.get(key, default)
+        if value not in allowed:
+            raise ConfigError(f"mlip.{key}: choose one of {', '.join(map(str, allowed))}")
+        values[key] = value
+    # **values passes the dict as keyword arguments: dtype=..., backend=..., ...
+    return Mlip(model=_model(data["model"], base, check), **values), str(data["cluster"])
+
 
 def load_config(path, check_pseudos=True):
     """Read a YAML file and return a Config.
 
-    check_pseudos=False skips the one check on files outside the YAML (that
-    each pseudopotential exists): "XBulk plot" (cli.cmd_plot) reads only the
-    outputs, so it works on any machine, without the UPF files (user, 2026-12-17).
+    check_pseudos=False skips the checks on files outside the YAML (that each
+    pseudopotential exists; with engine mlip, that the model file exists):
+    "XBulk plot" (cli.cmd_plot) reads only the outputs, so it works on any
+    machine, without the UPF files (user, 2026-12-17).
 
-    Checks only that the needed entries are there (REQUIRED, the sweeps, a
-    pseudopotential file per element, a known mode and spin) and that the
-    k-point grids of the sweep respect the lattice symmetry. Relative folders
-    start from the folder of the YAML (pseudo_dir, outdir, run_dir; outdir is not
-    checked nor created here: workflow.Replay creates each calculation's folder in it).
-    Required inside the sections: the two sweeps in convergence, the
-    tot_magnetization of every element and the image_distance of the box in
-    isolated_atoms (cohesive energy,
-    workflow.Replay.calc_config, structure.isolated_atom).
+    engine (ENGINES, default "qe") decides what is needed:
+    - qe: checks only that the needed entries are there (REQUIRED, the sweeps, a
+      pseudopotential file per element, a known mode and spin) and that the
+      k-point grids of the sweep respect the lattice symmetry. Required inside the
+      sections: the two sweeps in convergence, the tot_magnetization of every
+      element and the image_distance of the box in isolated_atoms (cohesive
+      energy, workflow.Replay.calc_config, structure.isolated_atom);
+    - mlip (user, 2026-12-22): REQUIRED_MLIP, a known mode, the "mlip" section
+      (_mlip: model and cluster required). No isolated_atoms (the atom has no
+      box: atom_distance None, REQUIRED_MLIP), no pseudopotentials, sweeps (ecutwfc and kpoints None) or k-point check;
+      the magnetism is ignored: spin "none", no starting_magnetization,
+      magnetization_angles or atom moments, whatever the YAML says. cluster =
+      mlip.cluster. thresholds and qe are still read: the relax thresholds and
+      qe.control.nstep are converted for the optimizer (mlip.write_input, planned).
+    Relative folders start from the folder of the YAML (pseudo_dir, outdir,
+    run_dir, a model file; outdir is not checked nor created here:
+    workflow.Replay creates each calculation's folder in it).
     Optional entries get their default:
     prefix (file name), starting_magnetization ({}), energy tolerance
     (1 meV/atom), volume_percent (None: the pressure is only reported),
@@ -449,39 +563,62 @@ def load_config(path, check_pseudos=True):
     path = Path(path).resolve()
     base = path.parent
     data = _given(yaml.safe_load(path.read_text()))   # safe_load never runs code
-    _need(data, REQUIRED, path.name)
+    engine = data.get("engine", "qe")
+    if engine not in ENGINES:
+        raise ConfigError(f"engine: choose one of {', '.join(ENGINES)}")
+    mlip = engine == "mlip"
+    _need(data, REQUIRED_MLIP if mlip else REQUIRED, path.name)
 
     structure = _structure(data["structure"])
     # element_of: the element of each tag (ConfigError for a wrong one)
     elements = tuple(dict.fromkeys(element_of(tag) for tag, _ in structure.positions))
 
-    # pseudopotentials: one existing file per element (the file is not read)
-    pseudo_dir = _folder(data["pseudo_dir"], base)
-    pseudos = _given(data["pseudos"])
-    _need(pseudos, elements, "pseudos")
-    for element in elements:
-        if check_pseudos and not (pseudo_dir / pseudos[element]).is_file():
-            raise ConfigError(f"pseudos.{element}: file not found: {pseudo_dir / pseudos[element]}")
-
     if data["mode"] not in MODES:
         raise ConfigError(f"mode: choose one of {', '.join(MODES)}")
-    if data["spin"] not in SPIN:
-        raise ConfigError(f"spin: choose one of {', '.join(SPIN)}")
-
-    conv = _given(data["convergence"])
-    _need(conv, ("ecutwfc", "kpoints"), "convergence")
-    ecut, kpts = _given(conv["ecutwfc"]), _given(conv["kpoints"])
-    _need(ecut, ("start", "step", "nstep"), "convergence.ecutwfc")
-    _need(kpts, ("start", "step", "nstep"), "convergence.kpoints")
+    conv = _given(data.get("convergence"))
     eos = _given(data.get("eos"))
-    # isolated atoms (cohesive energy): the moment of each one is FIXED by the
-    # user (tot_magnetization, decision of 2026-12-15: a free moment collapsed
-    # in prove_XBulk/Au_fcc_vdw_v2); its starting magnetization is written by
-    # XBulk (workflow.ATOM_START); the box from the distance between images
-    atoms = _given(data["isolated_atoms"])
-    _need(atoms, ("tot_magnetization", "image_distance"), "isolated_atoms")
-    moment = _given(atoms["tot_magnetization"])
-    _need(moment, elements, "isolated_atoms.tot_magnetization")
+    atoms = _given(data.get("isolated_atoms"))
+
+    if mlip:
+        settings, cluster = _mlip(data["mlip"], base, check_pseudos)
+        pseudo_dir, pseudos, dual, spin = None, {}, None, "none"
+        ecut_sweep = k_sweep = None
+        moment, start, angles, distance = {}, {}, {}, None
+    else:
+        settings, cluster = None, str(data["cluster"])
+        # pseudopotentials: one existing file per element (the file is not read)
+        pseudo_dir = _folder(data["pseudo_dir"], base)
+        pseudos = _given(data["pseudos"])
+        _need(pseudos, elements, "pseudos")
+        for element in elements:
+            if check_pseudos and not (pseudo_dir / pseudos[element]).is_file():
+                raise ConfigError(f"pseudos.{element}: file not found: "
+                                  f"{pseudo_dir / pseudos[element]}")
+        pseudos = {element: pseudos[element] for element in elements}
+        dual = float(data["dual"])
+        spin = data["spin"]
+        if spin not in SPIN:
+            raise ConfigError(f"spin: choose one of {', '.join(SPIN)}")
+        _need(conv, ("ecutwfc", "kpoints"), "convergence")
+        ecut, kpts = _given(conv["ecutwfc"]), _given(conv["kpoints"])
+        _need(ecut, ("start", "step", "nstep"), "convergence.ecutwfc")
+        _need(kpts, ("start", "step", "nstep"), "convergence.kpoints")
+        ecut_sweep = CutoffSweep(float(ecut["start"]), float(ecut["step"]), int(ecut["nstep"]))
+        k_sweep = KpointSweep(tuple(int(n) for n in kpts["start"]), int(kpts["step"]),
+                              int(kpts["nstep"]))
+        # isolated atoms (cohesive energy): the moment of each one is FIXED by the
+        # user (tot_magnetization, decision of 2026-12-15: a free moment collapsed
+        # in prove_XBulk/Au_fcc_vdw_v2); its starting magnetization is written by
+        # XBulk (workflow.ATOM_START); the box from the distance between images
+        _need(atoms, ("tot_magnetization", "image_distance"), "isolated_atoms")
+        distance = float(atoms["image_distance"])
+        given = _given(atoms["tot_magnetization"])
+        _need(given, elements, "isolated_atoms.tot_magnetization")
+        moment = {element: given[element] for element in elements}
+        start = _given(data.get("starting_magnetization"))
+        angles = {k: tuple(float(a) for a in v) for k, v in
+                  _given(data.get("magnetization_angles")).items()}
+
     # the atoms' scf: ATOM_ELECTRONS with the user's isolated_atoms.electrons over it
     atom_electrons = {**ATOM_ELECTRONS, **{str(k).lower(): _value(v)
                                            for k, v in _given(atoms.get("electrons")).items()}}
@@ -497,16 +634,14 @@ def load_config(path, check_pseudos=True):
         structure=structure,
         prefix=str(data.get("prefix", path.stem)),
         pseudo_dir=pseudo_dir,
-        pseudos={element: pseudos[element] for element in elements},
-        dual=float(data["dual"]),
-        spin=data["spin"],
-        starting_magnetization=_given(data.get("starting_magnetization")),
-        magnetization_angles={k: tuple(float(a) for a in v) for k, v in
-                              _given(data.get("magnetization_angles")).items()},
+        pseudos=pseudos,
+        dual=dual,
+        spin=spin,
+        starting_magnetization=start,
+        magnetization_angles=angles,
         mode=data["mode"],
-        ecutwfc=CutoffSweep(float(ecut["start"]), float(ecut["step"]), int(ecut["nstep"])),
-        kpoints=KpointSweep(tuple(int(n) for n in kpts["start"]), int(kpts["step"]),
-                            int(kpts["nstep"])),
+        ecutwfc=ecut_sweep,
+        kpoints=k_sweep,
         energy_tol=float(conv.get("energy_meV_atom", 1.0)),
         volume_tol=float(conv["volume_percent"]) if "volume_percent" in conv else None,
         max_extra=int(conv.get("max_extra", DEFAULT_MAX_EXTRA)),
@@ -515,17 +650,20 @@ def load_config(path, check_pseudos=True):
         volume_range=float(eos.get("volume_range", 0.05)),
         thresholds=thresholds,
         qe=qe,
-        cluster=str(data["cluster"]),
+        cluster=cluster,
         run_dir=_folder(data.get("run_dir", "."), base),
         outdir=_folder(data["outdir"], base),
-        atom_moment={element: moment[element] for element in elements},
-        atom_distance=float(atoms["image_distance"]),
+        atom_moment=moment,
+        atom_distance=distance,
         atom_electrons=atom_electrons,
         source=path,
+        engine=engine,
+        mlip=settings,
     )
-    # The k-point grids must respect the symmetry of the lattice. Imported
-    # here: structure.py and kpoints.py import this module.
-    from .kpoints import check_sweep
-    from .structure import build_atoms
-    check_sweep(build_atoms(structure).cell.array, config.kpoints)
+    if not mlip:
+        # The k-point grids must respect the symmetry of the lattice. Imported
+        # here: structure.py and kpoints.py import this module.
+        from .kpoints import check_sweep
+        from .structure import build_atoms
+        check_sweep(build_atoms(structure).cell.array, config.kpoints)
     return config
