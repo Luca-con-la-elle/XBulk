@@ -211,23 +211,30 @@ def calculation_name(config, calculation, ecutwfc, kpoints, volume_factor=1.0):
     """
     if calculation not in CALCULATIONS:
         raise ValueError(f"calculation must be one of {CALCULATIONS}, got {calculation!r}")
-    structure = config.structure
-    if structure.bravais is not None:
-        # lengths scale with the volume (s = factor^(1/3)), angles do not
-        s = volume_factor ** (1 / 3)
-        cell = "_".join(
-            f"{key}_{structure.parameters[key]:.3f}" if key in ANGLES
-            else f"{key}_{structure.parameters[key] * s:.4f}"
-            for key in LATTICE_PARAMETERS[structure.bravais])
-    else:
-        vectors = build_atoms(structure, volume_factor).cell.array
-        # sha1 turns any text into a long hex code; 6 characters are enough to
-        # tell apart the few cells of one run. Rounding removes numerical noise.
-        code = hashlib.sha1(np.round(vectors, 5).tobytes()).hexdigest()[:6]
-        cell = f"V_{volume(vectors):.4f}_cell_{code}"
+    cell = cell_label(config.structure, volume_factor)
     grid = "_".join(str(n) for n in kpoints)
     suffix = "" if calculation == "scf" else f"_{calculation}"
     return f"{config.prefix}_ecut_{ecutwfc:g}_{cell}_k_{grid}{suffix}"
+
+
+def cell_label(structure, volume_factor=1.0):
+    """The part of a calculation name that tells the cell (calculation_name):
+    with a lattice name, its parameters at this volume (lengths in Angstrom with
+    4 decimals, angles in degrees with 3), e.g. "a_4.0800"; with cell_vectors,
+    the volume and a short code (hash) of the vectors, because many cells have
+    the same volume. Also used by mlip.calculation_name (engine mlip, 2026-12-22)."""
+    if structure.bravais is not None:
+        # lengths scale with the volume (s = factor^(1/3)), angles do not
+        s = volume_factor ** (1 / 3)
+        return "_".join(
+            f"{key}_{structure.parameters[key]:.3f}" if key in ANGLES
+            else f"{key}_{structure.parameters[key] * s:.4f}"
+            for key in LATTICE_PARAMETERS[structure.bravais])
+    vectors = build_atoms(structure, volume_factor).cell.array
+    # sha1 turns any text into a long hex code; 6 characters are enough to
+    # tell apart the few cells of one run. Rounding removes numerical noise.
+    code = hashlib.sha1(np.round(vectors, 5).tobytes()).hexdigest()[:6]
+    return f"V_{volume(vectors):.4f}_cell_{code}"
 
 
 # Namelists that ASE (3.29) writes even when empty, and that neither XBulk nor

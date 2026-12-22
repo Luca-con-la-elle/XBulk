@@ -159,6 +159,8 @@ class PwOutput:
     relax_detail: str | None = None  # why the bfgs did not converge (relax_diagnosis), or None
     started: datetime | None = None  # pw.x's start stamp (output.cost_lines)
     ended: datetime | None = None  # pw.x's end stamp; None if it was killed
+    engine: str = "pw.x"           # who computed it: "pw.x", or "mlip" when made by
+                                   # mlip.read_output (engine mlip, 2026-12-22); named in problems
 
     @property
     def energy(self):
@@ -179,10 +181,15 @@ class PwOutput:
 
         Used by ok, and by the workflow to write in the log why a
         calculation failed. The order goes from the most specific reason.
+        The reasons follow who computed it (engine): an output of the engine
+        mlip (mlip.read_output) has no JOB DONE, no scf, no max_seconds and no
+        tstress, so only what its calculation can lack is reported (mlip_problems).
         """
+        if self.engine == "mlip":
+            return self.mlip_problems()
         found = []
         if self.error:
-            found.append(f"pw.x error: {self.error}")
+            found.append(f"{self.engine} error: {self.error}")
         if self.time_limit:
             found.append("stopped by max_seconds before the end")
         if not self.finished:
@@ -199,6 +206,29 @@ class PwOutput:
         # convergence test, so its absence is a problem
         if self.pressure is None:
             found.append("no pressure (is tstress on?)")
+        return found
+
+    def mlip_problems(self):
+        """problems of an output of the engine mlip (mlip.read_output, 2026-12-22):
+          - an error of the calculation (an element unknown to the model, the model
+            that could not be loaded, ...): that alone, since nothing else was
+            computed;
+          - an output that could not be read (finished False);
+          - a relax whose optimizer did not converge (mlip.converged: pw.x's
+            criteria), with why (relax_detail);
+          - no energy or no pressure without an error: a broken output (mlip.run
+            always writes both; an isolated atom has pressure 0).
+        Used by problems."""
+        if self.error:
+            return [f"mlip error: {self.error}"]
+        found = []
+        if not self.finished:
+            found.append("the calculation did not finish (the job crashed or was killed)")
+        if self.calculation != "scf" and not self.relax_converged:
+            found.append("the geometry optimization did not converge"
+                         + (f" ({self.relax_detail})" if self.relax_detail else ""))
+        if self.finished and (self.energy is None or self.pressure is None):
+            found.append("no final energy or pressure in the output")
         return found
 
     @property

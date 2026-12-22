@@ -44,7 +44,13 @@ XBulk = "XBulk.cli:main"
 
 # Extra groups, installed only on request: pip install -e ".[dev]"
 [project.optional-dependencies]
-dev = ["pytest>=7"]
+# spglib also for the tests: mlip.compute keeps the symmetry of a relax with ASE's
+# FixSymmetry, which needs it; the tests run the mlip chain with ASE's EMT, no torch
+dev = ["pytest>=7", "spglib>=2.5,<3"]
+# engine mlip (user, 2026-12-22): only where "XBulk compute" runs, i.e. the
+# cluster (pip install -e ".[mlip]", install.sh --mlip, planned). mace-torch
+# brings torch (several GB with CUDA); 0.3.10: the first with medium-mpa-0
+mlip = ["mace-torch>=0.3.10", "spglib>=2.5,<3"]
 
 # ---------------------------------------------------------------------- setuptools
 # Only the XBulk folder is the package: examples/ and tests/ are not installed.

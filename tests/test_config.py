@@ -263,7 +263,7 @@ def test_tags_in_the_input(write, tmp_path):
 # atom has no box: one atom without a cell); what belongs to pw.x is not required and, if written,
 # ignored; the magnetism is ignored.
 
-MLIP_CLUSTER = "#!/bin/bash\n#SBATCH --time=00:30:00\n#SBATCH --gres=gpu:1\nXBulk compute\n"
+MLIP_CLUSTER = "#!/bin/bash\n#SBATCH --time=00:30:00\n#SBATCH --gres=gpu:1\nmodule load cuda\n"
 MLIP = {
     "engine": "mlip",
     "structure": BASE["structure"], "mode": "vc-relax",
@@ -287,6 +287,7 @@ def test_mlip_minimal_input_and_defaults(write):
     assert (config.pseudo_dir, config.pseudos, config.dual) == (None, {}, None)
     assert config.spin == "none" and config.atom_moment == {}
     assert config.atom_distance is None and config.thresholds == THRESHOLDS
+    assert config.launcher == ""                       # nothing in front of the command
 
 
 def test_qe_is_the_default_engine(write):
@@ -367,3 +368,10 @@ def test_mlip_model_file_or_name(write, tmp_path, monkeypatch):
     assert load_config(write(missing), check_pseudos=False).mlip.model.endswith("none.model")
     named = {**MLIP, "mlip": {**MLIP["mlip"], "model": "medium-mpa-0"}}
     assert load_config(write(named)).mlip.model == "medium-mpa-0"
+
+
+def test_mlip_launcher(write):
+    """mlip.launcher: free text in front of the command XBulk adds to the job."""
+    data = {**MLIP, "mlip": {**MLIP["mlip"], "launcher": "srun --cpu-bind=cores"}}
+    assert load_config(write(data)).launcher == "srun --cpu-bind=cores"
+    assert load_config(write(BASE)).launcher == ""      # qe: the pw.x line is the user's

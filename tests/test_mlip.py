@@ -1,0 +1,269 @@
+"""Tests of XBulk/mlip.py (engine mlip, 2026-12-22): names, inputs, the
+calculations of compute and the reading of their outputs into parser.PwOutput.
+
+The model is ASE's EMT (config.EMT_MODEL: Au, Cu, ... in milliseconds, no torch):
+what is tested is the chain and the criteria, not the physics of a model. EMT's
+Au has its minimum at a0 = 4.056 A (fcc) and its isolated atom at 3.80 eV.
+"""
+
+import json
+from datetime import datetime
+
+import numpy as np
+import pytest
+import spglib
+import yaml
+from ase import Atoms
+from ase.build import bulk
+from ase.calculators.emt import EMT
+from ase.units import Bohr, GPa, Ry
+
+from XBulk import mlip
+from XBulk.config import load_config
+from XBulk.parser import PwOutput
+from XBulk.structure import build_atoms
+
+A0_EMT = 4.056                     # Angstrom, fcc Au of EMT (to 1e-3)
+
+MLIP_YAML = {
+    "engine": "mlip", "prefix": "Au",
+    "structure": {"bravais": "fcc", "a": 4.2, "positions_crystal": [["Au", 0, 0, 0]]},
+    "mode": "vc-relax",
+    "mlip": {"model": "emt", "cluster": "#!/bin/bash\n#SBATCH --time=00:30:00\n"},
+    "outdir": "scratch",
+    # tighter than the defaults, so that the tests see the minimum to 1e-3 A
+    "thresholds": {"relax": {"etot_conv_thr": 1.0e-6, "forc_conv_thr": 1.0e-4},
+                   "vc_relax": {"press_conv_thr": 0.1}},
+}
+
+
+@pytest.fixture
+def config(tmp_path):
+    """config(**changes) -> a Config of engine mlip, from MLIP_YAML with changes."""
+    def _config(**changes):
+        path = tmp_path / "Au.yaml"
+        path.write_text(yaml.safe_dump({**MLIP_YAML, **changes}))
+        return load_config(path)
+    return _config
+
+
+@pytest.fixture
+def calc(tmp_path):
+    """calc(config, kind, atoms, labels=None, name=...) -> write the input of one
+    calculation in tmp_path/phase/<name>/, as the workflow will; returns name."""
+    def _calc(config, kind, atoms, labels=None, name="c"):
+        folder = tmp_path / "phase" / name
+        folder.mkdir(parents=True, exist_ok=True)
+        mlip.write_input(folder / f"{name}.json", config, kind, atoms,
+                         labels or atoms.get_chemical_symbols())
+        return name
+    return _calc
+
+
+def results(tmp_path, names, kinds, **kwargs):
+    """compute the group, then read every output; [PwOutput], in order."""
+    lines = []
+    mlip.compute(tmp_path / "phase", names, out=lines.append, **kwargs)
+    assert len(lines) == len(names) + 1               # the model, then one line each
+    return [mlip.read_output(tmp_path / "phase" / n / f"{n}.mlo", k) for n, k in zip(names, kinds)]
+
+
+# ------------------------------------------------------------------ names, inputs
+
+def test_calculation_names(config):
+    c = config()
+    assert mlip.calculation_name(c, "scf") == "Au_mlip_a_4.2000"
+    assert mlip.calculation_name(c, "vc-relax-shape", volume_factor=1.1) == \
+        f"Au_mlip_a_{4.2 * 1.1 ** (1 / 3):.4f}_vc-relax-shape"
+    assert mlip.calculation_name(c, "scf", atom="Au") == "Au_atom_Au_mlip"
+    with pytest.raises(ValueError):
+        mlip.calculation_name(c, "md")
+
+
+def test_criteria_are_pw_x_thresholds_in_ase_units(config):
+    """forc_conv_thr (Ry/bohr) -> eV/A, etot_conv_thr (Ry) -> eV, press_conv_thr
+    stays in kbar; nstep from qe.control (default 200)."""
+    c = config(thresholds={})                          # the defaults (config.THRESHOLDS)
+    got = mlip.criteria(c)
+    assert got["fmax"] == pytest.approx(1.0e-3 * Ry / Bohr)
+    assert got["fmax"] == pytest.approx(0.025711, rel=1e-4)
+    assert got["etot"] == pytest.approx(1.0e-4 * Ry)
+    assert (got["press"], got["max_steps"]) == (0.5, 200)
+    assert mlip.criteria(config(qe={"control": {"nstep": 50}}))["max_steps"] == 50
+
+
+def test_input_has_everything_compute_needs(config, calc, tmp_path):
+    c = config(mlip={**MLIP_YAML["mlip"], "optimizer": "fire"})
+    name = calc(c, "relax", build_atoms(c.structure), ["Au1"])
+    data = json.loads((tmp_path / "phase" / name / f"{name}.json").read_text())
+    assert data["kind"] == "relax" and data["labels"] == ["Au1"] and data["symbols"] == ["Au"]
+    assert data["pbc"] is True and np.allclose(data["cell"], build_atoms(c.structure).cell.array)
+    assert data["model"]["model"] == "emt" and data["model"]["optimizer"] == "fire"
+    assert data["max_steps"] == 200
+    # an isolated atom: no cell
+    atom = calc(c, "scf", Atoms("Au", pbc=False), name="atom")
+    data = json.loads((tmp_path / "phase" / atom / f"{atom}.json").read_text())
+    assert data["pbc"] is False and data["cell"] is None
+
+
+# ------------------------------------------------------------------ the calculations
+
+def test_scf_energy_and_pressure_sign(config, calc, tmp_path):
+    """An scf is one evaluation: the energy is EMT's; the pressure has pw.x's sign,
+    positive when compressed (a < a0: the crystal wants to expand)."""
+    c = config()
+    small = calc(c, "scf", bulk("Au", "fcc", a=3.9), name="small")
+    large = calc(c, "scf", bulk("Au", "fcc", a=4.3), name="large")
+    out_small, out_large = results(tmp_path, [small, large], ["scf", "scf"])
+    reference = bulk("Au", "fcc", a=3.9)
+    reference.calc = EMT()
+    assert out_small.energy == pytest.approx(reference.get_potential_energy())
+    assert out_small.pressure == pytest.approx(
+        -np.trace(reference.get_stress(voigt=False)) / 3 * 10 / GPa)
+    assert out_small.pressure > 0 > out_large.pressure
+    assert out_small.ok and out_small.relax_converged is None and out_small.positions is None
+    assert out_small.volume == pytest.approx(reference.get_volume())
+    assert out_small.engine == "mlip" and out_small.n_kpoints is None
+
+
+def test_vc_relax_finds_the_minimum_and_keeps_the_symmetry(config, calc, tmp_path):
+    """From a = 4.2 the vc-relax ends at EMT's a0, below press_conv_thr, still fcc
+    (FixSymmetry: space group 225), with the first energy the starting one."""
+    c = config()
+    start = build_atoms(c.structure)
+    name = calc(c, "vc-relax", start)
+    out, = results(tmp_path, [name], ["vc-relax"])
+    assert out.ok and out.relax_converged
+    a = np.linalg.norm(out.cell[0]) * np.sqrt(2)       # fcc primitive vector = a / sqrt(2)
+    assert a == pytest.approx(A0_EMT, abs=1e-3)
+    assert abs(out.pressure) <= 0.1
+    start.calc = EMT()
+    assert out.energies[0] == pytest.approx(start.get_potential_energy())
+    assert out.energies[-1] < out.energies[0]
+    cell = (out.cell, [x for _, x in out.positions], [79])
+    assert spglib.get_symmetry_dataset(cell).number == 225
+
+
+def test_vc_relax_shape_keeps_the_volume(config, calc, tmp_path):
+    """A stretched fcc cell at fixed volume relaxes its shape back to cubic; the
+    pressure stays (only the deviatoric stress is brought to zero)."""
+    c = config()
+    stretched = Atoms("Au", cell=[[0, 2.0, 2.2], [2.0, 0, 2.2], [2.0, 2.0, 0]], pbc=True)
+    name = calc(c, "vc-relax-shape", stretched)
+    out, = results(tmp_path, [name], ["vc-relax-shape"])
+    assert out.ok and out.volume == pytest.approx(stretched.get_volume(), rel=1e-9)
+    lengths = np.linalg.norm(out.cell, axis=1)
+    assert np.ptp(lengths) < 1e-3                      # the three vectors equal again: fcc
+    assert out.pressure < -1                           # expanded: it wants to contract
+
+
+def test_relax_moves_the_atoms_and_keeps_the_labels(config, calc, tmp_path):
+    """Two Au atoms in a simple tetragonal cell, the second off its symmetric site
+    along z (a direction the symmetry leaves free): the relax moves it, the cell
+    stays, the labels (tags) come back as given."""
+    c = config()
+    atoms = Atoms("Au2", scaled_positions=[[0, 0, 0], [0.5, 0.5, 0.4]],
+                  cell=[2.9, 2.9, 4.1], pbc=True)
+    name = calc(c, "relax", atoms, ["Au1", "Au2"])
+    out, = results(tmp_path, [name], ["relax"])
+    assert out.ok and [label for label, _ in out.positions] == ["Au1", "Au2"]
+    assert np.allclose(out.cell, atoms.cell.array)
+    assert out.positions[1][1][2] != pytest.approx(0.4, abs=1e-3)
+    assert out.energies[-1] < out.energies[0]
+
+
+def test_isolated_atom_is_the_model_reference(config, calc, tmp_path):
+    """One atom without a cell: its energy is the model's E0 (EMT: 3.80 eV for
+    Au), pressure 0, no volume, no cell; usable by the workflow."""
+    name = calc(config(), "scf", Atoms("Au", pbc=False))
+    out, = results(tmp_path, [name], ["scf"])
+    assert out.ok and out.energy == pytest.approx(3.80, abs=1e-6)
+    assert (out.pressure, out.volume, out.cell) == (0.0, None, None)
+
+
+def test_not_converged_relax(config, calc, tmp_path):
+    """max_steps 1 (qe.control.nstep) from far away: the output says why, and
+    PwOutput.problems reports it as for a bfgs of pw.x that did not converge."""
+    c = config(qe={"control": {"nstep": 1}})
+    name = calc(c, "vc-relax", build_atoms(c.structure))
+    out, = results(tmp_path, [name], ["vc-relax"])
+    assert out.relax_converged is False and not out.ok
+    assert "not converged in 1 steps" in out.relax_detail and "max stress" in out.relax_detail
+    assert out.problems == [f"the geometry optimization did not converge ({out.relax_detail})"]
+
+
+def test_one_error_does_not_stop_the_others(config, calc, tmp_path):
+    """Fe has no EMT potential: that calculation ends with an error (read as
+    "mlip error: ..."), the next one is computed."""
+    c = config()
+    bad = calc(c, "scf", bulk("Fe", "bcc", a=2.87), name="bad")
+    good = calc(c, "scf", bulk("Au", "fcc", a=4.1), name="good")
+    out_bad, out_good = results(tmp_path, [bad, good], ["scf", "scf"])
+    # only the error: no JOB DONE, tstress or energy messages that belong to pw.x
+    assert out_bad.problems == ["mlip error: NotImplementedError: No EMT-potential for Fe"]
+    assert out_good.ok
+
+
+def test_model_that_cannot_be_loaded(config, calc, tmp_path):
+    """backend torchsim is not written yet: every output of the group has the error."""
+    c = config(mlip={**MLIP_YAML["mlip"], "backend": "torchsim"})
+    names = [calc(c, "scf", bulk("Au", "fcc", a=4.1), name=n) for n in ("x", "y")]
+    for out in results(tmp_path, names, ["scf", "scf"]):
+        assert not out.ok and "backend torchsim" in out.error
+
+
+def test_given_calculator(config, calc, tmp_path):
+    """compute(calculator=...) uses it instead of loading the model."""
+    name = calc(config(), "scf", bulk("Au", "fcc", a=4.1))
+    out, = results(tmp_path, [name], ["scf"], calculator=EMT())
+    assert out.ok
+
+
+# ------------------------------------------------------------------ outputs
+
+def test_output_records_the_model_and_the_times(config, calc, tmp_path):
+    name = calc(config(), "scf", bulk("Au", "fcc", a=4.1))
+    results(tmp_path, [name], ["scf"])
+    path = tmp_path / "phase" / name / f"{name}.mlo"
+    data = json.loads(path.read_text())
+    assert data["model"]["model"] == "emt" and data["model"]["device"] == "cpu"
+    assert data["model"]["sha256"] is None             # not a file
+    assert data["model"]["versions"]["ase"] is not None
+    begin, end, approximate = mlip.run_interval(path)
+    assert isinstance(begin, datetime) and end >= begin and not approximate
+    assert not list(path.parent.glob("*.tmp"))         # written in one go
+
+
+def test_model_file_digest(tmp_path):
+    model = tmp_path / "m.model"
+    model.write_bytes(b"weights")
+    info = mlip.model_info({"model": str(model)}, "cpu")
+    import hashlib
+    assert info["sha256"] == hashlib.sha256(b"weights").hexdigest()
+
+
+def test_unreadable_output(tmp_path):
+    path = tmp_path / "x.mlo"
+    path.write_text('{"kind": "scf", "fini')             # half a file
+    out = mlip.read_output(path)
+    assert isinstance(out, PwOutput) and not out.finished and not out.ok
+    assert out.error.startswith("unreadable output")
+    assert out.problems == [f"mlip error: {out.error}"]
+    assert mlip.run_interval(path) == (None, None, True)
+
+
+def test_resolve_device(monkeypatch):
+    assert mlip.resolve_device("cpu") == "cpu" and mlip.resolve_device("cuda") == "cuda"
+    assert mlip.resolve_device("auto") in ("cpu", "cuda")
+
+
+def test_problems_of_a_broken_output(tmp_path):
+    """Without an error: a run that did not finish, or an output without energy or
+    pressure, is reported in the terms of the engine mlip (never tstress, JOB DONE)."""
+    path = tmp_path / "x.mlo"
+    path.write_text(json.dumps({"kind": "scf", "finished": False, "error": None}))
+    assert mlip.read_output(path).problems == [
+        "the calculation did not finish (the job crashed or was killed)"]
+    path.write_text(json.dumps({"kind": "scf", "finished": True, "error": None,
+                                "energies": [-1.0], "pressure": None, "n_atoms": 1}))
+    assert mlip.read_output(path).problems == ["no final energy or pressure in the output"]

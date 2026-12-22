@@ -150,7 +150,8 @@ DEFAULT_MAX_EXTRA = 3
 # The engines that compute energies, forces and stress (user, 2026-12-22):
 # "qe" = pw.x (the default, everything above); "mlip" = a machine-learning
 # interatomic potential (a MACE foundation model) through ASE, run by
-# "XBulk compute" in a job (mlip.compute). The sequence of the run is the same;
+# the jobs (mlip.compute, "python -m XBulk.mlip" written by XBulk in job.sh: the
+# user still runs "XBulk run"). The sequence of the run is the same;
 # with "mlip" there is nothing to converge (no cutoff, no k-points: the
 # sweeps and the rechecks are skipped, workflow.Replay.walk) and the magnetism
 # is ignored (spin "none"). The model is used as it is: its limits (training,
@@ -180,6 +181,14 @@ MLIP_DEFAULTS = {
     "optimizer": ("bfgs", ("bfgs", "fire")),
 }
 MLIP_REQUIRED = ("model", "cluster")
+
+# mlip.launcher (optional, user, 2026-12-22): free text that XBulk puts in front of
+# the command it adds at the end of job.sh ("<launcher> <python> -m XBulk.mlip";
+# slurm.write_job_script, planned), e.g. "srun" or "time". The user writes only the
+# header and the setup (module load, export) in mlip.cluster: the command itself is
+# always the same (the python of XBulk's venv), so XBulk writes it; whatever must
+# go in front of it on the same line goes here. Default: nothing.
+DEFAULT_LAUNCHER = ""
 
 # The model "emt": ASE's EMT calculator (effective medium theory: Al, Cu, Ag,
 # Au, Ni, Pd, Pt, plus H, C, N, O), instead of a MACE model. Only to test the
@@ -301,6 +310,8 @@ class Config:
     magnetization_angles: dict = field(default_factory=dict)
     engine: str = "qe"             # key of ENGINES
     mlip: Mlip | None = None       # the "mlip" section with engine mlip, else None
+    launcher: str = DEFAULT_LAUNCHER   # mlip.launcher: in front of the command of the job
+                                   # (engine mlip; slurm.write_job_script, planned)
 
     @property
     def elements(self):
@@ -511,7 +522,8 @@ def _model(value, base, check):
 
 
 def _mlip(data, base, check):
-    """The "mlip" section -> (Mlip, its job script). Needs MLIP_REQUIRED; every
+    """The "mlip" section -> (Mlip, its job script, its launcher). Needs
+    MLIP_REQUIRED; launcher is free text (DEFAULT_LAUNCHER); every
     other entry gets its default from MLIP_DEFAULTS and must be one of its allowed
     values (the code branches on them, as on mode and spin: a typo would otherwise
     silently pick a branch). check: as load_config's check_pseudos, for the model
@@ -525,7 +537,8 @@ def _mlip(data, base, check):
             raise ConfigError(f"mlip.{key}: choose one of {', '.join(map(str, allowed))}")
         values[key] = value
     # **values passes the dict as keyword arguments: dtype=..., backend=..., ...
-    return Mlip(model=_model(data["model"], base, check), **values), str(data["cluster"])
+    return (Mlip(model=_model(data["model"], base, check), **values), str(data["cluster"]),
+            str(data.get("launcher", DEFAULT_LAUNCHER)))
 
 
 def load_config(path, check_pseudos=True):
@@ -580,12 +593,12 @@ def load_config(path, check_pseudos=True):
     atoms = _given(data.get("isolated_atoms"))
 
     if mlip:
-        settings, cluster = _mlip(data["mlip"], base, check_pseudos)
+        settings, cluster, launcher = _mlip(data["mlip"], base, check_pseudos)
         pseudo_dir, pseudos, dual, spin = None, {}, None, "none"
         ecut_sweep = k_sweep = None
         moment, start, angles, distance = {}, {}, {}, None
     else:
-        settings, cluster = None, str(data["cluster"])
+        settings, cluster, launcher = None, str(data["cluster"]), DEFAULT_LAUNCHER
         # pseudopotentials: one existing file per element (the file is not read)
         pseudo_dir = _folder(data["pseudo_dir"], base)
         pseudos = _given(data["pseudos"])
@@ -659,6 +672,7 @@ def load_config(path, check_pseudos=True):
         source=path,
         engine=engine,
         mlip=settings,
+        launcher=launcher,
     )
     if not mlip:
         # The k-point grids must respect the symmetry of the lattice. Imported

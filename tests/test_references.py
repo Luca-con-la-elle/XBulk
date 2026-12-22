@@ -19,7 +19,7 @@ Not references, and skipped:
 - the middle of a longer chain: in "config.kpoints.step" only
   "config.kpoints" is checked (the regex wants no "." or letter before the
   module name);
-- places in the YAML (YAML_KEYS, empty for now);
+- places in the YAML (YAML_KEYS: mlip.cluster, mlip.model, mlip.launcher);
 - variables named like a module: "config.run_folder" is the Config object.
   For the modules of OBJECTS a name
   is also accepted if it is an attribute or a field of that class.
@@ -43,7 +43,8 @@ MODULES = sorted(p.stem for p in PACKAGE.glob("*.py") if not p.stem.startswith("
 OBJECTS = {"config": ("Config",)}
 
 # "<module>.<key>" that is a place in the YAML, not a name of the module
-YAML_KEYS = {}
+# (engine mlip, 2026-12-22: the YAML section "mlip" has the name of the module mlip)
+YAML_KEYS = {"mlip": ("cluster", "model", "launcher")}
 
 # words after a "." that make a file name, not a reference
 EXTENSIONS = {"py", "json", "yaml", "yml", "log", "txt", "csv", "png", "pdf", "sh", "end",
