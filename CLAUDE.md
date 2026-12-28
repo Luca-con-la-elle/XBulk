@@ -82,6 +82,10 @@ user guide in README.md.
   torch-dftd (mlip.dispersion); limit tests extended in TESI/prove_XBulk/limits (README there).
   Backend torchsim written (`mlip.compute_torchsim`, PLAN.md additions of 2026-12-27; same results as ase).
   Handoff: TESI/prove_XSurf/NOTES_2026-12-27.md. Next: leonardo (mlip_Au_emt, then MACE, then torchsim).
+- 2026-12-28 (user): leonardo has python 3.11.7 at most (no torchsim) and a GPU driver for CUDA 12.2
+  (`install.sh` TORCH_INDEX cu126, torch kept by a pip constraint); mlip_Au_emt DONE there. Fast
+  beats every 15 s while an mlip run is active (`daemon.FAST_INTERVAL`, `daemon.mlip_runs`, one daemon);
+  `status` prints the log table of every active run. Same in XSurf. PLAN.md additions of 2026-12-28.
 - Run on leonardo since 2026-12-14 (TESI/prove_XBulk: Au, graphite, Si DONE). Not run with a real
   pw.x yet: tags (`prove_XBulk/limits/lim_Cr_afm.yaml`), extensions of 3 points.
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries

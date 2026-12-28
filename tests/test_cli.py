@@ -54,7 +54,9 @@ def test_status(make_config, cluster, capsys):
     capsys.readouterr()
     main(["status"], run=cluster)
     out = capsys.readouterr().out
-    assert "Au: " in out and "NOT advancing: the daemon is not running" in out
+    assert "== Au: " in out and "NOT advancing: the daemon is not running" in out
+    # the table of the run, as "XBulk status <file>" (user, 2026-12-28): its log lines
+    assert " | Au | Au | Au.upf | 1_ecut | " in out and "SUBMIT 1000_3" in out
     assert "in the queue: 4; ended, not read yet by the daemon: 0" in out
     cluster.queue.clear()                                     # the jobs ended, no beat since
     main(["status"], run=cluster)
@@ -64,6 +66,37 @@ def test_status(make_config, cluster, capsys):
     lines = capsys.readouterr().out.strip().splitlines()
     assert len(lines) == 2 and all(" | Au | " in line for line in lines)
     assert lines[-1].endswith("SUBMIT 1000_3")          # 4 cutoffs
+
+
+def test_status_shows_every_run_and_n(make_config, cluster, capsys):
+    """Two active runs: each one with its own table, at most -n lines each."""
+    first = make_config()
+    second = first.source.with_name("Ag.yaml")              # a second input, its own file
+    second.write_text(yaml.safe_dump({**RUN_YAML, "prefix": "Ag"}))
+    for path in (first.source, second):
+        main(["run", str(path)], run=cluster)
+    daemon.beat(run=cluster)
+    capsys.readouterr()
+    main(["status", "-n", "1"], run=cluster)
+    out = capsys.readouterr().out
+    for prefix in ("Au", "Ag"):
+        block = out.split(f"== {prefix}: ")[1].split("\n== ")[0].splitlines()
+        assert sum(f" | {prefix} | " in line for line in block) == 1     # its last line only
+        assert block[1].endswith("SUBMIT " + block[1].split("SUBMIT ")[-1])
+
+
+def test_daemon_beat_prints_the_mlip_mark(tmp_path, capsys):
+    """"XBulk daemon beat" prints daemon.MLIP_MARK when an active run has engine mlip
+    (the daemon then keeps the fast rhythm), nothing otherwise."""
+    assert main(["daemon", "beat"]) == 0
+    assert daemon.MLIP_MARK not in capsys.readouterr().out
+    yaml = tmp_path / "m.yaml"
+    yaml.write_text("engine: mlip\n")
+    Log().run_event(type("C", (), {"prefix": "M", "elements": (), "pseudos": {},
+                                   "run_folder": tmp_path / "M", "engine": "qe"})(),
+                    f"RUN START {yaml}")
+    main(["daemon", "beat", "--mlip-only"])
+    assert daemon.MLIP_MARK in capsys.readouterr().out
 
 
 def test_daemon_commands(capsys):

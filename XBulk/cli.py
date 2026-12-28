@@ -80,12 +80,23 @@ def waiting(log, prefix):
     return out
 
 
+def run_lines(log, prefix):
+    """The lines of the global log of one run (field 2 = prefix), in order: the
+    table that "XBulk status" prints. Used by cmd_status."""
+    if not log.path.exists():
+        return []
+    return [line for line in log.path.read_text(errors="replace").splitlines()
+            if line.split(SEPARATOR)[1:2] == [prefix]]
+
+
 def cmd_status(args, run=subprocess.run):
-    """XBulk status: the daemon and the active runs, or one run's log.
+    """XBulk status: the daemon and, for EVERY active run, its table (the last -n
+    lines of its log, as "XBulk status <file>" gives for one run; user, 2026-12-28:
+    the one-line summary per run said too little), or the table of one run.
 
     The log says only what the daemon has seen, so its last event may be
     "RUNNING" long after the job ended (a dead daemon: XSurf's Si_001, 2026-12-16).
-    So, for each active run: a warning if the daemon is not running, and the
+    So, under each active run: a warning if the daemon is not running, and the
     calculations whose last event is SUBMIT / RUNNING split by squeue (one
     call; skipped if it fails) into "in the queue" and "ended, not read yet
     by the daemon" (named)."""
@@ -103,8 +114,8 @@ def cmd_status(args, run=subprocess.run):
             states = None
             print(f"(squeue failed: {error})")
         for prefix, yaml in runs.items():
-            last = next((e for e in reversed(log.entries) if e[0] == prefix), None)
-            print(f"{prefix}: {yaml}\n    last: {last[1]} {last[2]} {last[3]}")
+            print(f"\n== {prefix}: {yaml}")
+            print("\n".join(run_lines(log, prefix)[-args.n:]))
             if not alive:
                 print("    NOT advancing: the daemon is not running")
             if states is None:
@@ -119,8 +130,7 @@ def cmd_status(args, run=subprocess.run):
                 print(f"      {phase}/{name}")
         return 0
     config = load_config(args.file)
-    lines = [line for line in log.path.read_text().splitlines()
-             if line.split(SEPARATOR)[1:2] == [config.prefix]] if log.path.exists() else []
+    lines = run_lines(log, config.prefix)
     print("\n".join(lines[-args.n:]) if lines else f"{config.prefix}: nothing in the log")
     return 0
 
@@ -179,8 +189,11 @@ def cmd_daemon(args, run=subprocess.run):
         print(daemon.status_line())
     elif args.action == "beat":
         # one beat, here: the child process of the daemon (daemon.child_beat);
-        # an exception gives a traceback and exit code 1, which the daemon notes
-        daemon.beat(run=run)
+        # an exception gives a traceback and exit code 1, which the daemon notes.
+        # --mlip-only: a fast beat; MLIP_MARK tells the daemon to keep the fast rhythm
+        daemon.beat(run=run, mlip_only=args.mlip_only)
+        if daemon.mlip_runs(Log()):
+            print(daemon.MLIP_MARK)
     elif args.action == "stop":
         print("daemon: asked to stop" if daemon.stop() else "daemon: not running")
     elif args.foreground:
@@ -206,9 +219,9 @@ def parser():
     p = sub.add_parser("stop", help="cancel the jobs of a run")
     p.add_argument("file", type=Path)
     p.set_defaults(func=cmd_stop)
-    p = sub.add_parser("status", help="the daemon and the runs, or the log of one run")
+    p = sub.add_parser("status", help="the daemon and the log of every active run, or of one run")
     p.add_argument("file", type=Path, nargs="?")
-    p.add_argument("-n", type=int, default=20, help="lines of the log (default 20)")
+    p.add_argument("-n", type=int, default=20, help="lines of the log of each run (default 20)")
     p.set_defaults(func=cmd_status)
     p = sub.add_parser("plot", help="plot the sweeps and fits complete so far")
     p.add_argument("file", type=Path, help="the YAML, or the run folder (<run_dir>/<prefix>)")
@@ -219,6 +232,8 @@ def parser():
                    help=f"seconds between two beats (default {daemon.DEFAULT_INTERVAL})")
     p.add_argument("--foreground", action="store_true",
                    help="run the daemon in this process (what 'start' launches)")
+    p.add_argument("--mlip-only", action="store_true",
+                   help="beat: only the runs of the engine mlip (the daemon's fast beats)")
     p.set_defaults(func=cmd_daemon)
     return top
 

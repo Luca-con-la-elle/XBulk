@@ -22,6 +22,16 @@ so the daemon itself only sleeps and waits. A beat that fails (an exception
 outside the runs, a crash, a kill, longer than BEAT_TIMEOUT) is a note in the
 log, with the reason, and the next beat comes as usual.
 
+Fast beats for the engine mlip (user, 2026-12-28): a calculation of a model
+takes seconds, so with a beat every 120 s a run of 5 phases took 10 minutes for
+1 s of computing (prove_XBulk/limits/mlip_Au_emt on leonardo). While some active
+run has engine mlip (mlip_runs, told by the child of the beat: MLIP_MARK), the
+next beat comes after FAST_INTERVAL s and advances ONLY those runs ("XBulk daemon
+beat --mlip-only"); a full beat (every run) still comes every `interval` s; with
+no mlip run left the daemon is back to `interval`. ONE daemon, two rhythms: a
+second daemon could advance the same run at the same time and submit a group
+twice (the log is the only lock).
+
 A daemon that dies without "XBulk daemon stop" (killed, reboot) leaves
 daemon.pid behind: status_line says DEAD with the time of its last beat, and
 the next daemon writes in the log that the previous one ended without stopping
@@ -62,12 +72,18 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import yaml
+
 from . import slurm
 from .config import load_config
 from .log import Log
 from .workflow import advance
 
 DEFAULT_INTERVAL = 120          # s between two beats
+FAST_INTERVAL = 15              # s between two beats while an mlip run is active (module docstring)
+# printed by "XBulk daemon beat" (cli.cmd_daemon) when some active run has engine
+# mlip: child_beat reads it and serve takes the fast rhythm
+MLIP_MARK = "mlip runs active"
 BEAT_TIMEOUT = 1800             # s: a beat (child process) longer than this is killed
 
 # The function that runs the child of a beat (child_beat); the tests replace it
@@ -152,26 +168,27 @@ def is_alive(interval=DEFAULT_INTERVAL):
     return True
 
 
-def beat_command():
+def beat_command(mlip_only=False):
     """The command line of one beat in a child process: this python, the
-    package as a module ("XBulk daemon beat", cli.cmd_daemon -> beat). Used by
-    child_beat."""
-    return [sys.executable, "-m", "XBulk", "daemon", "beat"]
+    package as a module ("XBulk daemon beat", cli.cmd_daemon -> beat), with
+    --mlip-only for a fast beat (module docstring). Used by child_beat."""
+    return [sys.executable, "-m", "XBulk", "daemon", "beat"] + (["--mlip-only"] if mlip_only else [])
 
 
-def child_beat():
+def child_beat(mlip_only=False):
     """One beat in a child process (module docstring: the CPU-time limit of
     the login node counts per process). Waits for it, at most BEAT_TIMEOUT s.
     A beat that does not end well is a note in the log with the reason (the
     signal that killed it, its exit code and the last line it printed, or the
-    timeout); the daemon goes on. Returns the exit code (None: timeout).
-    Used by serve (the default beat)."""
+    timeout); the daemon goes on. Returns True if the child said that some
+    active run has engine mlip (MLIP_MARK: the next beat is a fast one), else
+    False. Used by serve (the default beat)."""
     try:
-        done = run_child(beat_command(), capture_output=True, text=True,
+        done = run_child(beat_command(mlip_only), capture_output=True, text=True,
                          timeout=BEAT_TIMEOUT, cwd=str(home()))
     except subprocess.TimeoutExpired:
         Log().note(f"beat killed: longer than {BEAT_TIMEOUT} s")
-        return None
+        return False
     if done.returncode != 0:
         if done.returncode < 0:            # subprocess: -N = killed by signal N
             how = f"killed by {signal.Signals(-done.returncode).name}"
@@ -179,14 +196,32 @@ def child_beat():
             how = f"exit code {done.returncode}"
         lines = (done.stderr or done.stdout or "").strip().splitlines()
         Log().note(f"beat failed ({how})" + (f": {lines[-1]}" if lines else ""))
-    return done.returncode
+        return False
+    return MLIP_MARK in (done.stdout or "").splitlines()
 
 
-def beat(run=subprocess.run):
-    """One beat: advance every active run (module docstring). Returns
-    {prefix: status of workflow.advance, or "error"}. Used by serve and the tests."""
+def mlip_runs(log):
+    """{prefix: YAML} of the active runs whose input has engine mlip. Only the
+    "engine" entry is read (yaml.safe_load, no config.load_config: cheap, it runs
+    at every beat); a YAML that cannot be read is not counted (beat reports it).
+    Used by beat (mlip_only) and cli.cmd_daemon (MLIP_MARK)."""
+    out = {}
+    for prefix, path in log.active_runs().items():
+        try:
+            data = yaml.safe_load(Path(path).read_text()) or {}
+        except (OSError, yaml.YAMLError):
+            continue
+        if isinstance(data, dict) and data.get("engine") == "mlip":
+            out[prefix] = path
+    return out
+
+
+def beat(run=subprocess.run, mlip_only=False):
+    """One beat: advance every active run (module docstring), or only those with
+    engine mlip (mlip_only: a fast beat, mlip_runs). Returns {prefix: status of
+    workflow.advance, or "error"}. Used by serve and the tests."""
     log = Log()
-    runs = log.active_runs()
+    runs = mlip_runs(log) if mlip_only else log.active_runs()
     if not runs:
         return {}
     try:
@@ -229,8 +264,10 @@ def serve(interval=DEFAULT_INTERVAL, beat_once=child_beat, sleep=time.sleep, max
     """The daemon's loop (in the detached process): write daemon.pid, then a
     beat every `interval` s until SIGTERM / SIGINT or daemon.stop. Only
     between two beats: never in the middle of an advance. Each beat is
-    beat_once(): child_beat, a child process (module docstring); the tests give
-    one in this process. After each beat, if the code changed (code_mtime
+    beat_once(mlip_only): child_beat, a child process (module docstring); the
+    tests give one in this process. When it returns True (an mlip run is
+    active) the next beat comes after FAST_INTERVAL s and is mlip_only, until
+    `interval` s have passed since the last full beat (module docstring). After each beat, if the code changed (code_mtime
     newer than at the start), restart(interval): the new code in the same
     process (module docstring); daemon.pid is kept for it. A daemon pid file
     left by a daemon that died: a note first (previous_death).
@@ -252,12 +289,18 @@ def serve(interval=DEFAULT_INTERVAL, beat_once=child_beat, sleep=time.sleep, max
     _pid_file().write_text(f"{os.getpid()} {socket.gethostname()}\n")
     Log().note(f"daemon started (pid {os.getpid()}, every {interval} s)")
     beats = 0
+    fast = False                            # an mlip run was active at the last beat
+    since_full = interval                   # s since the last full beat: the first is full
     try:
         while not stop["now"]:
+            full = not fast or since_full >= interval
             try:
-                beat_once()
+                fast = beat_once(mlip_only=not full) is True
             except Exception as error:      # noqa: BLE001 - the daemon never dies of a beat
                 Log().note(f"beat failed: {type(error).__name__}: {error}")
+                fast = False
+            if full:
+                since_full = 0
             _pid_file().touch()             # the time of the last beat
             beats += 1
             if code_mtime() > started:
@@ -265,11 +308,13 @@ def serve(interval=DEFAULT_INTERVAL, beat_once=child_beat, sleep=time.sleep, max
                 break
             if max_beats is not None and beats >= max_beats:
                 break
-            for _ in range(int(interval)):  # one second at a time: stop at once
+            wait = FAST_INTERVAL if fast else max(1, int(interval) - since_full)
+            for _ in range(int(wait)):      # one second at a time: stop at once
                 if stop["now"] or _stop_file().exists():
                     stop["now"] = True
                     break
                 sleep(1)
+                since_full += 1
     finally:
         if not changed:
             _pid_file().unlink(missing_ok=True)

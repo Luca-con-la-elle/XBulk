@@ -57,7 +57,7 @@ def test_error_of_one_run_is_written_once(make_config, cluster, tmp_path):
 
 def test_serve_writes_and_removes_the_pid_file(make_config, cluster):
     seen = []
-    daemon.serve(interval=2, beat_once=lambda: daemon.beat(cluster),
+    daemon.serve(interval=2, beat_once=lambda mlip_only=False: daemon.beat(cluster, mlip_only=mlip_only),
                  sleep=lambda s: seen.append(daemon.read_pid()),
                  max_beats=2)
     assert seen and seen[0][0] == os.getpid() and seen[0][1] == socket.gethostname()
@@ -69,7 +69,7 @@ def test_serve_writes_and_removes_the_pid_file(make_config, cluster):
 def test_serve_stops_on_the_stop_file(cluster):
     def sleep(seconds):
         (daemon.home() / "daemon.stop").touch()               # "XBulk daemon stop" from elsewhere
-    daemon.serve(interval=100, beat_once=lambda: daemon.beat(cluster), sleep=sleep)      # returns: no max_beats needed
+    daemon.serve(interval=100, beat_once=lambda mlip_only=False: daemon.beat(cluster, mlip_only=mlip_only), sleep=sleep)      # returns: no max_beats needed
     assert not (daemon.home() / "daemon.stop").exists()
 
 
@@ -112,7 +112,7 @@ def test_serve_restarts_itself_when_the_code_changes(cluster, monkeypatch):
     times = iter([100.0, 100.0, 200.0])          # start, after beat 1, after beat 2
     monkeypatch.setattr(daemon, "code_mtime", lambda: next(times))
     restarted = []
-    daemon.serve(interval=5, beat_once=lambda: daemon.beat(cluster), sleep=lambda s: None,
+    daemon.serve(interval=5, beat_once=lambda mlip_only=False: daemon.beat(cluster, mlip_only=mlip_only), sleep=lambda s: None,
                  max_beats=10,
                  restart=restarted.append)
     assert restarted == [5]
@@ -124,7 +124,7 @@ def test_serve_restarts_itself_when_the_code_changes(cluster, monkeypatch):
 
 def test_no_restart_without_a_change(cluster):
     restarted = []
-    daemon.serve(interval=2, beat_once=lambda: daemon.beat(cluster), sleep=lambda s: None,
+    daemon.serve(interval=2, beat_once=lambda mlip_only=False: daemon.beat(cluster, mlip_only=mlip_only), sleep=lambda s: None,
                  max_beats=3,
                  restart=restarted.append)
     assert restarted == [] and daemon.read_pid() is None
@@ -168,8 +168,58 @@ def test_a_failed_child_is_a_note(monkeypatch, child, note):
 
 
 def test_a_good_child_writes_nothing():
-    assert daemon.child_beat() == 0
+    assert daemon.child_beat() is False                       # no mlip run: the normal rhythm
     assert Log().entries == []
+
+
+# ------------------------------------------------ fast beats for the engine mlip (2026-12-28)
+
+def test_child_says_when_an_mlip_run_is_active(monkeypatch):
+    """child_beat is True when the child printed daemon.MLIP_MARK; a fast beat is
+    "XBulk daemon beat --mlip-only"."""
+    monkeypatch.setattr(daemon, "run_child", FakeChild(stdout=daemon.MLIP_MARK + "\n"))
+    assert daemon.child_beat(mlip_only=True) is True
+    assert daemon.run_child.calls == [[sys.executable, "-m", "XBulk", "daemon", "beat",
+                                       "--mlip-only"]]
+
+
+def test_serve_beats_fast_while_an_mlip_run_is_active():
+    """With an mlip run active: a full beat, then fast mlip-only beats every
+    FAST_INTERVAL s, a full one again after `interval` s; when no mlip run is left,
+    back to `interval`. The clock is the fake sleep (1 s per call)."""
+    clock, beats = [0], []
+    active = lambda: clock[0] < 100                            # noqa: E731 - mlip runs until t = 100 s
+
+    def beat_once(mlip_only=False):
+        beats.append((clock[0], mlip_only))
+        return active()
+    daemon.serve(interval=60, beat_once=beat_once, sleep=lambda s: clock.__setitem__(0, clock[0] + 1),
+                 max_beats=12)
+    fast = daemon.FAST_INTERVAL
+    assert beats[:5] == [(0, False), (fast, True), (2 * fast, True), (3 * fast, True), (4 * fast, False)]
+    full = [t for t, only in beats if not only]
+    assert all(b - a <= 60 for a, b in zip(full, full[1:]))   # a full beat at least every interval
+    # the last fast beat (t = 105) finds no mlip run: the next is the full beat due at
+    # t = 120 (not 105 + 60), then one every `interval` s
+    after = [(t, only) for t, only in beats if t >= 100]
+    assert after[:3] == [(105, True), (120, False), (180, False)]
+    assert all(b[0] - a[0] == 60 and not b[1] for a, b in zip(after[1:], after[2:]))
+
+
+def test_beat_mlip_only_advances_only_mlip_runs(make_config, cluster, tmp_path):
+    """daemon.mlip_runs reads only "engine" of each active YAML; a fast beat
+    advances those runs and leaves the pw.x runs to the full beats."""
+    qe = make_config()
+    start_run(qe)
+    mlip_yaml = tmp_path / "m.yaml"
+    mlip_yaml.write_text("engine: mlip\nprefix: M\n")
+    Log().run_event(type("C", (), {"prefix": "M", "elements": ("Au",), "pseudos": {"Au": "x"},
+                                   "run_folder": tmp_path / "M", "engine": "qe"})(),
+                    f"RUN START {mlip_yaml}")
+    assert daemon.mlip_runs(Log()) == {"M": str(mlip_yaml)}
+    results = daemon.beat(run=cluster, mlip_only=True)
+    assert set(results) == {"M"}                              # the pw.x run Au is not touched
+    assert set(daemon.beat(run=cluster)) == {"Au", "M"}
 
 
 def test_a_dead_daemon_is_noted_and_shown(monkeypatch):

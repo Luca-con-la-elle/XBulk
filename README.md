@@ -226,8 +226,9 @@ cluster: |
 
 ```bash
 XBulk run Si.yaml                # start the run (and the daemon, if not running)
-XBulk status                     # the daemon and every active run, with its last event
-XBulk status Si.yaml -n 40       # the last 40 lines of the log of this run
+XBulk status                     # the daemon and, for every active run, the last 20 lines of its log
+XBulk status -n 5                # ... the last 5 lines of each
+XBulk status Si.yaml -n 40       # the last 40 lines of the log of this run only
 XBulk stop Si.yaml               # scancel its jobs; XBulk run restarts it
 XBulk plot Si.yaml               # the plots of what is complete so far (see section 5)
 XBulk plot Si_diamond/          # the same from the run folder alone (any machine)
@@ -236,7 +237,9 @@ XBulk plot Si_diamond/          # the same from the run folder alone (any machin
 Every command ends at once. The work is done by the **daemon**, a small background
 process of yours on the login node: every 2 minutes it looks at every active run, checks
 the calculations of the current step (still in the queue? finished well?), and submits
-the next ones. It never runs pw.x itself.
+the next ones. It never runs pw.x itself. While a run of the engine mlip is active
+(section 6), it also looks at those runs every 15 seconds: their calculations take seconds,
+so a whole run takes minutes instead of 2 minutes per step.
 
 Each beat runs in a **child process** (`XBulk daemon beat`): the login nodes of leonardo kill
 any process after 600 s of CPU time (`ulimit -t`), and a daemon that did the beats itself

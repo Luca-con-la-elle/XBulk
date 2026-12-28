@@ -294,17 +294,19 @@ class FakePopen:
 class FakeChild:
     """Stands in for subprocess.run in daemon.child_beat: records the commands
     (calls) and answers with `code` (negative: killed by that signal), `stderr`,
-    or raises subprocess.TimeoutExpired if timeout is True."""
+    `stdout` (e.g. daemon.MLIP_MARK: an mlip run is active), or raises
+    subprocess.TimeoutExpired if timeout is True."""
 
-    def __init__(self, code=0, stderr="", timeout=False):
+    def __init__(self, code=0, stderr="", timeout=False, stdout=""):
         self.calls, self.code, self.stderr, self.timeout = [], code, stderr, timeout
+        self.stdout = stdout
 
     def __call__(self, command, **kwargs):
         import subprocess
         self.calls.append(command)
         if self.timeout:
             raise subprocess.TimeoutExpired(command, kwargs.get("timeout"))
-        return _answer(code=self.code, stderr=self.stderr)
+        return _answer(stdout=self.stdout, code=self.code, stderr=self.stderr)
 
 
 @pytest.fixture(autouse=True)
