@@ -86,6 +86,9 @@ user guide in README.md.
   (`install.sh` TORCH_INDEX cu126, torch kept by a pip constraint); mlip_Au_emt DONE there. Fast
   beats every 15 s while an mlip run is active (`daemon.FAST_INTERVAL`, `daemon.mlip_runs`, one daemon);
   `status` prints the log table of every active run. Same in XSurf. PLAN.md additions of 2026-12-28.
+- 2026-12-28: all committed and pushed (bd1b47d). On leonardo: mlip_Au_emt / _minimal / _mace DONE (MACE on
+  cuda); every input of TESI/prove_XBulk/limits launched (running). Status and open points: PLAN.md section 6
+  and TESI/prove_XSurf/NOTES_2026-12-28.md (read it first next session).
 - Run on leonardo since 2026-12-14 (TESI/prove_XBulk: Au, graphite, Si DONE). Not run with a real
   pw.x yet: tags (`prove_XBulk/limits/lim_Cr_afm.yaml`), extensions of 3 points.
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries

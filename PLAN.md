@@ -415,17 +415,26 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
 - Between two beats (2 min) nothing moves; the daemon lives on the login node (crontab to restart it).
 - The k-grid symmetry check is stricter than needed when the atoms break the lattice symmetry (safe).
 
-## 6. Status (2026-12-12)
+## 6. Status (2026-12-28)
 
-- Slim rewrite, five steps, each committed by the user: 1 input (config, qe_input, template,
-  examples), 2 slurm, 3 log + workflow + fake cluster, 4 daemon + cli, 5 output + docs.
-- Run on leonardo since 2026-12-14 (`TESI/prove_XBulk`): Au fcc, graphite and Si reached `DONE`.
-  Not run with a real pw.x yet: the tags (`limits/lim_Cr_afm.yaml`) and the extensions of 3 points.
-  Next: the limit tests; then the error-handling phase (which errors pw.x and SLURM really give, a
-  few automatic retries).
+- Slim rewrite of 2026-12-12 (five steps) and everything after it committed and pushed (last
+  commit bd1b47d, 2026-12-28): tags and moments per atom, extensions of 3 points, cohesive energy,
+  plots and cost, engine mlip (backends ase and torchsim, D3), fast daemon beats for mlip runs,
+  `status` with the table of every run, `install.sh --mlip` with TORCH_INDEX.
+- Run on leonardo: since 2026-12-14 Au fcc, graphite, Si (pw.x, DONE); 2026-12-28 the engine mlip:
+  `limits/mlip_Au_emt`, `mlip_Au_minimal` (EMT) and `mlip_Au_mace` (MACE-MPA-0 on an A100: a 4.1665 Å,
+  B0 134.7 GPa, E_coh −2.99 eV/atom with the model's E0) DONE. Launched 2026-12-28 (running):
+  every input of `TESI/prove_XBulk/limits` (29 `lim_*` pw.x, the other `mlip_*`).
+- leonardo for the engine mlip: python 3.11.7 at most (the backend torchsim needs 3.12: not usable
+  there), GPU driver CUDA 12.2 (torch 2.14.1+cu126 through `TORCH_INDEX`), MLIP test jobs on the
+  debug QOS `boost_qos_dbg` (10 min).
+- Never run with a real pw.x yet (the limits will tell): tags and AFM order, extensions of 3 points,
+  moments per atom; the fast beats of the daemon (code of 2026-12-28).
 - To check with a real pw.x: reproduce `step_1` (a = 4.0889322 Å, ecut 100, k 16:
   E = −295.45056554 Ry, P = 19.49 kbar), "Noncollinear calculation with spin-orbit" in the output
   with `spin: noncollinear`, the cost of a vc-relax `shape` at a volume that is already relaxed.
+- Next: read the limits (pw.x and mlip, each with its twin); MoS2 2H / 3R for XSurf; then the
+  error-handling phase (which errors pw.x and SLURM really give, a few automatic retries).
 
 ### Open: the dependencies of the engine mlip, machine by machine (user, 2026-12-28)
 
