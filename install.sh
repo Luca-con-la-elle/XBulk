@@ -8,6 +8,13 @@
 #         the D3 of mlip.dispersion; spglib). Only on
 #         the machine where the calculations run (the cluster); again with
 #         --mlip on an existing installation adds them.
+# TORCH_INDEX (environment variable, optional, with --mlip): the pip index of a torch
+#         built for the CUDA of the cluster's GPU driver. The torch of PyPI is built for
+#         the newest CUDA and does not see the GPU with an older driver ("The NVIDIA
+#         driver on your system is too old"). leonardo (driver CUDA 12.2, 2026-12-28):
+#             TORCH_INDEX=https://download.pytorch.org/whl/cu126 ./install.sh --mlip python3.11
+#         torch is then installed first from there (the newest < 2.16 it has: 2.14.1),
+#         and the rest from PyPI keeps it. Again on an existing installation: replaces torch.
 # python: the interpreter for the virtual environment, version >= 3.10
 #         (default: python3). On leonardo, first "module load python/<version>"
 #         ("module avail python" lists them), or give its full path.
@@ -32,6 +39,9 @@ if ! "$PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null
     exit 1
 fi
 [ -d .venv ] || "$PYTHON" -m venv .venv
+if [ "$EXTRAS" = "dev,mlip" ] && [ -n "$TORCH_INDEX" ]; then
+    .venv/bin/pip install --quiet "torch<2.16" --index-url "$TORCH_INDEX"
+fi
 .venv/bin/pip install --quiet -e ".[$EXTRAS]"
 
 mkdir -p "$HOME/.local/bin"
@@ -48,7 +58,7 @@ case ":$PATH:" in
     *) echo "Add to ~/.bashrc:  export PATH=\"\$HOME/.local/bin:\$PATH\"  (then open a new shell)";;
 esac
 if [ "$EXTRAS" = "dev,mlip" ]; then
-    .venv/bin/python -c 'import mace, torch; print("engine mlip: mace", mace.__version__ if hasattr(mace, "__version__") else "", "torch", torch.__version__)' \
+    .venv/bin/python -c 'import mace, torch; print("engine mlip: mace", mace.__version__ if hasattr(mace, "__version__") else "", "torch", torch.__version__, "for CUDA", torch.version.cuda)' \
         || echo "WARNING: mace or torch cannot be imported: the engine mlip will not work"
 fi
 echo "XBulk installed. Try:  XBulk --help   and   XBulk status"

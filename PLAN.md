@@ -427,6 +427,27 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
   E = −295.45056554 Ry, P = 19.49 kbar), "Noncollinear calculation with spin-orbit" in the output
   with `spin: noncollinear`, the cost of a vc-relax `shape` at a volume that is already relaxed.
 
+### Open: the dependencies of the engine mlip, machine by machine (user, 2026-12-28)
+
+What happened on leonardo (2026-12-28): python 3.11.7 at most (no torch-sim >= 0.4, which needs
+3.12: backend torchsim unavailable); the GPU driver is for CUDA 12.2 ("found version 12020"), so
+the torch of PyPI (2.15, CUDA 13) gave `cuda False` in a job. Fixed by hand: `install.sh` reads
+`TORCH_INDEX` (torch from the index of an older CUDA, cu126 -> 2.14.1); a quick GPU job checks it.
+To design later (the user's idea): install.sh (or `<X> doctor`?) finds and checks the right
+dependencies by itself, or asks the user a few questions about the machine:
+- python version (-> torchsim or not), GPU or not, the CUDA version of the driver. The login node
+  usually has no GPU: `nvidia-smi` there says nothing; a probe job on the GPU partition does
+  (`nvidia-smi --query-gpu=driver_version` and the "CUDA Version" of its header), or the user
+  answers; then TORCH_INDEX is chosen from a table (driver CUDA -> the newest torch index it
+  supports, with torch < 2.16 and >= 2.5 for mace);
+- after the install: import mace / torch / torch_dftd (/ torch_sim), torch.version.cuda, and a
+  probe job that runs `torch.cuda.is_available()` on a GPU node with the job script of the input;
+- what is written down: the answers in a small file next to the venv, so that a reinstall gives
+  the same choice.
+Open: a probe job needs the account and partition (they are in the user's job scripts, not in
+install.sh); interactive questions vs. flags; how much of this belongs in the tool (lean
+principle, 2026-12-12) rather than in the README.
+
 ### Open: Hubbard U (user, 2026-12-21: on hold, to be studied first)
 
 - Why it would help: PBE delocalizes localized d / f electrons too much (self-interaction):

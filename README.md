@@ -378,6 +378,9 @@ with a pw.x run before trusting it for a material.
 ./install.sh --mlip              # also mace-torch (with torch and CUDA: several GB; torch < 2.16,
                                  # mace-torch 0.3.17 fails with 2.16), torch-dftd (the D3 of
                                  # mlip.dispersion) and spglib
+# a GPU driver older than the CUDA of PyPI's torch ("driver ... too old", cuda False):
+# take torch from the index of its CUDA, e.g. leonardo (driver CUDA 12.2):
+TORCH_INDEX=https://download.pytorch.org/whl/cu126 ./install.sh --mlip python3.11
 mkdir -p ~/models && cd ~/models # then download the model file ON A LOGIN NODE:
                                  # the compute nodes have no internet
 wget https://github.com/ACEsuit/mace-foundations/releases/download/mace_mpa_0/mace-mpa-0-medium.model
