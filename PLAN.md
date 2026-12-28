@@ -470,7 +470,7 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
   (CPU, MACE-MPA-0, the real model): Au hcp `vc-relax+relax` gives the same a, c, V0, B0, E_coh as
   ase to 1e-9; Au(111) in XSurf the same sigma(N), N*, V*; Lennard-Jones tests of both backends in
   tests/test_mlip.py (skipped without torch-sim). Cost: "started" / "ended" of a calculation are
-  those of its batch. Needs python >= 3.11 (torch-sim).
+  those of its batch. Needs python >= 3.12 (torch-sim >= 0.4; leonardo, 2026-12-28: pip found no 0.8 for 3.11).
 - **Extra `mlip`** of pyproject.toml: `torch<2.16` (mace-torch 0.3.17 pins e3nn 0.4.4, which fails
   at import with torch 2.16; tested 2026-12-22) and `torch-dftd` (the D3 of `mlip.dispersion`:
   mace_mp imports it only then; it brings pymatgen, which XBulk never uses).

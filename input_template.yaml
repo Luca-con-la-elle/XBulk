@@ -659,7 +659,7 @@ cluster: |
 #               same a0, B0, sigma as ase to 1e-9), a group in about the time of
 #               one calculation; dispersion: true works too (the same D3 as
 #               ase). Not with the model emt (it fails: use ase). Needs
-#               python >= 3.11 (torch-sim).
+#               python >= 3.12 (torch-sim).
 #   device      auto (default): the GPU if the job has one (--gres in the script
 #               below), else the CPU. Or cuda | cpu.
 #   dispersion  false (default) | true: D3(BJ) dispersion added to the model.

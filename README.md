@@ -419,7 +419,7 @@ mlip:
   stay in the file: the same input works with both engines, changing `engine`.
 - The other entries of `mlip` (template): `dtype` (`float64`, default), `backend` (`ase`,
   default; `torchsim`: every calculation of a group in one batch on the GPU, the same results,
-  `dispersion` included, not with `emt`, python >= 3.11), `device` (`auto`: the GPU if the job has one),
+  `dispersion` included, not with `emt`, python >= 3.12), `device` (`auto`: the GPU if the job has one),
   `dispersion` (`false`; `true` adds D3(BJ): a choice of the physics, as vdW with pw.x),
   `optimizer` (`bfgs`, as pw.x, or `fire`), `launcher` (text in front of the command, e.g.
   `srun` or `time srun`).

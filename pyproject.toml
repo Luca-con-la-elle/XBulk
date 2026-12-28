@@ -55,11 +55,11 @@ dev = ["pytest>=7", "spglib>=2.5,<3"]
 # torch-dftd: the D3(BJ) of mlip.dispersion (mace_mp imports it only then); it
 # brings pymatgen, which the code of XBulk never uses.
 # torch-sim (backend torchsim, mlip.compute_torchsim): its API changes between minor
-# versions, written and tested with 0.8; needs python >= 3.11 (skipped below it:
+# versions, written and tested with 0.8; needs python >= 3.12 (torch-sim >= 0.4; skipped below it:
 # the backend ase still works); moyopy: the symmetry of its FixSymmetry.
 mlip = ["mace-torch>=0.3.10", "torch<2.16", "torch-dftd>=0.5", "spglib>=2.5,<3",
-        "torch-sim-atomistic>=0.8,<0.9; python_version >= '3.11'",
-        "moyopy; python_version >= '3.11'"]
+        "torch-sim-atomistic>=0.8,<0.9; python_version >= '3.12'",
+        "moyopy; python_version >= '3.12'"]
 
 # ---------------------------------------------------------------------- setuptools
 # Only the XBulk folder is the package: examples/ and tests/ are not installed.
