@@ -64,7 +64,8 @@ def results(tmp_path, names, kinds, **kwargs):
     """compute the group, then read every output; [PwOutput], in order."""
     lines = []
     mlip.compute(tmp_path / "phase", names, out=lines.append, **kwargs)
-    assert len(lines) == len(names) + 1               # the model, then one line each
+    # the model, then one line each (backend torchsim: also one line per batch)
+    assert len(lines) >= len(names) + 1
     return [mlip.read_output(tmp_path / "phase" / n / f"{n}.mlo", k) for n, k in zip(names, kinds)]
 
 
@@ -204,12 +205,46 @@ def test_one_error_does_not_stop_the_others(config, calc, tmp_path):
     assert out_good.ok
 
 
-def test_model_that_cannot_be_loaded(config, calc, tmp_path):
-    """backend torchsim is not written yet: every output of the group has the error."""
+def test_torchsim_refuses_emt(config, calc, tmp_path):
+    """The backend torchsim refuses the model emt (an ASE calculator), before
+    importing torch: every output of the group has the error."""
     c = config(mlip={**MLIP_YAML["mlip"], "backend": "torchsim"})
     names = [calc(c, "scf", bulk("Au", "fcc", a=4.1), name=n) for n in ("x", "y")]
     for out in results(tmp_path, names, ["scf", "scf"]):
-        assert not out.ok and "backend torchsim" in out.error
+        assert not out.ok and "backend ase only" in out.error
+
+
+def test_torchsim_d3_is_the_d3_of_the_backend_ase():
+    """mlip.d3_torchsim (2026-12-27) against torch-dftd as mace_mp sets it (the D3
+    of the backend ase): 2H-MoS2 and a rattled Au supercell, energy to 1e-6
+    eV/atom, forces to 1e-5 eV/A, stress to 1e-3 kbar. Where torch-sim and
+    torch-dftd are installed (skipped elsewhere)."""
+    torch = pytest.importorskip("torch")
+    ts = pytest.importorskip("torch_sim")
+    pytest.importorskip("torch_dftd")
+    from torch_dftd.torch_dftd3_calculator import TorchDFTD3Calculator
+    a, c, z = 3.16, 12.294, 0.621
+    mos2 = Atoms("Mo2S4", cell=[[a, 0, 0], [-a / 2, a * np.sqrt(3) / 2, 0], [0, 0, c]], pbc=True,
+                 scaled_positions=[[1 / 3, 2 / 3, .25], [2 / 3, 1 / 3, .75], [1 / 3, 2 / 3, z],
+                                   [2 / 3, 1 / 3, z - .5], [2 / 3, 1 / 3, 1 - z],
+                                   [1 / 3, 2 / 3, 1.5 - z]])
+    gold = bulk("Au", "fcc", a=4.1) * (2, 2, 2)
+    gold.rattle(0.05, seed=3)
+    model = mlip.d3_torchsim("cpu", torch.float64)
+    for atoms in (mos2, gold):
+        reference = atoms.copy()
+        reference.calc = TorchDFTD3Calculator(damping=mlip.D3_DAMPING, xc=mlip.D3_XC,
+                                              cutoff=mlip.D3_CUTOFF_BOHR * Bohr,
+                                              cnthr=mlip.D3_CUTOFF_BOHR * Bohr,
+                                              dtype=torch.float64)
+        state = ts.initialize_state([atoms], device=torch.device("cpu"), dtype=torch.float64)
+        got = ts.static(state, model)[0]
+        n = len(atoms)
+        assert float(got["potential_energy"]) / n == pytest.approx(
+            reference.get_potential_energy() / n, abs=1e-6)
+        assert np.abs(got["forces"].numpy() - reference.get_forces()).max() < 1e-5
+        stress = got["stress"].reshape(3, 3).numpy() - reference.get_stress(voigt=False)
+        assert np.abs(stress).max() * 10 / GPa < 1e-3
 
 
 def test_given_calculator(config, calc, tmp_path):
@@ -310,3 +345,93 @@ def test_job_script_runs_the_group(config, calc, tmp_path):
     assert done.stdout.startswith("model emt on cpu") and "p1: scf, E = " in done.stdout
     for name in names:
         assert mlip.read_output(tmp_path / "phase" / name / f"{name}.mlo").ok
+
+
+# ------------------------------------------------------------------ backend torchsim
+# (2026-12-27) The same calculations in one batch with torch-sim. Run only where
+# torch-sim is installed (the cluster; pytest.importorskip skips them elsewhere).
+# No MACE model needed: torch-sim's Lennard-Jones model against ASE's LennardJones
+# (smooth=False: the same forces and stress; ASE shifts the pair energy to 0 at rc,
+# so the energies differ by a constant per pair and are not compared), argon fcc.
+
+LJ = {"sigma": 3.4, "epsilon": 0.0104}
+RC = 8.5
+
+
+@pytest.fixture
+def both(config, calc, tmp_path):
+    """both(kind, atoms list) -> (outputs of the backend ase, of the backend torchsim)
+    for the same inputs, the same potential (Lennard-Jones argon)."""
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_sim")
+    pytest.importorskip("moyopy")
+    from ase.calculators.lj import LennardJones
+    from torch_sim.models.lennard_jones import LennardJonesModel
+
+    def run(kind, structures, **changes):
+        out = []
+        for backend in ("ase", "torchsim"):
+            c = config(mlip={**MLIP_YAML["mlip"], "backend": backend}, **changes)
+            names = [calc(c, kind, a, name=f"{backend}{i}") for i, a in enumerate(structures)]
+            given = (LennardJones(**LJ, rc=RC, smooth=False) if backend == "ase" else
+                     LennardJonesModel(**LJ, cutoff=RC, device=torch.device("cpu"),
+                                       dtype=torch.float64, compute_stress=True))
+            out.append(results(tmp_path, names, [kind] * len(names), calculator=given))
+        return out
+    return run
+
+
+def argon(a, repeat=(1, 1, 1)):
+    return bulk("Ar", "fcc", a=a) * repeat
+
+
+def test_torchsim_scf_batch(both):
+    """A batch of scf: the pressure of each structure (pw.x's sign) as the backend ase."""
+    ase_out, ts_out = both("scf", [argon(5.0), argon(5.6), argon(5.3, (2, 1, 1))])
+    for a, t in zip(ase_out, ts_out):
+        assert t.ok and t.relax_converged is None and t.engine == "mlip"
+        assert t.pressure == pytest.approx(a.pressure, abs=1e-6)
+        assert t.volume == pytest.approx(a.volume)
+    assert ts_out[0].pressure > 0 > ts_out[1].pressure
+
+
+def test_torchsim_vc_relax_batch_finds_the_minimum(both):
+    """Two different starts relaxed together: both end at the minimum of the backend
+    ase (to 1e-3 A), below press_conv_thr, still fcc (FixSymmetry: 225)."""
+    ase_out, ts_out = both("vc-relax", [argon(5.0), argon(5.7)])
+    for a, t in zip(ase_out, ts_out):
+        assert t.ok and t.relax_converged and abs(t.pressure) <= 0.1
+        length = lambda out: np.linalg.norm(out.cell[0])          # noqa: E731
+        assert length(t) == pytest.approx(length(a), abs=1e-3)
+        assert spglib.get_symmetry_dataset((t.cell, [x for _, x in t.positions], [18])).number == 225
+        assert t.energies[-1] < t.energies[0]
+
+
+def test_torchsim_vc_relax_shape_keeps_the_volume(both):
+    """A stretched fcc cell at fixed volume (lengths 0.22 A apart): back towards
+    cubic, the volume unchanged, as the backend ase. Argon is soft: a deviatoric
+    stress below press_conv_thr (0.1 kbar) still leaves ~0.02 A between the lengths."""
+    stretched = Atoms("Ar", cell=[[0, 2.6, 2.9], [2.6, 0, 2.9], [2.6, 2.6, 0]], pbc=True)
+    ase_out, ts_out = both("vc-relax-shape", [stretched])
+    for out in (*ase_out, *ts_out):
+        assert out.ok and out.volume == pytest.approx(stretched.get_volume(), rel=1e-9)
+        assert np.ptp(np.linalg.norm(out.cell, axis=1)) < 0.03
+
+
+def test_torchsim_relax_keeps_the_cell_and_the_labels(both, config, calc, tmp_path):
+    """Atoms off their sites along a free direction: the same relaxed positions as
+    the backend ase (to 1e-3 of the cell), the cell fixed, the labels (tags) back."""
+    atoms = Atoms("Ar2", scaled_positions=[[0, 0, 0], [0.5, 0.5, 0.42]],
+                  cell=[3.8, 3.8, 5.4], pbc=True)
+    ase_out, ts_out = both("relax", [atoms])
+    a, t = ase_out[0], ts_out[0]
+    assert t.ok and np.allclose(t.cell, atoms.cell.array)
+    assert [label for label, _ in t.positions] == ["Ar", "Ar"]
+    assert t.positions[1][1][2] == pytest.approx(a.positions[1][1][2], abs=1e-3)
+
+
+def test_torchsim_not_converged(both):
+    """max_steps 1 (qe.control.nstep): the same report as the backend ase."""
+    _, ts_out = both("vc-relax", [argon(5.8)], qe={"control": {"nstep": 1}})
+    t, = ts_out
+    assert t.relax_converged is False and "not converged in 1 steps" in t.relax_detail

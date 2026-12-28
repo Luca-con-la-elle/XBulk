@@ -72,6 +72,16 @@ user guide in README.md.
   calculation of the crystal against the start (`workflow.Replay.keep`, `output.order_lines`,
   `output.changed_order`), as XSurf; Hubbard U on hold, open questions in PLAN.md section 6.
   All committed (d68e6b8). Handoff for the next session: TESI/prove_XSurf/NOTES_2026-12-21.md.
+- 2026-12-22 (user): ENGINE MLIP (`engine: qe | mlip`, `mlip` section): the same sequence computed by a
+  MACE foundation model through ASE (`mlip.py`; PLAN.md section 2, "Engine mlip"). Rules: same workflow and
+  criteria, the model used as it is (never corrected), no magnetism, no new CLI command (the job line
+  `<launcher> <python> -m XBulk.mlip` is added by XBulk, `slurm.mlip_command`), one task per group,
+  the isolated atom = one atom without a cell. Cost in h:mm:ss (`output.duration`, also XSurf).
+  Next: port to XSurf, a first run on leonardo (EMT, then MACE), backend torchsim.
+- 2026-12-27: port to XSurf done (XSurf PLAN.md section 4b); extra `mlip` pins torch < 2.16 and adds
+  torch-dftd (mlip.dispersion); limit tests extended in TESI/prove_XBulk/limits (README there).
+  Backend torchsim written (`mlip.compute_torchsim`, PLAN.md additions of 2026-12-27; same results as ase).
+  Handoff: TESI/prove_XSurf/NOTES_2026-12-27.md. Next: leonardo (mlip_Au_emt, then MACE, then torchsim).
 - Run on leonardo since 2026-12-14 (TESI/prove_XBulk: Au, graphite, Si DONE). Not run with a real
   pw.x yet: tags (`prove_XBulk/limits/lim_Cr_afm.yaml`), extensions of 3 points.
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries
@@ -83,6 +93,7 @@ user guide in README.md.
   sbatch databases, no state file, no locks, no mails, no retries (until the error-handling phase;
   restarts after max_seconds are not retries: they go on from where pw.x stopped).
 - `cluster:` is the whole job script; XBulk adds 2 lines ($XBULK_NAME) and sbatch options.
+  Engine mlip: `mlip.cluster` without the command; XBulk adds `<launcher> <python> -m XBulk.mlip`.
 - Only outputs: `<run>/<prefix>_results.txt`, the global log `~/.xbulk/xbulk.log`, the run's
   own log `<run>/<prefix>.log` (the same lines of that run; only the global one is read back)
   and, since 2026-12-17 (user), the plots in `<run>/plots/`.
@@ -94,7 +105,8 @@ user guide in README.md.
 - Internal units: Angstrom and eV; ecutwfc, ecutrho, degauss in Ry; kbar; GPa.
 - Cells: `ibrav = 0` + `CELL_PARAMETERS angstrom`; lattices by name or primitive vectors (PLAN.md 3).
 - K-points `[n1, n2, n3]`, no shift; a sweep step adds to all three.
-- Calculation names `<prefix>_ecut_<ecut>_<cell>_k_<grid>[_relax|_vc-relax|_vc-relax-shape]`;
+- Calculation names `<prefix>_ecut_<ecut>_<cell>_k_<grid>[_relax|_vc-relax|_vc-relax-shape]`
+  (engine mlip: `<prefix>_mlip_<cell>[...]`, files `.json` / `.mlo`);
   files `<run>/<phase>/<name>/<name>.pwi|.pwo`; pw.x's outdir `<outdir>/<prefix>/<phase>/<name>/`
   (`outdir` required in the YAML, e.g. $SCRATCH; XBulk never removes anything there).
 - The template's `qe` and `thresholds` sections = `qe_input.DEFAULTS`, `config.THRESHOLDS`
@@ -108,7 +120,7 @@ user guide in README.md.
   long-lived process is the daemon (one per user, login node, a beat every 120 s, `daemon.pid`).
 
 ## Commands
-- Install: `./install.sh [python]` (venv, command `XBulk` in ~/.local/bin). By hand:
+- Install: `./install.sh [--mlip] [python]` (venv, command `XBulk` in ~/.local/bin; `--mlip`: mace, torch). By hand:
   `python -m venv .venv && .venv/bin/pip install -e ".[dev]"`.
 - Tests: `pytest` (from the XBulk folder). They never start a real daemon (`conftest.FakePopen`).
 - Runs: `XBulk run file.yaml`, `XBulk status [file.yaml] [-n N]`, `XBulk stop file.yaml`,

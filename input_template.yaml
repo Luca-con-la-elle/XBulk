@@ -1,7 +1,8 @@
 # =============================================================================
 # XBulk input TEMPLATE: copy this file, rename it and fill in the values.
 # The same entries without the long explanations: input_short.yaml.
-# Filled examples: examples/Au_fcc.yaml (mode scf), examples/Au_hex.yaml (mode vc-relax).
+# Filled examples: examples/Au_fcc.yaml (mode scf), examples/Au_hex.yaml (mode vc-relax),
+# examples/Au_fcc_mlip.yaml (engine mlip).
 # Empty entries count as not given: an OPTIONAL one gets its default, a
 # REQUIRED one stops XBulk with the name of what is missing.
 # =============================================================================
@@ -11,6 +12,18 @@
 #   pseudopotential file per element, a known mode and spin, and that the
 #   k-point grids respect the symmetry of the lattice. Nothing else: a wrong
 #   value is YOUR responsibility, and pw.x or SLURM will tell you about it.
+#
+# THE ENGINE (engine below; README section 6)
+#   qe (default): every calculation with pw.x, every entry as explained here.
+#   mlip: the same sequence computed by a machine-learning interatomic potential
+#   (a MACE model: the "mlip" section at the end of this file). There is nothing
+#   to converge, so steps 1-2 and the rechecks are skipped; the magnetism is
+#   ignored; the isolated atom is one atom without a cell (the model's reference
+#   energy). Needed: structure, mode, mlip. Also read: prefix, eos,
+#   convergence.energy_meV_atom and volume_percent (only to judge the fit),
+#   thresholds.relax and vc_relax (the optimizer), qe.control.nstep, run_dir.
+#   Every other entry (marked "qe" below) may stay in the file and is ignored:
+#   the same file works with both engines, changing one word.
 #
 # THE SEQUENCE OF CALCULATIONS (details: "mode" below, PLAN.md)
 #   1. cutoff sweep    scf at your cell, middle grid of the k-point sweep
@@ -40,6 +53,22 @@
 
 # #############################################################################
 #
+#   PART 0. THE ENGINE
+#
+# #############################################################################
+
+# =============================================================================
+# engine                                                     OPTIONAL
+# =============================================================================
+# Syntax:   engine: qe | mlip                    default qe
+# Who computes energies, forces and stress: pw.x (qe), or the machine-learning
+# potential of the "mlip" section at the end of this file (mlip). See THE ENGINE
+# above and README section 6. A new engine (or a new model) needs a new prefix.
+engine:
+
+
+# #############################################################################
+#
 #   PART 1. THE CRYSTAL
 #
 # #############################################################################
@@ -53,6 +82,8 @@
 # gets a name that starts with it (qe_input.calculation_name):
 #     <prefix>_ecut_<ecutwfc>_<cell>_k_<n1>_<n2>_<n3>[_relax | _vc-relax | _vc-relax-shape]
 #   e.g. Au_ecut_100_a_4.0800_k_16_16_16      (an scf)
+# With engine mlip there is no cutoff and no grid:
+#     <prefix>_mlip_<cell>[_relax | _vc-relax | _vc-relax-shape]    e.g. Au_mlip_a_4.0800
 # <cell> holds the lattice parameters of THAT calculation (with cell_vectors:
 # V_<volume>_cell_<code>). The name is the pw.x prefix, the folder of the
 # calculation and the name of its <name>.pwi / <name>.pwo files.
@@ -160,7 +191,7 @@ structure:
 
 
 # =============================================================================
-# pseudo_dir, pseudos                                        REQUIRED
+# pseudo_dir, pseudos                                   REQUIRED (qe)
 # =============================================================================
 # Syntax:   pseudo_dir: <folder>
 #           pseudos: {Element: file name, ...}      one entry per ELEMENT (also
@@ -175,7 +206,7 @@ pseudos:                                 # e.g.  {Au: Au.upf}
 
 
 # =============================================================================
-# dual                                                       REQUIRED
+# dual                                                  REQUIRED (qe)
 # =============================================================================
 # Syntax:   dual: <number>
 # ecutrho = dual * ecutwfc in every calculation (charge-density cutoff).
@@ -185,7 +216,7 @@ dual:
 
 
 # =============================================================================
-# spin                                                       REQUIRED
+# spin                                                  REQUIRED (qe)
 # =============================================================================
 # Syntax:   spin: none | collinear | noncollinear
 #   none          no spin polarization (pw.x nspin = 1)
@@ -203,7 +234,7 @@ spin:
 
 
 # =============================================================================
-# starting_magnetization                                     OPTIONAL
+# starting_magnetization                                OPTIONAL (qe)
 # =============================================================================
 # Syntax:   starting_magnetization: {Element or tag: value, ...}
 # Values from -1 (all spins down) to 1 (all up); species left out start at 0.
@@ -228,7 +259,7 @@ starting_magnetization:                  # e.g. {Fe: 0.5}, or {Fe1: 0.5, Fe2: -0
 
 
 # =============================================================================
-# magnetization_angles                                       OPTIONAL
+# magnetization_angles                                  OPTIONAL (qe)
 # =============================================================================
 # Syntax:   magnetization_angles: {Element or tag: [angle1, angle2], ...}
 # Only with spin: noncollinear (ignored otherwise). The DIRECTION of the starting
@@ -247,7 +278,7 @@ magnetization_angles:                    # e.g. {Fe1: [90, 0], Fe2: [90, 180]}
 
 
 # =============================================================================
-# isolated_atoms                                             REQUIRED
+# isolated_atoms                                        REQUIRED (qe)
 # =============================================================================
 # The cohesive energy, per atom of the crystal:
 #     E_coh = (E_bulk - sum_i n_i E_atom,i) / N        (negative: the crystal is bound)
@@ -361,7 +392,7 @@ mode:
 
 
 # =============================================================================
-# convergence                                                REQUIRED
+# convergence                                           REQUIRED (qe)
 # =============================================================================
 # The sweeps: XBulk computes all the points of a sweep at once (a job array).
 #   ecutwfc: Ry. Cutoffs start, start + step, ..., start + nstep * step.
@@ -400,6 +431,9 @@ mode:
 # tolerances, the convergence is lost: the sweep is done again at the new
 # geometry from the chosen value, and the relax (or the E(V)) is repeated with
 # the new value.
+#
+# Engine mlip: no sweeps (nothing to converge); energy_meV_atom and
+# volume_percent are read only to judge the fit of the E(V) in the results file.
 convergence:
   ecutwfc:
     start: 50                    # Ry
@@ -441,6 +475,11 @@ eos:
 #   relax:    etot_conv_thr (Ry), forc_conv_thr (Ry/bohr): end of a relax and of
 #             a vc-relax (energy change between two steps, largest force)
 #   vc_relax: press_conv_thr (kbar): end of a vc-relax (residual pressure)
+# Engine mlip: relax and vc_relax are the criteria of the optimizer, the same as
+# pw.x's: every force component <= forc_conv_thr (x 25.711 = eV/A), energy change
+# of the last step <= etot_conv_thr, every stress component <= press_conv_thr
+# (vc-relax 'shape': the part without the pressure, the volume is fixed). scf is
+# not used (there is no scf).
 thresholds:
   scf:
     conv_thr: 1.0e-8
@@ -463,6 +502,7 @@ thresholds:
 # in qe.control. A value of the "thresholds" section wins over the same key here.
 # The isolated atoms use these settings too, with their own spin keys
 # (isolated_atoms) and nosym = .true.
+# Engine mlip: only control.nstep is used, as the most steps of a relax.
 #
 # van der Waals: none by default. It is a choice of the functional, not something
 # a bulk calculation needs as such; it changes the lattice constant visibly in
@@ -519,7 +559,7 @@ run_dir:
 
 
 # =============================================================================
-# outdir                                                     REQUIRED
+# outdir                                                REQUIRED (qe)
 # =============================================================================
 # Syntax:   outdir: <folder>                     e.g.  outdir: $SCRATCH/xbulk
 # Where pw.x writes its temporary files (pw.x's outdir: charge density,
@@ -538,7 +578,7 @@ outdir:
 
 
 # =============================================================================
-# max_restarts                                               OPTIONAL
+# max_restarts                                          OPTIONAL (qe)
 # =============================================================================
 # Syntax:   max_restarts: <integer >= 0>         default 10
 # Short jobs (e.g. 2 hours) wait little in the queue, but a vc-relax (or a big
@@ -556,7 +596,7 @@ max_restarts: 10
 
 
 # =============================================================================
-# cluster                                                    REQUIRED
+# cluster                                               REQUIRED (qe)
 # =============================================================================
 # The job script, ALL its lines and only those, after "|" (indented). The same
 # script runs every calculation of the run; XBulk submits it as a job array
@@ -587,3 +627,74 @@ cluster: |
   module load profile/chem-phys
   module load quantum-espresso/7.4.1--hpcx-mpi--2.19--nvhpc--24.5-openblas
   mpirun -np $SLURM_NTASKS --map-by socket:PE=$SLURM_CPUS_PER_TASK --rank-by core pw.x -nk 1 -in $XBULK_NAME.pwi > $XBULK_NAME.pwo
+
+
+# #############################################################################
+#
+#   PART 4. THE MACHINE-LEARNING POTENTIAL (engine mlip)
+#
+# #############################################################################
+
+# =============================================================================
+# mlip                                       REQUIRED with engine mlip
+# =============================================================================
+# The model that computes the run when engine is mlip (README section 6); with
+# engine qe this section is not read. The model is used as it is: what its
+# training gives (e.g. a too soft B0) is the result, nothing is corrected.
+#   model       REQUIRED. A model file: a path (it has a "/" or ends in .model;
+#               relative to this file, "~" and $VARIABLES work), checked to
+#               exist, e.g. $HOME/models/mace-mpa-0-medium.model. Or the name of
+#               a MACE foundation model (e.g. medium-mpa-0): mace downloads it IN
+#               THE JOB, and the compute nodes of leonardo have no internet:
+#               download the file on a login node and give its path.
+#               "emt": ASE's EMT calculator (Al, Cu, Ag, Au, Ni, Pd, Pt), only to
+#               try the chain of a run in seconds without a GPU: not physics.
+#   dtype       float64 (default) | float32: the precision of the model. float64:
+#               the run compares differences of meV/atom, the noise of float32 is
+#               of that order.
+#   backend     ase (default): one structure at a time, the symmetry kept during
+#               the relaxes (as pw.x). torchsim: every calculation of a group
+#               of the same kind in ONE batch on the GPU (torch-sim): the same
+#               model, criteria, symmetry constraint and results (checked: the
+#               same a0, B0, sigma as ase to 1e-9), a group in about the time of
+#               one calculation; dispersion: true works too (the same D3 as
+#               ase). Not with the model emt (it fails: use ase). Needs
+#               python >= 3.11 (torch-sim).
+#   device      auto (default): the GPU if the job has one (--gres in the script
+#               below), else the CPU. Or cuda | cpu.
+#   dispersion  false (default) | true: D3(BJ) dispersion added to the model.
+#               A choice of the physics, as vdw_corr with pw.x: compare with QE
+#               runs that have the same choice.
+#   optimizer   bfgs (default, as pw.x) | fire: the algorithm of the relaxes;
+#               change it if a relax does not converge (never the physics).
+#   launcher    OPTIONAL, default nothing: text written in front of the command
+#               of the job, on its line, e.g. "srun" or "time srun".
+#   cluster     REQUIRED. The job script WITHOUT the command that computes:
+#               the #SBATCH lines and what must be set before (module load,
+#               export). XBulk adds the last line itself:
+#                   <launcher> <python of XBulk> -m XBulk.mlip
+#               (the python of the installation, ./install.sh --mlip, where mace
+#               is installed). Every group of calculations (the E(V), a relax)
+#               is ONE job of one task: the model is loaded once and each
+#               calculation takes seconds, so short jobs are enough. No
+#               --job-name, --chdir, --array, --output, --error (as cluster).
+#               The output of the job (one line per calculation) is
+#               slurm-<job>_0.out in the folder of the phase.
+mlip:
+  model:
+  dtype: float64
+  backend: ase
+  device: auto
+  dispersion: false
+  optimizer: bfgs
+  launcher:
+  cluster: |
+    #!/bin/bash
+    #SBATCH --account=MY_ACCOUNT
+    #SBATCH --partition=boost_usr_prod
+    #SBATCH --time=00:30:00
+    #SBATCH --nodes=1
+    #SBATCH --ntasks-per-node=1
+    #SBATCH --cpus-per-task=8
+    #SBATCH --gres=gpu:1
+    export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK

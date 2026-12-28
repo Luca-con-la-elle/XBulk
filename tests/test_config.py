@@ -203,12 +203,35 @@ def test_template_shows_the_defaults(write):
     assert config.atom_electrons == ATOM_ELECTRONS          # isolated_atoms.electrons
 
 
-@pytest.mark.parametrize("name", ["Au_fcc.yaml", "Au_hex.yaml"])
+@pytest.mark.parametrize("name", ["Au_fcc.yaml", "Au_hex.yaml", "Au_fcc_mlip.yaml"])
 def test_examples(write, name):
     data = yaml.safe_load((ROOT / "examples" / name).read_text())
     data["pseudo_dir"] = "."                  # the fake Au.upf of the fixture
+    if data.get("engine") == "mlip":
+        data["mlip"]["model"] = "emt"         # no model file here
     config = load_config(write(data, name))
     assert config.mode in MODES
+
+
+def test_template_with_engine_mlip(write):
+    """The template with engine mlip and a model: a valid input whose "mlip"
+    section shows the defaults (config.MLIP_DEFAULTS), whose job script is
+    mlip.cluster (no command: XBulk adds it), and where the entries of pw.x
+    left empty do not matter."""
+    from XBulk.config import MLIP_DEFAULTS, Mlip
+    data = yaml.safe_load((ROOT / "input_template.yaml").read_text())
+    data["structure"].update(bravais="fcc", a=4.08, positions_crystal=[["Au", 0, 0, 0]])
+    data.update(engine="mlip", mode="vc-relax")
+    data["mlip"]["model"] = "emt"
+    config = load_config(write(data))
+    assert config.mlip == Mlip("emt", **{k: d for k, (d, _) in MLIP_DEFAULTS.items()})
+    assert config.launcher == "" and config.outdir is None
+    assert config.cluster == data["mlip"]["cluster"] and "XBulk.mlip" not in config.cluster
+    assert config.max_seconds == int(1800 * MAX_SECONDS_FRACTION)
+    # empty, the mlip section says what is missing
+    data["mlip"]["model"] = None
+    with pytest.raises(ConfigError, match="mlip: missing model"):
+        load_config(write(data))
 
 
 # ------------------------------------------------------- tags (user, 2026-12-18)
@@ -288,6 +311,9 @@ def test_mlip_minimal_input_and_defaults(write):
     assert config.spin == "none" and config.atom_moment == {}
     assert config.atom_distance is None and config.thresholds == THRESHOLDS
     assert config.launcher == ""                       # nothing in front of the command
+    assert config.outdir == config.source.parent / "scratch"    # given: read
+    without = load_config(write({k: v for k, v in MLIP.items() if k != "outdir"}))
+    assert without.outdir is None                      # not needed: pw.x's files only
 
 
 def test_qe_is_the_default_engine(write):
@@ -316,7 +342,7 @@ def test_mlip_ignores_what_belongs_to_pw_x(write):
                               "convergence": BASE["convergence"]})).engine == "qe"
 
 
-@pytest.mark.parametrize("missing", ["structure", "mode", "outdir", "mlip"])
+@pytest.mark.parametrize("missing", ["structure", "mode", "mlip"])
 def test_mlip_required_entries(write, missing):
     data = {k: v for k, v in MLIP.items() if k != missing}
     with pytest.raises(ConfigError, match=missing):

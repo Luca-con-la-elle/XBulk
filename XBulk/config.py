@@ -165,8 +165,9 @@ ENGINES = ("qe", "mlip")
 #               small differences of energy (meV/atom, sigma in meV/A^2), and
 #               float32 noise is of the same order
 #   backend:    "ase" (one structure at a time, symmetry kept by FixSymmetry,
-#               BFGS or FIRE) or "torchsim" (the whole group in one batch on the
-#               GPU, FIRE only)
+#               BFGS or FIRE) or "torchsim" (every calculation of a kind of the
+#               group in one batch on the GPU, the same criteria and optimizers:
+#               mlip.compute_torchsim, dispersion included; not with the model emt)
 #   device:     "auto" = cuda if the job sees a GPU (the gres of mlip.cluster),
 #               otherwise cpu; or "cuda" / "cpu"
 #   dispersion: True = D3(BJ) added to the model (mace_mp); a choice of the
@@ -294,7 +295,8 @@ class Config:
     cluster: str                   # the job script of the engine, as written by the user:
                                    # "cluster" for qe, "mlip.cluster" for mlip
     run_dir: Path                  # parent of the run folder
-    outdir: Path                   # parent of pw.x's outdirs (e.g. on $SCRATCH): see scratch_folder
+    outdir: Path | None            # parent of pw.x's outdirs (e.g. on $SCRATCH): see scratch_folder;
+                                   # optional with engine mlip, which writes nothing there
     atom_moment: dict              # element -> tot_magnetization of its isolated atom (Bohr
                                    # magnetons): the moment is FIXED, one per element (required)
     atom_distance: float | None    # Angstrom, shortest distance between an isolated atom and
@@ -500,7 +502,9 @@ REQUIRED = ("structure", "pseudo_dir", "pseudos", "dual", "spin", "mode", "conve
 # with no box to converge; a periodic box would add nothing for MACE (images
 # beyond r_cut = 6 A are not seen) and would be wrong with D3, whose cutoff
 # (~50 A) reaches the images.
-REQUIRED_MLIP = ("structure", "mode", "outdir", "mlip")
+# outdir neither: it is the folder of pw.x's temporary files (Replay.outdir),
+# the engine mlip writes nothing there; read if given (the same file for both engines).
+REQUIRED_MLIP = ("structure", "mode", "mlip")
 
 
 def _model(value, base, check):
@@ -665,7 +669,7 @@ def load_config(path, check_pseudos=True):
         qe=qe,
         cluster=cluster,
         run_dir=_folder(data.get("run_dir", "."), base),
-        outdir=_folder(data["outdir"], base),
+        outdir=_folder(data["outdir"], base) if "outdir" in data else None,
         atom_moment=moment,
         atom_distance=distance,
         atom_electrons=atom_electrons,

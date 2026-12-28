@@ -28,7 +28,7 @@ MLIP_RUN = {
     "eos": {"n_points": 7, "volume_range": 0.04},
     "thresholds": {"relax": {"etot_conv_thr": 1.0e-6, "forc_conv_thr": 1.0e-4},
                    "vc_relax": {"press_conv_thr": 0.1}},
-    "run_dir": "runs", "outdir": "scratch",
+    "run_dir": "runs",                     # no outdir: the engine mlip does not need it
 }
 
 

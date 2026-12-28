@@ -1,0 +1,33 @@
+# Example: bulk gold, fcc, computed by a machine-learning potential (engine mlip):
+# a MACE foundation model, with the same sequence as a pw.x run (no sweeps: nothing
+# to converge). Every entry is explained in input_template.yaml; README section 6.
+#   XBulk run examples/Au_fcc_mlip.yaml     -> run folder examples/Au_mlip/
+# The model file must be downloaded first, on a login node (the compute nodes have
+# no internet): see README section 6.
+engine: mlip
+prefix: Au_mlip                          # a new prefix: not the pw.x run's names
+structure:
+  bravais: fcc
+  a: 4.08                                # Angstrom: experimental value; the vc-relax moves it
+  positions_crystal:
+    - [Au, 0.0, 0.0, 0.0]
+mode: vc-relax                           # vc-relax 'all', E(V) of vc-relax 'shape', at V0 'shape'
+eos: {n_points: 9, volume_range: 0.05}
+thresholds:                              # the optimizer's criteria, as pw.x's
+  relax: {etot_conv_thr: 1.0e-5, forc_conv_thr: 1.0e-4}   # Ry, Ry/bohr (= 2.6e-3 eV/A)
+  vc_relax: {press_conv_thr: 0.1}        # kbar, every stress component
+mlip:
+  model: $HOME/models/mace-mpa-0-medium.model   # MACE-MPA-0, medium (PBE / PBE+U of VASP)
+  dtype: float64
+  device: auto                           # the GPU of the job
+  dispersion: false                      # as the pw.x runs without van der Waals
+  cluster: |
+    #!/bin/bash
+    #SBATCH --account=MY_ACCOUNT
+    #SBATCH --partition=boost_usr_prod
+    #SBATCH --time=00:30:00
+    #SBATCH --nodes=1
+    #SBATCH --ntasks-per-node=1
+    #SBATCH --cpus-per-task=8
+    #SBATCH --gres=gpu:1
+    export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK

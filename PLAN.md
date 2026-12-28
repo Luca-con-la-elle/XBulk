@@ -309,6 +309,63 @@ cubic crystals with atoms fixed by symmetry the two are equal.
 - The moments per atom are read and compared with the start (2026-12-21, section 6). LATER: Hubbard U
   (section 6, on hold).
 
+### Engine mlip: a machine-learning potential (user, 2026-12-22)
+
+`engine: qe | mlip` (`config.ENGINES`, default qe). With mlip the same sequence is computed
+by a machine-learning interatomic potential (a MACE foundation model through ASE): only who
+computes energy, forces and stress changes. The user's rules:
+- **the same workflow and physics**: the steps, the fit, the criteria of the relaxes, the
+  results file; the engine is the only switch, one word in the same input file;
+- **the model is used as it is**: its training limits (softening of the PES, holes, a wrong
+  minimum) are not corrected, they are the result;
+- **no magnetism** (`config.load_config`: spin "none", no starting magnetization, angles or
+  atom moments, whatever the YAML says; tags stay in the labels);
+- **no new command**: the user always types `XBulk run`.
+
+How (`mlip.py`):
+- the single point of contact is `workflow.Replay.group`: `_submit` writes `<name>.json`
+  (`mlip.write_input`: geometry, labels, kind, criteria, model; self-contained, as a .pwi) and
+  the output `<name>.mlo` (JSON) is read by `mlip.read_output` into the same
+  `parser.PwOutput` as a pw.x output (`engine` "mlip"; `PwOutput.problems` reports only what
+  an mlip calculation can lack, `PwOutput.mlip_problems`: no tstress, JOB DONE, scf). Above
+  that point nothing knows the engine;
+- names `<prefix>_mlip_<cell>[_relax|...]`, `<prefix>_atom_<El>_mlip` (`mlip.calculation_name`,
+  the cell from `qe_input.cell_label`); a new model needs a new prefix;
+- **one job of one task per group** (`slurm.submit(one_task=True)`, `--array=0-0`): the model
+  is loaded once and computes the whole group (`mlip.compute`, each calculation in its own try,
+  each .mlo written at once and atomically); squeue, `task_state`, `task_report` and the log
+  (`SUBMIT <job>_0` for every name) work as for pw.x;
+- **the job script** `mlip.cluster` has only the header and the setup; XBulk adds the last
+  line, `<mlip.launcher> <sys.executable> -m XBulk.mlip` (`slurm.mlip_command`): the python of
+  the installation, where mace is; `launcher` (optional, free text, e.g. `srun`, `time srun`)
+  goes in front of it. `mlip.main` reads XBULK_NAMES in the phase folder and removes the
+  thread variables XBulk set for itself (`XBulk/__init__.py`), so that torch is not limited to
+  one thread on a CPU;
+- **steps**: 1-2 and the rechecks after step 3 skipped (nothing to converge: the values are
+  None); at V₀ one scf (`5_check_p<n>`, `Replay.reconverge`): E_bulk; the passes end after one;
+- **criteria of the relaxes = pw.x's** (`mlip.criteria`, `mlip.converged`; ASE's fmax alone
+  would leave ~2 kbar with the default thresholds and `repeat_vc_relax` would fail): every
+  force component ≤ forc_conv_thr (× 25.711 eV/Å per Ry/bohr), energy change of the last step
+  ≤ etot_conv_thr, every stress component ≤ press_conv_thr (vc-relax `shape`: the deviatoric
+  part); at most `qe.control.nstep` steps; BFGS (as pw.x) or FIRE. The loop is written step by
+  step (`opt.step()`). FixSymmetry keeps the space group (spglib), as pw.x; FrechetCellFilter for
+  the cell (`constant_volume` for `shape`). Pressure with pw.x's sign: P = −tr(σ_ASE)/3;
+- **isolated atom** (user): ONE atom without a cell (pbc False, `Replay.mlip_atoms`): with no
+  neighbour within the cutoff of the model (MACE: 6 Å, no edges in the graph) its energy is
+  exactly the model's reference E0(Z), with no box to converge; a periodic box would add
+  nothing for MACE and be wrong with D3 (cutoff ~50 Å). E_coh is computed with it, as the
+  model gives it (a note in the results file); `isolated_atoms` not required;
+- **not required**: everything of pw.x, `outdir` included (pw.x's temporary files); the
+  `thresholds` and `qe.control.nstep` are read (the optimizer);
+- the results file `output.mlip_text` (model, sha256 of the file, devices and versions from
+  the outputs, `output.model_record`; no pseudopotentials, cutoff, k-points, magnetization);
+  the log writes `mlip:<model file>` in the field of the pseudopotentials (`log.potentials`);
+- `mlip.device` auto (GPU if the job has one) is separate from `mlip.backend` (ase now;
+  torchsim, written 2026-12-27: below).
+- The model "emt" (ASE's EMT) exists only to test the chain (the tests, a first try on a
+  cluster): `tests/test_mlip.py`, `tests/test_mlip_run.py` (whole runs with the fake cluster
+  running the real `mlip.compute`).
+
 ## 3. Conventions
 
 - Internal units Å and eV; ecutwfc, ecutrho, degauss in Ry; pressure kbar; B₀ GPa.
@@ -322,7 +379,8 @@ cubic crystals with atoms fixed by symmetry the two are equal.
   vectors; every N_j R_ij / N_i must be an integer; a valid grid is suggested.
 - Calculation names: `<prefix>_ecut_<ecut>_<cell>_k_<grid>[_relax|_vc-relax|_vc-relax-shape]`
   (`qe_input.calculation_name`): pw.x prefix, folder, file names. Positions, spin and `qe` are not in
-  the name: a new input needs a new prefix.
+  the name: a new input needs a new prefix. Engine mlip: `<prefix>_mlip_<cell>[...]`
+  (`mlip.calculation_name`).
 
 ## 4. Modules
 
@@ -332,6 +390,7 @@ cubic crystals with atoms fixed by symmetry the two are equal.
 | `lattice.py`, `structure.py`, `kpoints.py` | cell from the lattice name, atoms (ASE), relaxed structures, k-grid symmetry |
 | `qe_input.py` | the pw.x input (ASE `write_espresso_in`), `calculation_name` |
 | `parser.py` | pw.x output → energy, pressure, cell, positions, problems |
+| `mlip.py` | engine mlip: names, inputs (.json), the calculations with ASE (`compute`, the job's `main`), outputs (.mlo) → `PwOutput` |
 | `convergence.py`, `eos.py` | the convergence rule; Birch–Murnaghan fit, shape at V₀ |
 | `slurm.py` | job.sh, sbatch of arrays, squeue, scancel |
 | `log.py` | the global log, also the list of active runs |
@@ -379,6 +438,45 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
 - To decide after studying it: where U comes from (the user, literature, or linear response with
   hp.x); the same U in bulk and slab (XSurf); U or not in the isolated atom of the cohesive
   energy; metastable occupations (different states along the E(V)); noncollinear on 7.4.1 (to test).
+
+### Additions of 2026-12-22
+
+- **Engine mlip** (user; section 2, "Engine mlip"): `config` (engine, `mlip` section,
+  `launcher`, requirements per engine), `mlip.py`, `slurm` (one task, the job line),
+  `workflow`, `output.mlip_text`, `log.potentials`, template, short, example
+  `examples/Au_fcc_mlip.yaml`, README section 6, `install.sh --mlip` (extra `mlip` of
+  pyproject.toml). Next: the same in XSurf; a first run on leonardo (EMT, then MACE-MPA-0);
+  the backend torchsim.
+- **Cost in h:mm:ss** (user; `output.duration`, XBulk and XSurf): hours with 2 decimals showed
+  0.00 for short calculations.
+
+### Additions of 2026-12-27
+
+- **Engine mlip ported to XSurf** (its PLAN.md, section 4b): the same `mlip` section, so the
+  bulk of a surface computed with a model is this run with the same model.
+- **Backend torchsim** (user; stage 7 of the plan of 2026-12-22): `mlip.compute_torchsim`, the
+  same code in XBulk and XSurf. A backend is the code that drives the model (who loads it, how the
+  structures are passed, which optimizer moves them), not the model nor the physics. torchsim
+  (torch-sim 0.8): the calculations of a group grouped by kind and periodicity, each kind in ONE
+  batch (`ts.static`; relaxes with torch-sim's BFGS / FIRE, `FixSymmetry` (moyopy, symprec 0.01,
+  positions not refined, as ASE's), the Frechet cell filter, `cell_strain` full or
+  `constant_volume` for 'shape'); after every step each structure is judged with pw.x's criteria
+  (`mlip._judge`, shared with the backend ase) and taken at the step where it converges, while
+  the batch goes on for the others; outputs by `mlip._result` (shared). Refused, with an error in
+  the outputs: the model emt (an ASE calculator). Dispersion (user, 2026-12-27): torch-sim's
+  D3(BJ) (`SumModel` of MACE and D3) fed with the tables and PBE damping parameters of torch-dftd
+  and mace_mp's cutoff 40 bohr (`mlip.d3_torchsim`): the same D3 as the backend ase (0.3 μeV/atom,
+  forces 4e-7 eV/Å, same stress; mlip_MoS2_2H: identical a, c, B0, E_coh with both backends). Checked on the PC
+  (CPU, MACE-MPA-0, the real model): Au hcp `vc-relax+relax` gives the same a, c, V0, B0, E_coh as
+  ase to 1e-9; Au(111) in XSurf the same sigma(N), N*, V*; Lennard-Jones tests of both backends in
+  tests/test_mlip.py (skipped without torch-sim). Cost: "started" / "ended" of a calculation are
+  those of its batch. Needs python >= 3.11 (torch-sim).
+- **Extra `mlip`** of pyproject.toml: `torch<2.16` (mace-torch 0.3.17 pins e3nn 0.4.4, which fails
+  at import with torch 2.16; tested 2026-12-22) and `torch-dftd` (the D3 of `mlip.dispersion`:
+  mace_mp imports it only then; it brings pymatgen, which XBulk never uses).
+- Limit tests extended: `TESI/prove_XBulk/limits` (MoS2 2H / 3R, Rh, W, Ru, MgO, NiO AFM-II by
+  vectors, a lost AFM order, AFM with angles, extensions, and `mlip_*` twins of the engine mlip),
+  `make_new_inputs.py`, `check_inputs.py` (every input to DONE on the fake cluster).
 
 ### Additions of 2026-12-21
 

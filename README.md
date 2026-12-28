@@ -16,6 +16,10 @@ it needs is there (and that the k-point grids respect the symmetry of the lattic
 value — a dual too small for your pseudopotentials, a broken job script, a smearing pw.x
 does not know — is yours to fix: pw.x or SLURM will tell you, and the log will show it.
 
+With **`engine: mlip`** the same sequence is computed by a machine-learning interatomic
+potential (a MACE foundation model) instead of pw.x: seconds per calculation, no cutoff or
+k-points to converge, the model used as it is. See [section 6](#6-engine-mlip-a-machine-learning-potential).
+
 The design and the physics behind each choice are in [PLAN.md](PLAN.md).
 
 ---
@@ -31,6 +35,7 @@ XBulk --help                     # in a new shell, without loading anything
 
 `install.sh` creates a virtual environment in `XBulk/.venv`, installs XBulk in it and links
 the command `XBulk` into `~/.local/bin` (add that folder to `PATH` if the script asks).
+For the engine mlip, `./install.sh --mlip` also installs mace and torch (section 6).
 After a `git pull` nothing needs to be reinstalled, and the daemon restarts by itself with
 the new code (section 4). Only a daemon started before this feature (2026-12-15) must be
 stopped and started by hand once (`XBulk daemon stop`, `XBulk daemon start`).
@@ -47,6 +52,7 @@ Every entry of [input_template.yaml](input_template.yaml) is explained in the fi
 
 | entry | what |
 |---|---|
+| `engine` | `qe` (default: pw.x, everything below) or `mlip` (section 6) |
 | `structure` | `bravais` + its parameters, or `cell_vectors`; atoms in crystal or Cartesian coordinates. It is also the **centre of the E(V)** (unless a vc-relax comes first): choose it close to the equilibrium |
 | `pseudo_dir`, `pseudos` | folder and one UPF file per element |
 | `outdir` | where pw.x writes its big temporary files, e.g. `$SCRATCH/xbulk`: one folder per calculation, never removed by XBulk |
@@ -60,8 +66,9 @@ Every entry of [input_template.yaml](input_template.yaml) is explained in the fi
 | `max_restarts` | restarts of a calculation stopped by `max_seconds` (default 10), see section 3 |
 | `cluster` | your job script, see section 3 |
 
-Filled examples: [examples/Au_fcc.yaml](examples/Au_fcc.yaml) (mode scf) and
-[examples/Au_hex.yaml](examples/Au_hex.yaml) (mode vc-relax).
+Filled examples: [examples/Au_fcc.yaml](examples/Au_fcc.yaml) (mode scf),
+[examples/Au_hex.yaml](examples/Au_hex.yaml) (mode vc-relax) and
+[examples/Au_fcc_mlip.yaml](examples/Au_fcc_mlip.yaml) (engine mlip).
 
 ### The modes
 
@@ -350,3 +357,107 @@ put `outdir` on a filesystem that cleans itself (`$SCRATCH`), or remove them you
 
 The name of a calculation says what it is: `Au_ecut_70_a_4.0800_k_8_8_8_vc-relax`
 (prefix, cutoff, cell, grid, kind; nothing for scf). Use a new `prefix` for a new run.
+
+## 6. Engine mlip: a machine-learning potential
+
+With `engine: mlip` XBulk runs the same sequence, but every energy, force and stress comes
+from a **machine-learning interatomic potential** (a MACE foundation model, through ASE)
+instead of pw.x. A calculation takes seconds instead of hours. You still type only
+`XBulk run file.yaml`; the daemon, the log, `status`, `plot` and the results file work as
+with pw.x.
+
+**The physics is the model's.** A foundation model is trained on DFT data (MACE-MPA-0: PBE /
+PBE+U of VASP, from the Materials Project and Alexandria): its lattice parameters, B₀ and
+energies are those of its training, not of your pseudopotentials. XBulk uses the model **as it
+is**: it does not correct it (a B₀ too soft, a wrong minimum: that is the result). Compare
+with a pw.x run before trusting it for a material.
+
+### Install and model
+
+```bash
+./install.sh --mlip              # also mace-torch (with torch and CUDA: several GB; torch < 2.16,
+                                 # mace-torch 0.3.17 fails with 2.16), torch-dftd (the D3 of
+                                 # mlip.dispersion) and spglib
+mkdir -p ~/models && cd ~/models # then download the model file ON A LOGIN NODE:
+                                 # the compute nodes have no internet
+wget https://github.com/ACEsuit/mace-foundations/releases/download/mace_mpa_0/mace-mpa-0-medium.model
+```
+
+The model files are in the releases of
+[github.com/ACEsuit/mace-foundations](https://github.com/ACEsuit/mace-foundations), e.g.
+`mace-mpa-0-medium.model`: download it into `~/models` and give its path in `mlip.model`.
+XSurf has the same engine (its README, section 6): the bulk of a surface computed with a
+model must be the XBulk run of the same model.
+
+### The input
+
+```yaml
+engine: mlip
+prefix: Au_mlip                  # a new prefix (a new engine or model: new names)
+structure: {...}                 # as for pw.x
+mode: vc-relax                   # any of the four modes
+mlip:
+  model: $HOME/models/mace-mpa-0-medium.model
+  cluster: |                     # the job script WITHOUT the command (below)
+    #!/bin/bash
+    #SBATCH --account=MY_ACCOUNT
+    #SBATCH --partition=boost_usr_prod
+    #SBATCH --time=00:30:00
+    #SBATCH --nodes=1
+    #SBATCH --ntasks-per-node=1
+    #SBATCH --cpus-per-task=8
+    #SBATCH --gres=gpu:1
+    export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK
+```
+
+- **Needed**: `structure`, `mode`, `mlip` (with `model` and `cluster`). Also read: `prefix`,
+  `eos`, `run_dir`, `thresholds.relax` and `vc_relax` (the criteria of the relaxes, below),
+  `qe.control.nstep` (their most steps), `convergence.energy_meV_atom` and `volume_percent`
+  (only to judge the fit).
+- **Ignored**: the entries of pw.x (`pseudo_dir`, `pseudos`, `dual`, `spin`, magnetization,
+  the sweeps, `isolated_atoms`, `outdir`, `max_restarts`, `cluster`, the rest of `qe`). They may
+  stay in the file: the same input works with both engines, changing `engine`.
+- The other entries of `mlip` (template): `dtype` (`float64`, default), `backend` (`ase`,
+  default; `torchsim`: every calculation of a group in one batch on the GPU, the same results,
+  `dispersion` included, not with `emt`, python >= 3.11), `device` (`auto`: the GPU if the job has one),
+  `dispersion` (`false`; `true` adds D3(BJ): a choice of the physics, as vdW with pw.x),
+  `optimizer` (`bfgs`, as pw.x, or `fire`), `launcher` (text in front of the command, e.g.
+  `srun` or `time srun`).
+
+### The job script (`mlip.cluster`)
+
+Only the `#SBATCH` lines and what must be set before (`module load`, `export`): **XBulk adds
+the command** as the last line, `<launcher> <python of XBulk> -m XBulk.mlip` (the python of
+the installation, where mace is). Every group of calculations (the E(V) points, a relax) is
+**one job of one task**: the model is loaded once and computes all of them one after the
+other; its output (one line per calculation) is `<phase>/slurm-<job>_0.out`. Short jobs
+(30 min) are plenty. As for pw.x: no `--job-name`, `--chdir`, `--array`, `--output`, `--error`.
+
+### What changes in the run
+
+| | pw.x | engine mlip |
+|---|---|---|
+| 1-2 sweeps of cutoff and k-points | yes | none: nothing to converge |
+| 3 relax / vc-relax, recheck | yes | the relaxes; no recheck |
+| 4 E(V), Birch–Murnaghan fit | yes | the same |
+| 5 at V₀, recheck | the mode's calculations, 3 scf | the mode's calculations, 1 scf (E_bulk) |
+| 6 isolated atoms | a box, the free atom by pw.x | ONE atom without a cell |
+| files of a calculation | `<name>.pwi`, `<name>.pwo` | `<name>.json`, `<name>.mlo` |
+| names | `Au_ecut_70_a_4.0800_k_8_8_8_vc-relax` | `Au_mlip_a_4.0800_vc-relax` |
+
+- **Relaxes**: the same criteria as pw.x, from your `thresholds`: every force component
+  below `forc_conv_thr`, the energy change of the last step below `etot_conv_thr`, and for a
+  vc-relax every stress component below `press_conv_thr` (vc-relax `shape`: the part without
+  the pressure). The symmetry is kept during the relax, as pw.x does.
+- **Isolated atom**: one atom with no neighbour within the cutoff of the model has exactly the
+  model's reference energy E0 of its element (no box to converge). E_coh is computed with
+  it, as the model gives it: the results file says so.
+- **No magnetism**: the models do not know the spin; `spin`, starting magnetization and the
+  moments are not used (tags stay in the names of the atoms).
+- **Results file**: the model (path, sha256 of the file, devices, versions) and its settings,
+  the equilibrium, E_coh, the quality of the fit, the E(V) points, the criteria and the cost.
+  No pseudopotentials, cutoff, k-points or magnetization. The log shows `mlip:<model file>`
+  where pw.x runs show the pseudopotentials.
+- **Failures**: an element the model does not know, a relax that does not converge in
+  `qe.control.nstep` steps: FAILED with the reason, as for pw.x. No restarts (no calculation
+  is long).
