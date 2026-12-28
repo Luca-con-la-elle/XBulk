@@ -39,10 +39,16 @@ if ! "$PYTHON" -c 'import sys; sys.exit(sys.version_info < (3, 10))' 2>/dev/null
     exit 1
 fi
 [ -d .venv ] || "$PYTHON" -m venv .venv
+CONSTRAINT=()
 if [ "$EXTRAS" = "dev,mlip" ] && [ -n "$TORCH_INDEX" ]; then
     .venv/bin/pip install --quiet "torch<2.16" --index-url "$TORCH_INDEX"
+    # keep exactly that torch in the step below: without the constraint pip may replace it
+    # with the torch of PyPI (built for the newest CUDA), as happened on leonardo (2026-12-28)
+    TORCH_VERSION=$(.venv/bin/python -c 'import torch; print(torch.__version__)')
+    echo "torch==$TORCH_VERSION" > .venv/torch-constraint.txt
+    CONSTRAINT=(--constraint .venv/torch-constraint.txt)
 fi
-.venv/bin/pip install --quiet -e ".[$EXTRAS]"
+.venv/bin/pip install --quiet -e ".[$EXTRAS]" "${CONSTRAINT[@]}"
 
 mkdir -p "$HOME/.local/bin"
 ln -sf "$PWD/.venv/bin/XBulk" "$HOME/.local/bin/XBulk"
