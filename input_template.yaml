@@ -327,9 +327,9 @@ magnetization_angles:                    # e.g. {Fe1: [90, 0], Fe2: [90, 180]}
 #                  (the results file gives it). Large enough that the densities
 #                  of the images do not overlap: ~12 A (12 x 12.6 x 13.2 A,
 #                  1996 A^3). Not
-#                  converged by XBulk: to check, change it and "XBulk run" again
-#                  with the same prefix: only the atoms are computed again (the
-#                  box is in their names).
+#                  converged by XBulk: to check, change it, delete the folder
+#                  6_atoms of the run and "XBulk run" again with the same prefix:
+#                  only the atoms are computed again.
 #   electrons      OPTIONAL, {key: value} of pw.x's &ELECTRONS for the atoms only,
 #                  on top of qe.electrons and thresholds.scf below. Default:
 #                  conv_thr 1e-6 Ry (the atoms' only default). Why: with integer

@@ -1,7 +1,7 @@
 """The crystal as an ASE Atoms object (cell + atoms).
 
 Who uses this module:
-- qe_input.pw_input, qe_input.calculation_name and config.load_config call build_atoms
+- qe_input.pw_input and config.load_config call build_atoms
 - workflow.py calls relaxed_structure after every
   relax / vc-relax: its result is the structure of the later calculations,
   and isolated_atom for the atoms of the cohesive energy (orthorhombic box)
@@ -67,8 +67,8 @@ def relaxed_structure(structure, cell, positions):
 
     cell and positions come from parser.PwOutput (Angstrom; crystal coordinates).
     With a lattice name, the new cell is written again as parameters (a, c, ...)
-    by lattice.parameters_from_vectors, so the names of the later calculations
-    keep showing them (qe_input.calculation_name). With cell_vectors, the new
+    by lattice.parameters_from_vectors, so the later inputs and the
+    results file keep showing them. With cell_vectors, the new
     vectors are kept as they are. The positions are always in crystal coordinates.
 
     The result replaces config.structure for all later calculations
@@ -116,9 +116,7 @@ def isolated_atom(element, distance):
     box of 4100 A^3 for 12 A; now always 1.155 d^3 (1996 A^3 for 12 A).
 
     The atom sits at the origin: the box is periodic, so any place is the
-    same. pw.x runs it with nosym = .true. (workflow.Replay.calc_config). The
-    lattice name "ortho" puts a, b, c in the calculation name
-    (qe_input.calculation_name), e.g. ..._a_12.0000_b_12.6000_c_13.2000_k_1_1_1.
+    same. pw.x runs it with nosym = .true. (workflow.Replay.calc_config).
     """
     if not distance > 0:
         raise ValueError(f"distance must be > 0, got {distance}")

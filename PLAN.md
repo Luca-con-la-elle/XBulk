@@ -205,7 +205,7 @@ E_coh = (E_bulk − Σᵢ nᵢ E_atom,i)/N, eV/atom, negative for a bound crysta
   grid without symmetry would be 2744 k-points for 14×14×14; Γ is also the bulk's k density
   n/s in a box s times larger. Same pseudopotential, dual, `qe`, thresholds (conv_thr 1e-8),
   mixing (local-TF kept, user's decision: it is meant for inhomogeneous systems).
-  Names `<prefix>_atom_<El>_ecut_<e>_<scaled cell>_k_1_1_1`.
+  Names `<El>_ecut_<e>`.
 - Spin (`workflow.Replay.calc_config`): always polarized, nspin = 2 (spin none / collinear) or
   noncollinear + spin-orbit as the crystal. `isolated_atoms.tot_magnetization` REQUIRED per
   element (user's decision, 2026-12-15, after `prove_XBulk/Au_fcc_vdw_v2/v3`): the moment of the
@@ -258,7 +258,7 @@ E_coh = (E_bulk − Σᵢ nᵢ E_atom,i)/N, eV/atom, negative for a bound crysta
   −7.898, graphite no vdW ≈ −7.702 → −7.765 eV/atom.
 - Errors, free from the recheck: cutoff = E_coh with crystal and atoms at Emax − E_coh; k = (E_bulk(E*, Kmax)
   − E_bulk(E*, K*))/N (the atom has no k error).
-- Not converged: the box (the user changes `image_distance`; same prefix → only the atoms run again).
+- Not converged: the box (the user changes `image_distance` and removes `6_atoms`; same prefix → only the atoms run again).
   No smearing for the atoms (integer occupations, above); the crystal's smearing is its own.
 
 ### Fit (`eos.py`)
@@ -329,8 +329,8 @@ How (`mlip.py`):
   `parser.PwOutput` as a pw.x output (`engine` "mlip"; `PwOutput.problems` reports only what
   an mlip calculation can lack, `PwOutput.mlip_problems`: no tstress, JOB DONE, scf). Above
   that point nothing knows the engine;
-- names `<prefix>_mlip_<cell>[_relax|...]`, `<prefix>_atom_<El>_mlip` (`mlip.calculation_name`,
-  the cell from `qe_input.cell_label`); a new model needs a new prefix;
+- names as with pw.x, `scf` at V0 and `<El>` for the atoms (`workflow.Calc`); a new model needs a
+  new prefix;
 - **one job of one task per group** (`slurm.submit(one_task=True)`, `--array=0-0`): the model
   is loaded once and computes the whole group (`mlip.compute`, each calculation in its own try,
   each .mlo written at once and atomically); squeue, `task_state`, `task_report` and the log
@@ -377,10 +377,18 @@ How (`mlip.py`):
 - K-points: `[n1, n2, n3]` along the primitive reciprocal vectors, no shift; step added to all three.
   Symmetry check (`kpoints.py`): lattice symmetries R from the metric of the reduced reciprocal
   vectors; every N_j R_ij / N_i must be an integer; a valid grid is suggested.
-- Calculation names: `<prefix>_ecut_<ecut>_<cell>_k_<grid>[_relax|_vc-relax|_vc-relax-shape]`
-  (`qe_input.calculation_name`): pw.x prefix, folder, file names. Positions, spin and `qe` are not in
-  the name: a new input needs a new prefix. Engine mlip: `<prefix>_mlip_<cell>[...]`
-  (`mlip.calculation_name`).
+- Calculation names (`workflow.Calc.name`; user, 2026-12-29): pw.x prefix, folder, file names. Only
+  what tells a calculation from the others of its phase folder: `ecut_<e>_k_<grid>` (sweeps,
+  rechecks), `vc-relax-all_<n>`, `relax`, `V_<volume>` (E(V)), `vc-relax-shape`, `<El>_ecut_<e>`. Why:
+  pw.x cuts its paths at 256 characters (lim_P2I4: 276, crash). A changed input needs a new
+  prefix: the user's care, nothing is checked (user's decision).
+- **Failures** (user, 2026-12-29): XBulk never changes a parameter by itself; it writes
+  `<prefix>_failed.txt` (`output.failed_text`): cause, diagnosis (`diagnosis.py`: mean, sigma and drift
+  of the last quarter of the scf iterations or bfgs steps; the noise of the pressure between the last
+  bfgs step and the final scf), everything completed, the crystal's results if only an isolated atom
+  failed. `Replay.group` waits for the rest of the group before stopping. A vc-relax that cannot go
+  below `press_conv_thr` stops the run. Spin / relativity of the UPF: always noted
+  (`output.relativity_lines`), never enforced.
 
 ## 4. Modules
 
@@ -388,14 +396,15 @@ How (`mlip.py`):
 |---|---|
 | `config.py` | YAML → `Config` (only what is needed is checked); `MODES`, `THRESHOLDS`, `walltime_seconds` |
 | `lattice.py`, `structure.py`, `kpoints.py` | cell from the lattice name, atoms (ASE), relaxed structures, k-grid symmetry |
-| `qe_input.py` | the pw.x input (ASE `write_espresso_in`), `calculation_name` |
+| `qe_input.py` | the pw.x input (ASE `write_espresso_in`), `point_name` |
 | `parser.py` | pw.x output → energy, pressure, cell, positions, problems |
-| `mlip.py` | engine mlip: names, inputs (.json), the calculations with ASE (`compute`, the job's `main`), outputs (.mlo) → `PwOutput` |
+| `mlip.py` | engine mlip: inputs (.json), the calculations with ASE (`compute`, the job's `main`), outputs (.mlo) → `PwOutput` |
 | `convergence.py`, `eos.py` | the convergence rule; Birch–Murnaghan fit, shape at V₀ |
 | `slurm.py` | job.sh, sbatch of arrays, squeue, scancel |
 | `log.py` | the global log, also the list of active runs |
 | `workflow.py` | the replay: `Replay.group / sweep / recheck / walk`, `advance` |
-| `output.py` | the results file (with the cohesive energy and the cost), the note on the UPF files |
+| `diagnosis.py` | why a calculation failed: statistics of its last iterations |
+| `output.py` | the results file, `<prefix>_failed.txt` (with the cohesive energy and the cost), the note on the UPF files |
 | `plots.py` | the plots of every complete sweep and fit (`<run folder>/plots/`) |
 | `daemon.py` | the background process: a beat every 120 s on every active run |
 | `cli.py` | `XBulk run / stop / status / plot / daemon` |

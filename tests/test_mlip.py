@@ -71,16 +71,6 @@ def results(tmp_path, names, kinds, **kwargs):
 
 # ------------------------------------------------------------------ names, inputs
 
-def test_calculation_names(config):
-    c = config()
-    assert mlip.calculation_name(c, "scf") == "Au_mlip_a_4.2000"
-    assert mlip.calculation_name(c, "vc-relax-shape", volume_factor=1.1) == \
-        f"Au_mlip_a_{4.2 * 1.1 ** (1 / 3):.4f}_vc-relax-shape"
-    assert mlip.calculation_name(c, "scf", atom="Au") == "Au_atom_Au_mlip"
-    with pytest.raises(ValueError):
-        mlip.calculation_name(c, "md")
-
-
 def test_criteria_are_pw_x_thresholds_in_ase_units(config):
     """forc_conv_thr (Ry/bohr) -> eV/A, etot_conv_thr (Ry) -> eV, press_conv_thr
     stays in kbar; nstep from qe.control (default 200)."""

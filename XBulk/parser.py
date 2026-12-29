@@ -49,6 +49,10 @@ NUMBER = r"[-+]?\d+(?:\.\d*)?(?:[eEdD][-+]?\d+)?"
 ENERGY = re.compile(rf"^!+\s*total energy\s*=\s*({NUMBER})\s*Ry", re.M)
 # "total   stress  (Ry/bohr**3)   (kbar)     P=       19.49"
 PRESSURE = re.compile(rf"P=\s*({NUMBER})")
+# The energy of one scf iteration (no "!" in front), and the plane waves of the
+# density: a vc-relax prints them for the starting cell and again for its final scf
+ITERATION_ENERGY = re.compile(rf"^\s+total energy\s*=\s*({NUMBER})\s*Ry", re.M)
+G_VECTORS = re.compile(r"Dense\s+grid:\s*(\d+)\s+G-vectors")
 # "unit-cell volume = 115.3364 (a.u.)^3" at the start, and in a vc-relax
 # "new unit-cell volume = 115.33640 a.u.^3 ( 17.09107 Ang^3 )" at each step
 VOLUME = re.compile(rf"unit-cell volume\s*=\s*({NUMBER})\s*\(?a\.u\.\)?\^3")
@@ -157,6 +161,11 @@ class PwOutput:
                                    # output.magnetization_lines (the rule of PLAN.md)
     scf_detail: str | None = None  # why the failed scf failed (scf_diagnosis), or None
     relax_detail: str | None = None  # why the bfgs did not converge (relax_diagnosis), or None
+    pressures: tuple = ()          # every pressure, in order (kbar): one per bfgs step, and the
+                                   # final scf of a vc-relax (diagnosis.py)
+    failed_scf_energies: tuple = ()  # eV, one per iteration of the scf that did not converge
+                                   # (diagnosis.scf_lines); () if every scf converged
+    g_vectors: tuple = ()          # G-vectors of the density, every time pw.x builds them
     started: datetime | None = None  # pw.x's start stamp (output.cost_lines)
     ended: datetime | None = None  # pw.x's end stamp; None if it was killed
     engine: str = "pw.x"           # who computed it: "pw.x", or "mlip" when made by
@@ -331,6 +340,16 @@ def _site_moments(text, n_atoms):
     return tuple(m for _, m in found)
 
 
+def _failed_scf(text):
+    """(start, end, match of NOT_CONVERGED) of the last scf that did not converge,
+    in the text; None if every scf converged. Used by scf_diagnosis, parse_text."""
+    failures = list(NOT_CONVERGED.finditer(text))
+    if not failures:
+        return None
+    end = failures[-1].start()
+    return max(text.rfind(SCF_START, 0, end), 0), end, failures[-1]
+
+
 def scf_diagnosis(text):
     """Why the last scf that did not converge failed, in one line, or None if
     every scf converged (2026-12-16: "an scf did not converge" alone did not
@@ -343,12 +362,10 @@ def scf_diagnosis(text):
       was stagnating (the second half of the iterations no 10x better than the
       first: a floor) or still improving (more iterations, a better mixing).
     Used by parse_text (PwOutput.scf_detail, in PwOutput.problems)."""
-    failures = list(NOT_CONVERGED.finditer(text))
-    if not failures:
+    failed = _failed_scf(text)
+    if failed is None:
         return None
-    failure = failures[-1]
-    end = failure.start()
-    begin = max(text.rfind(SCF_START, 0, end), 0)
+    begin, end, failure = failed
     accuracies = [float(a.replace("D", "E")) for a in ACCURACY.findall(text, begin, end)]
     start = _last(START_THRESHOLD, text[:end])
     lowered = _last(NEW_THRESHOLD, text[:end])
@@ -422,6 +439,7 @@ def parse_text(text, calculation="scf"):
     error = ERROR.search(text)
     volume = _last(VOLUME, text)
     moments = MAGNETIZATION.findall(text)
+    failed = _failed_scf(text)
     magnetization = float(np.linalg.norm([float(x) for x in moments[-1].split()])) \
         if moments else None
     return PwOutput(
@@ -447,6 +465,11 @@ def parse_text(text, calculation="scf"):
         scf_detail=scf_diagnosis(text),
         relax_detail=None if calculation == "scf" or BFGS_CONVERGED in text
         else relax_diagnosis(text),
+        pressures=tuple(float(p.replace("D", "E")) for p in PRESSURE.findall(text)),
+        failed_scf_energies=() if failed is None else tuple(
+            float(e.replace("D", "E")) * Ry
+            for e in ITERATION_ENERGY.findall(text, failed[0], failed[1])),
+        g_vectors=tuple(int(g) for g in G_VECTORS.findall(text)),
         started=_stamp(*start.groups()) if (start := STARTED.search(text)) else None,
         ended=_stamp(end[2], end[1]) if (end := ENDED.search(text)) else None,
     )

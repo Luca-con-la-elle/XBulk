@@ -13,27 +13,23 @@ its mode (config.MODES, PLAN.md):
                     the one given, shape and atoms move; E(V) points and V0 of
                     the modes vc-relax and vc-relax+relax
 
-pw_input writes the text, calculation_name gives the name used as pw.x prefix
-and as name of the folder and of the .pwi / .pwo files (workflow.Replay.group).
+pw_input writes the text; the name of a calculation (workflow.Calc.name) is the
+pw.x prefix and the name of its folder and of its .pwi / .pwo files.
 No setting is checked: what the user writes in the "qe" section goes to pw.x
 as it is.
 """
 
-import hashlib
 import io
 import re
 
-import numpy as np
 from ase.io.espresso import write_espresso_in
 
-from .config import ANGLES, LATTICE_PARAMETERS, NAMELISTS, SPIN, by_tag, element_of
+from .config import NAMELISTS, SPIN, by_tag, element_of
 from .kpoints import check_grid
-from .lattice import volume
 from .structure import build_atoms
 
 # XBulk's kinds of calculation -> (pw.x "calculation", cell_dofree or None).
-# The kind, not the pw.x name, is used in calculation_name: the two vc-relax
-# kinds must not get the same name. Checked by pw_input and parser.parse_text.
+# Checked by pw_input and parser.parse_text.
 PW_CALCULATION = {
     "scf": ("scf", None),
     "relax": ("relax", None),
@@ -192,49 +188,11 @@ def _set_magnetization(text, config):
     return text.replace("&SYSTEM\n", "&SYSTEM\n" + lines)
 
 
-def calculation_name(config, calculation, ecutwfc, kpoints, volume_factor=1.0):
-    """Name of one calculation, e.g. "Au_ecut_100_a_4.0800_k_16_16_16".
-
-    It is the pw.x prefix and the name of the calculation's folder and files
-    (workflow.Replay.group): a calculation whose name already has a good output
-    is not run again. So the name contains what changes from one calculation
-    to the next in a run:
-    - the cutoff (Ry, without useless decimals: 100, 62.5);
-    - the cell: with a lattice name, its parameters at this volume (lengths in
-      Angstrom with 4 decimals, angles in degrees with 3); with cell_vectors,
-      the volume and a short code (hash) of the vectors, because many cells
-      have the same volume;
-    - the k-point grid;
-    - the kind at the end ("_relax", "_vc-relax", "_vc-relax-shape"); nothing for scf.
-    Positions, spin and the "qe" settings are not in the name: they are the same for
-    every calculation with the same prefix (a new input needs a new prefix).
-    """
-    if calculation not in CALCULATIONS:
-        raise ValueError(f"calculation must be one of {CALCULATIONS}, got {calculation!r}")
-    cell = cell_label(config.structure, volume_factor)
-    grid = "_".join(str(n) for n in kpoints)
-    suffix = "" if calculation == "scf" else f"_{calculation}"
-    return f"{config.prefix}_ecut_{ecutwfc:g}_{cell}_k_{grid}{suffix}"
-
-
-def cell_label(structure, volume_factor=1.0):
-    """The part of a calculation name that tells the cell (calculation_name):
-    with a lattice name, its parameters at this volume (lengths in Angstrom with
-    4 decimals, angles in degrees with 3), e.g. "a_4.0800"; with cell_vectors,
-    the volume and a short code (hash) of the vectors, because many cells have
-    the same volume. Also used by mlip.calculation_name (engine mlip, 2026-12-22)."""
-    if structure.bravais is not None:
-        # lengths scale with the volume (s = factor^(1/3)), angles do not
-        s = volume_factor ** (1 / 3)
-        return "_".join(
-            f"{key}_{structure.parameters[key]:.3f}" if key in ANGLES
-            else f"{key}_{structure.parameters[key] * s:.4f}"
-            for key in LATTICE_PARAMETERS[structure.bravais])
-    vectors = build_atoms(structure, volume_factor).cell.array
-    # sha1 turns any text into a long hex code; 6 characters are enough to
-    # tell apart the few cells of one run. Rounding removes numerical noise.
-    code = hashlib.sha1(np.round(vectors, 5).tobytes()).hexdigest()[:6]
-    return f"V_{volume(vectors):.4f}_cell_{code}"
+def point_name(ecutwfc, kpoints):
+    """Name of an scf of a sweep or of a recheck: its cutoff (Ry, without useless
+    decimals) and its grid, e.g. "ecut_62.5_k_16_16_16". The names of the other
+    calculations are in workflow.Calc. Used by workflow.Replay.sweep, recheck."""
+    return f"ecut_{ecutwfc:g}_k_" + "_".join(str(n) for n in kpoints)
 
 
 # Namelists that ASE (3.29) writes even when empty, and that neither XBulk nor
@@ -253,7 +211,7 @@ def _drop_unused_namelists(text):
 
 
 def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0, outdir="./tmp",
-             restart=False):
+             restart=False, name=None):
     """Return the text of one pw.x input file.
 
     config:        from config.load_config
@@ -267,9 +225,11 @@ def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0, out
     restart:       restart_mode = 'restart': pw.x goes on from the files it left
                    in outdir when max_seconds stopped it (workflow.Replay._submit;
                    the input is otherwise the same as the first one)
-    The pw.x prefix is calculation_name(...) with the same arguments.
+    name:          the pw.x prefix: the calculation's name (workflow.Calc.name);
+                   None: the run's prefix (inputs written by hand or by tests)
     """
-    prefix = calculation_name(config, calculation, ecutwfc, kpoints, volume_factor)
+    if calculation not in CALCULATIONS:
+        raise ValueError(f"calculation must be one of {CALCULATIONS}, got {calculation!r}")
     atoms = build_atoms(config.structure, volume_factor)
     # Last check before writing: it also covers grids added after the start
     check_grid(atoms.cell.array, kpoints)
@@ -279,7 +239,8 @@ def pw_input(config, ecutwfc, kpoints, calculation="scf", volume_factor=1.0, out
     buffer = io.StringIO()
     write_espresso_in(
         buffer, atoms,
-        input_data=_settings(config, ecutwfc, calculation, prefix, outdir, restart),
+        input_data=_settings(config, ecutwfc, calculation, name or config.prefix, outdir,
+                             restart),
         pseudopotentials=config.pseudos,
         kpts=kpoints, koffset=(0, 0, 0),     # no shift: the grid contains Gamma
         crystal_coordinates=True)

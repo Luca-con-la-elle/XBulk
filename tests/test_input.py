@@ -10,7 +10,7 @@ import pytest
 from XBulk.config import (THRESHOLDS, Config, ConfigError, CutoffSweep, KpointSweep,
                           LATTICE_PARAMETERS, Structure)
 from XBulk.lattice import parameters_from_vectors, primitive_vectors, volume
-from XBulk.qe_input import calculation_name, pw_input
+from XBulk.qe_input import point_name, pw_input
 
 
 # A Config made by hand, without reading any file. Keywords make clear which
@@ -276,39 +276,15 @@ def test_unknown_calculation():
 
 # ------------------------------------------------------------ calculation names
 
-def test_names_with_lattice_parameters():
-    fcc = Structure("fcc", {"a": 4.08}, None, (("Au", (0, 0, 0)),))
-    config = make_config(None, {}, fcc, spin="none", prefix="Au")
-    assert calculation_name(config, "scf", 100, (16, 16, 16)) == "Au_ecut_100_a_4.0800_k_16_16_16"
-    assert calculation_name(config, "relax", 62.5, (8, 8, 8)) == "Au_ecut_62.5_a_4.0800_k_8_8_8_relax"
-    # the two vc-relax kinds must have different names
-    assert calculation_name(config, "vc-relax", 100, (8, 8, 8)).endswith("_vc-relax")
-    assert calculation_name(config, "vc-relax-shape", 100, (8, 8, 8)).endswith("_vc-relax-shape")
-    # 8 % more volume: a grows by 1.08^(1/3) = 1.02598...
-    assert "_a_4.1860_" in calculation_name(config, "scf", 100, (16, 16, 16), 1.08)
-    # angles are part of the name and do not scale
-    tric = Structure("tric", {"a": 3, "b": 4, "c": 5, "alpha": 80, "beta": 85, "gamma": 95},
-                     None, (("Au", (0, 0, 0)),))
-    assert "a_3.0000_b_4.0000_c_5.0000_alpha_80.000_beta_85.000_gamma_95.000" in \
-        calculation_name(make_config(None, {}, tric, spin="none"), "scf", 50, (4, 5, 6))
-
-
-def test_names_with_cell_vectors():
-    """Same volume, different shape: the names must differ (the hash part)."""
-    def name(vectors):
-        structure = Structure(None, {}, vectors, (("Au", (0, 0, 0)),))
-        return calculation_name(make_config(None, {}, structure, spin="none"), "scf",
-                                50, (4, 4, 4))
-    first = name(((2, 0, 0), (0, 2, 0), (0, 0, 2)))
-    second = name(((1, 0, 0), (0, 2, 0), (0, 0, 4)))
-    assert first.startswith("t_ecut_50_V_8.0000_cell_") and second.startswith("t_ecut_50_V_8.0000_cell_")
-    assert first != second
+def test_point_name():
+    assert point_name(100, (16, 16, 16)) == "ecut_100_k_16_16_16"
+    assert point_name(62.5, (8, 8, 5)) == "ecut_62.5_k_8_8_5"
 
 
 def test_prefix_in_input_is_the_name():
     config = make_config(HCP, {"Ni": 0.5})
-    text = pw_input(config, 50, (8, 8, 4), "relax")
-    assert f"prefix           = '{calculation_name(config, 'relax', 50, (8, 8, 4))}'" in text
+    text = pw_input(config, 50, (8, 8, 4), "relax", name="vc-relax-all_1")
+    assert "prefix           = 'vc-relax-all_1'" in text
 
 
 # ---------------------------------------------------- max_seconds from the time

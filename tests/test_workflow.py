@@ -58,9 +58,9 @@ def test_scf_run(make_config, cluster):
     # isolated atom: at the chosen cutoff and at the most converged one, in the
     # orthorhombic box 12 x 12.6 x 13.2 A (12 A between images, RUN_YAML;
     # structure.isolated_atom), whatever V0
-    box = "a_12.0000_b_12.6000_c_13.2000"
-    assert phases(config)["6_atoms"] == [f"Au_atom_Au_ecut_{e}_{box}_k_1_1_1"
-                                         for e in (110, 70)]
+    assert phases(config)["6_atoms"] == ["Au_ecut_110", "Au_ecut_70"]
+    assert "ecut_70_k_6_6_6" in phases(config)["1_ecut"]
+    assert all(n.startswith("V_") for n in phases(config)["4_eos_p1"])
     assert len(phases(config)["4_eos_p1"]) == 7
     # mode scf: nothing at V0 but the recheck (3 scf)
     assert len(phases(config)["5_check_p1"]) == 3
@@ -139,9 +139,9 @@ def test_lost_after_the_vc_relax(make_config, cluster):
     assert status == "done"
     assert result.ecut == 90 and result.relax_passes == 2 and result.eos_passes == 1
     folders = phases(config)
-    assert all(n.endswith("_vc-relax") for n in folders["3_relax_p1"] + folders["3_relax_p2"])
-    assert all(n.endswith("_vc-relax-shape") for n in folders["4_eos_p1"])
-    assert all(n.endswith("_vc-relax-shape") for n in folders["5_v0_p1"])
+    assert folders["3_relax_p1"][0] == folders["3_relax_p2"][0] == "vc-relax-all_1"
+    assert len(folders["4_eos_p1"]) == 7
+    assert folders["5_v0_p1"] == ["vc-relax-shape"]
     # the E(V) is centred on the cell of the vc-relax (16.0 per atom)
     assert np.mean(result.volumes) / result.n_atoms == pytest.approx(16.0, rel=1e-3)
     assert result.fit.v0 / result.n_atoms == pytest.approx(16.0, rel=1e-3)
@@ -163,10 +163,8 @@ def test_vc_relax_repeated_while_the_final_scf_is_above_press_conv_thr(make_conf
     status, result, _ = run_to_end(config, cluster, Model(v0=17.0, pulay=pulay_from_the_change))
     assert status == "done" and result.relax_passes == 1
     folders = phases(config)
-    first, second = folders["3_relax_p1"]          # sorted: a_4.0800 before a_4.0817
-    assert "_a_4.0800_" in first and "_a_4.0817_" in second
-    assert all(n.endswith("_vc-relax") for n in (first, second))
-    assert len(folders["5_v0_p1"]) == 1
+    assert folders["3_relax_p1"] == ["vc-relax-all_1", "vc-relax-all_2"]
+    assert folders["5_v0_p1"] == ["vc-relax-shape"]
     assert result.fit.v0 / result.n_atoms == pytest.approx(17.0, rel=1e-3)
 
 
@@ -189,18 +187,18 @@ def test_vc_relax_repetitions_stop_at_the_cap(make_config, cluster, monkeypatch)
 
 
 @pytest.mark.parametrize("mode, after, at_v0", [
-    ("relax+scf", ["_relax"], ["_relax"]),
-    ("vc-relax+relax", ["_relax", "_vc-relax"], ["_relax", "_vc-relax-shape"]),
+    ("relax+scf", ["relax"], ["relax"]),
+    ("vc-relax+relax", ["relax", "vc-relax-all_1"], ["relax", "vc-relax-shape"]),
 ])
 def test_modes(make_config, cluster, mode, after, at_v0):
     config = make_config(mode=mode)
     status, result, _ = run_to_end(config, cluster, Model(v0=17.0, offset=converging))
     assert status == "done" and result.relax_passes == 1
     folders = phases(config)
-    assert sorted("_" + n.rsplit("_", 1)[1] for n in folders["3_relax_p1"]) == after
-    assert sorted("_" + n.rsplit("_", 1)[1] for n in folders["5_v0_p1"]) == at_v0
-    point = "scf" if mode == "relax+scf" else "vc-relax-shape"
-    assert all(n.endswith(point) == (point != "scf") for n in folders["4_eos_p1"])
+    assert folders["3_relax_p1"] == after and folders["5_v0_p1"] == at_v0
+    kind = "'scf'" if mode == "relax+scf" else "'vc-relax'"
+    points = list((config.run_folder / "4_eos_p1").glob("V_*/*.pwi"))
+    assert len(points) == 7 and all(kind in p.read_text() for p in points)
 
 
 def test_hex_vc_relax_shape_at_v0(make_config, cluster):
@@ -241,7 +239,7 @@ def test_lost_task_says_what_slurm_said(make_config, cluster):
     config = make_config()
 
     def lost(folder):
-        if not folder.name.startswith("Au_ecut_60"):
+        if not folder.name.startswith("ecut_60"):
             return "ok"
         job_task = next(k for k, f in cluster.tasks.items() if f == folder)
         (folder.parent / f"slurm-{job_task}.out").write_text(
@@ -256,9 +254,9 @@ def test_lost_task_says_what_slurm_said(make_config, cluster):
 def test_failed_calculation_stops_the_run_and_restart_resubmits(make_config, cluster, kind,
                                                                 reason):
     config = make_config()
-    bad = lambda folder: kind if folder.name.startswith("Au_ecut_60") else "ok"  # noqa: E731
+    bad = lambda folder: kind if folder.name.startswith("ecut_60") else "ok"  # noqa: E731
     status, why, _ = run_to_end(config, cluster, Model(offset=converging), kind=bad)
-    assert status == "failed" and reason in why and "Au_ecut_60" in why
+    assert status == "failed" and reason in why and "ecut_60" in why
     failed = [e for e in Log().entries if e[3].startswith("FAILED")]
     assert len(failed) == 2                      # the calculation, then the run
     # "XBulk run" again (cli.cmd_run): RUN START, the failed one is submitted again
@@ -266,7 +264,7 @@ def test_failed_calculation_stops_the_run_and_restart_resubmits(make_config, clu
     before = len(cluster.submitted)
     status, result, _ = run_to_end(config, cluster, Model(offset=converging))
     assert status == "done"
-    assert any(n.startswith("Au_ecut_60") for n in cluster.submitted[before][1])
+    assert any(n.startswith("ecut_60") for n in cluster.submitted[before][1])
 
 
 def test_log_lines(make_config, cluster):
@@ -278,7 +276,7 @@ def test_log_lines(make_config, cluster):
     lines = log.path.read_text().splitlines()
     fields = lines[1].split(" | ")
     assert fields[1:5] == ["Au", "Au", "Au.upf", "1_ecut"]
-    assert fields[5].startswith("Au_ecut_50_") and fields[6] == "SUBMIT 1000_0"
+    assert fields[5].startswith("ecut_50_") and fields[6] == "SUBMIT 1000_0"
     assert Log().submitted_jobs("Au") == ["1000"]
     # RUNNING written once, when squeue says so
     cluster.queue = {k: "RUNNING" for k in cluster.queue}
@@ -304,7 +302,7 @@ def test_resubmissions_stop_at_max_submissions(make_config, cluster):
     if restarted (max_extra counts the extensions of a sweep since 2026-12-18)."""
     from XBulk.workflow import MAX_SUBMISSIONS
     config = make_config()
-    bad = lambda folder: "error" if folder.name.startswith("Au_ecut_60") else "ok"  # noqa: E731
+    bad = lambda folder: "error" if folder.name.startswith("ecut_60") else "ok"  # noqa: E731
     for attempt in range(MAX_SUBMISSIONS):       # the first run and 10 restarts
         status, why, _ = run_to_end(config, cluster, Model(), kind=bad)
         assert status == "failed" and "pw.x error" in why
@@ -326,8 +324,8 @@ def times_out(start, times, how="timeout"):
 
 
 @pytest.mark.parametrize("mode, start, phase", [
-    ("scf", "Au_ecut_60", "1_ecut"),                        # an scf of the cutoff sweep
-    ("vc-relax", "Au_ecut_70_a_4.0800_k_8_8_8_vc-relax", "3_relax_p1"),   # the vc-relax 'all'
+    ("scf", "ecut_60", "1_ecut"),                        # an scf of the cutoff sweep
+    ("vc-relax", "vc-relax-all_1", "3_relax_p1"),   # the vc-relax 'all'
 ])
 def test_restart_of_a_calculation_stopped_by_max_seconds(make_config, cluster, mode, start,
                                                          phase):
@@ -359,7 +357,7 @@ def test_restart_of_a_calculation_stopped_by_max_seconds(make_config, cluster, m
 def test_too_many_restarts(make_config, cluster):
     config = make_config(max_restarts=2)
     status, why, _ = run_to_end(config, cluster, Model(offset=converging),
-                                kind=times_out("Au_ecut_60", 10))
+                                kind=times_out("ecut_60", 10))
     assert status == "failed" and "stopped by max_seconds after 2 restarts (max_restarts)" in why
 
 
@@ -369,12 +367,12 @@ def test_new_start_goes_on_restarting(make_config, cluster):
     it is: its parts are kept and the count starts again."""
     config = make_config(max_restarts=1)
     model = Model(offset=converging)
-    status, _, _ = run_to_end(config, cluster, model, kind=times_out("Au_ecut_60", 2))
+    status, _, _ = run_to_end(config, cluster, model, kind=times_out("ecut_60", 2))
     assert status == "failed"
     Log().run_event(config, "RUN START again")
-    status, _, _ = run_to_end(config, cluster, model, kind=times_out("Au_ecut_60", 2))
+    status, _, _ = run_to_end(config, cluster, model, kind=times_out("ecut_60", 2))
     assert status == "done"
-    folder = next((config.run_folder / "1_ecut").glob("Au_ecut_60*"))
+    folder = next((config.run_folder / "1_ecut").glob("ecut_60*"))
     assert len(list(folder.glob("*.part*.pwo"))) == 2
 
 
@@ -386,9 +384,9 @@ def test_stagnating_scf_is_not_restarted(make_config, cluster):
     restarted: workflow.restartable cannot tell it from a slow one.)"""
     config = make_config()
     status, why, _ = run_to_end(config, cluster, Model(offset=converging),
-                                kind=times_out("Au_ecut_60", 10, "stagnating"))
+                                kind=times_out("ecut_60", 10, "stagnating"))
     assert status == "failed" and "an scf did not converge" in why
-    folder = next((config.run_folder / "1_ecut").glob("Au_ecut_60*"))
+    folder = next((config.run_folder / "1_ecut").glob("ecut_60*"))
     assert list(folder.glob("*.part*.pwo")) == []
 
 
@@ -401,13 +399,13 @@ def test_new_start_after_a_failure_is_from_scratch(make_config, cluster):
     calls = {"n": 0}
 
     def kind(folder):
-        if not folder.name.startswith("Au_ecut_60"):
+        if not folder.name.startswith("ecut_60"):
             return "ok"
         calls["n"] += 1
         return "timeout" if calls["n"] == 1 else "error"
     status, _, _ = run_to_end(config, cluster, model, kind=kind)
     assert status == "failed"
-    folder = next((config.run_folder / "1_ecut").glob("Au_ecut_60*"))
+    folder = next((config.run_folder / "1_ecut").glob("ecut_60*"))
     assert len(list(folder.glob("*.part*.pwo"))) == 1
     Log().run_event(config, "RUN START again")
     advance(config, Log(), dict(cluster.queue), run=cluster)
@@ -488,7 +486,7 @@ def test_isolated_atom_input(make_config, cluster, spin, moment, present, absent
                            "occupations      = 'fixed'", "conv_thr         = 1e-06",
                            "mixing_beta      = 0.1", "mixing_mode      = 'TF'",
                            "electron_maxstep = 500", "K_POINTS automatic\n1 1 1  0 0 0",
-                           "prefix           = 'Au_atom_Au_ecut_"]:
+                           "prefix           = 'Au_ecut_"]:
         assert text in pwi, text
     for text in absent + ["smearing", "degauss"]:
         assert text not in pwi, text
@@ -551,11 +549,11 @@ def test_antiferromagnet_with_tags(make_config, cluster, tmp_path):
     assert status == "done"
     assert [tag for tag, _ in result.structure.positions] == ["Cr1", "Cr2"]
     assert result.composition == {"Cr": 2}
-    crystal = [p for p in config.run_folder.rglob("*.pwi") if "_atom_" not in p.name]
+    crystal = [p for p in config.run_folder.rglob("*.pwi") if "6_atoms" not in p.parts]
     for path in crystal:
         text = path.read_text()
         assert "Cr1 " in text and "Cr2 " in text and "starting_magnetization(2) = -0.5" in text
-    atom = next(p for p in config.run_folder.rglob("*.pwi") if "_atom_Cr_" in p.name)
+    atom = next(p for p in config.run_folder.rglob("*.pwi") if p.name.startswith("Cr_ecut"))
     text = atom.read_text()
     assert "Cr1" not in text and "ntyp             = 1" in text
     results = (config.run_folder / f"{config.prefix}_results.txt").read_text()

@@ -144,7 +144,7 @@ def submit(script, folder, job_name, names, run=subprocess.run, one_task=False):
     folder:   the phase folder; each name has its subfolder there, with
               <name>.pwi already written
     job_name: shown by squeue, e.g. "XB_Au_1_ecut_0"
-    names:    calculation names (qe_input.calculation_name): letters, digits,
+    names:    calculation names (workflow.Calc.name): letters, digits,
               "_", "-", ".", so ":" can separate them and "," (the separator
               of --export) never appears
     --parsable makes sbatch print "<id>" (or "<id>;<cluster>"). Some clusters

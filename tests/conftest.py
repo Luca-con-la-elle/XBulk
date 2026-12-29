@@ -10,7 +10,7 @@ cutoff, grid, cell, atoms) and answers with a short output that the real
 parser reads, following a known physics (Model): a Birch-Murnaghan E(V) per
 atom, plus an offset of the energy (meV/atom) given by a function of the
 cutoff, the grid and the volume: it decides where the sweeps converge.
-An isolated atom of step 6 (its prefix has "_atom_") gets the energy
+An isolated atom of step 6 (its phase folder is 6_atoms) gets the energy
 Model.e_atom plus the same offset, zero pressure, and the magnetization of
 its input (tot_magnetization, or 0.4 if only starting_magnetization is set).
 A crystal whose input has a starting_magnetization prints an absolute
@@ -18,7 +18,8 @@ magnetization: Model.crystal_moment (0: a non-magnetic crystal, as Au).
 A calculation stopped by max_seconds (kind "timeout", any kind of calculation):
 only "Maximum CPU time exceeded" and "JOB DONE.", as pw.x at max_seconds before
 the end of its first scf; kind "stagnating": the same, plus "convergence NOT
-achieved" (an scf that did not converge before the time ran out).
+achieved" (an scf that did not converge before the time ran out);
+kind "unconverged": an scf that swings for 40 iterations and stops (unconverged).
 """
 
 import re
@@ -117,6 +118,7 @@ def read_input(path):
     moment = re.search(r"tot_magnetization\s*=\s*([\d.]+)", text)
     return {"calculation": re.search(r"calculation\s*=\s*'([\w-]+)'", text)[1],
             "prefix": re.search(r"prefix\s*=\s*'([^']+)'", text)[1],
+            "atom": "/6_atoms/" in text,
             "moment": float(moment[1]) if moment else
             (0.4 if "starting_magnetization" in text else None),
             "magnetic": "starting_magnetization" in text,
@@ -134,6 +136,18 @@ def site_report(sites):
               for i, m in enumerate(sites, start=1))]
 
 
+def unconverged(n_atoms, iterations=40, energy=-100.0, swing=1e-3):
+    """An scf that never converges: the energy (Ry) swings by +-swing around a fixed
+    value, the accuracy stagnates."""
+    lines = [f"     number of atoms/cell      =            {n_atoms}",
+             "     scf convergence threshold =      1.0E-06", "     Self-consistent Calculation"]
+    for i in range(iterations):
+        lines += [f"     total energy              = {energy + (-1) ** i * swing:16.8f} Ry",
+                  "     estimated scf accuracy    <       0.00000600 Ry"]
+    return "\n".join(lines + [f"     convergence NOT achieved after {iterations} iterations: "
+                              "stopping", "   JOB DONE."]) + "\n"
+
+
 def fake_output(model, inp, reference, kind="ok"):
     """Text of a pw.x output for the input inp, following model.
     reference: the starting cell (its orientation and shape, for a vc-relax).
@@ -147,7 +161,9 @@ def fake_output(model, inp, reference, kind="ok"):
         if kind == "stagnating":
             lines.insert(1, "     convergence NOT achieved after 150 iterations: stopping")
         return "\n".join(lines) + "\n"
-    if "_atom_" in inp["prefix"]:                       # an isolated atom (step 6)
+    if kind == "unconverged":
+        return unconverged(len(inp["atoms"]))
+    if inp["atom"]:                       # an isolated atom (step 6)
         offset = model.offset(inp["ecutwfc"], inp["kpoints"], abs(np.linalg.det(inp["cell"])))
         lines = ["     number of atoms/cell      =            1",
                  f"     total magnetization       =     {inp['moment']:.2f} Bohr mag/cell",

@@ -47,7 +47,7 @@ its pw.x outdir is <outdir>/<prefix>/<phase>/<name>/ (Replay.outdir: the user's
 outdir, e.g. on $SCRATCH), created at submission and NEVER removed by XBulk
 (decision of 2026-12-14: the scratch filesystem cleans itself, and the files
 stay there for the user, e.g. for a later calculation from a .save folder);
-<name> is qe_input.calculation_name. Every event goes to the global log (log.Log)
+<name> is Calc.name. Every event goes to the global log (log.Log)
 and to the run's own <run folder>/<prefix>.log (log.run_log_path).
 
 Restarts (as XSurf and the user's scripts/true_restart.sh, 2026-12-15: short
@@ -64,7 +64,12 @@ calculation from where it is. Restarts do not count in the MAX_SUBMISSIONS
 submissions from scratch. Every kind is restarted (scf included: pw.x restarts
 it from its charge density and wavefunctions). A calculation stopped by
 max_seconds with "convergence NOT achieved" in its output is not restarted:
-going on would only repeat the same scf (Replay.group, FAILED at once).
+going on would only repeat the same scf (Replay.group, FAILED).
+
+A run that stops writes <run folder>/<prefix>_failed.txt (output.failed_text; user,
+2026-12-29): the cause, the diagnosis (diagnosis.py) and everything computed so
+far. XBulk only reports: what to change is the user's choice.
+
 Records (Replay.records, 2026-12-17): every group of calculations that is
 complete adds what it produced (the points of a sweep with their status, the
 E(V) points and their fit); a group with anything missing adds nothing, so the
@@ -76,7 +81,7 @@ Engine mlip (config.ENGINES; user, 2026-12-22): the same walk with the
 calculations made by a machine-learning potential (mlip.py). What changes:
   - each calculation has <name>.json / <name>.mlo (mlip.write_input,
     mlip.read_output, which gives a parser.PwOutput as pw.x's) and its name has
-    no cutoff and no grid (mlip.calculation_name); a group is ONE task of a job
+    no cutoff and no grid (Calc.name); a group is ONE task of a job
     array (slurm.submit, one_task: the model loaded once), every name logged as
     SUBMIT <job>_0; no outdir, no restarts (time_limit is never set);
   - steps 1-2 and the rechecks after step 3 are skipped (nothing to converge:
@@ -99,7 +104,7 @@ from .convergence import converged_index, next_step, pressure_tolerance
 from .eos import EosError, fit_eos, pressure_deviation, shape_at_volume
 from .lattice import volume as cell_volume
 from .parser import read_output
-from .qe_input import calculation_name, pw_input
+from .qe_input import point_name, pw_input
 from .structure import build_atoms, isolated_atom, relaxed_structure
 
 # Most passes of the relax (3) and of the E(V) + V0 (4-5) before the run stops.
@@ -125,6 +130,10 @@ ATOM_START = 0.5
 # minimum; still above after 3 = the cause is another one, the run stops.
 MAX_VC_REPEATS = 3
 
+# Angstrom: a vc-relax that changed every component of the cell vectors by less
+# than this did not move the cell (repeat_vc_relax).
+CELL_MOVED = 1e-4
+
 
 class Wait(Exception):
     """Some calculation of the current group is not done: stop the walk here."""
@@ -132,7 +141,24 @@ class Wait(Exception):
 
 class Failed(Exception):
     """The run cannot go on: a calculation failed, a sweep did not converge,
-    the fit failed. The message goes to the log ("FAILED <why>")."""
+    the fit failed. The message goes to the log ("FAILED <why>"); the rest to
+    <prefix>_failed.txt (output.failed_text):
+    failures: the Failure of every calculation that failed;
+    chain: the vc-relaxes 'all' done one after the other, [(name, output)], when
+           the pressure of the final scf stays too high (repeat_vc_relax)."""
+
+    def __init__(self, message, failures=(), chain=()):
+        super().__init__(message)
+        self.failures, self.chain = tuple(failures), tuple(chain)
+
+
+@dataclass(frozen=True)
+class Failure:
+    """One calculation that failed (Replay.group)."""
+    phase: str
+    name: str
+    output: object                 # parser.PwOutput, or None: no output at all
+    why: str
 
 
 @dataclass(frozen=True)
@@ -162,9 +188,22 @@ class Record:
 
 @dataclass(frozen=True)
 class Calc:
-    """One calculation: kind (qe_input.CALCULATIONS), cutoff (Ry), grid, structure;
-    atom = the element of an isolated atom (step 6), None for the crystal.
+    """One calculation: name, kind (qe_input.CALCULATIONS), cutoff (Ry), grid,
+    structure; atom = the element of an isolated atom (step 6), None for the crystal.
+    name: the calculation's folder and files and the pw.x prefix. The phase folder
+    (run folder and outdir) already says the phase, so it has only what tells the
+    calculation from the others of its phase (user, 2026-12-29: pw.x cuts its paths
+    at 256 characters, and P2I4 crashed with the prefix, the cell and the kind twice):
+      1_ecut, 2_kpoints, *_check_p<n>   ecut_80_k_8_8_5   (qe_input.point_name);
+                                        engine mlip: scf
+      3_relax_p<n>                      vc-relax-all_1 (_2, ... repeated), relax
+      4_eos_p<n>                        V_45.3048         (Angstrom^3 per cell)
+      5_v0_p<n>                         vc-relax-shape, relax
+      6_atoms                           Ga_ecut_90;  engine mlip: Ga
+    Everything else is the same for the whole run: a changed input needs a new
+    prefix (the user's care: nothing is checked).
     Engine mlip: cutoff and grid None; an isolated atom has no structure (None)."""
+    name: str
     kind: str
     ecut: float
     kpoints: tuple
@@ -292,6 +331,8 @@ class Replay:
         self.mlip = config.engine == "mlip"    # engine mlip (module docstring)
         self.records = []              # complete groups, for plots.write (Record)
         self.magnetic = {}             # (phase, name) -> MagneticState of every calculation read (keep)
+        self.outputs = {}              # (phase, name) -> PwOutput of every good calculation read
+        self.crystal = None            # Result without (all) the isolated atoms, once V0 is done
         self.pending = None            # dry: (phase, done, of) where the walk stopped
 
     @property
@@ -318,9 +359,9 @@ class Replay:
         return self.config.scratch_folder / phase / name
 
     def calc_config(self, calc):
-        """The config.Config that writes and names this calculation: the run's one
-        with the calculation's structure; for an isolated atom also its own
-        prefix (<prefix>_atom_<element>), only its pseudopotential, and:
+        """The config.Config that writes this calculation: the run's one
+        with the calculation's structure; for an isolated atom also only its
+        pseudopotential, and:
           spin: always spin-polarized (a free atom usually is, even when the
               crystal is not, e.g. Au 6s1): nspin = 2 if the crystal has spin
               none / collinear, noncollinear with spin-orbit as the crystal if
@@ -363,7 +404,7 @@ class Replay:
               d) orbitals; that symmetry-broken atom is the usual reference of
               cohesive energies. An s shell (Au 6s1) is spherical anyway.
         Every other setting (qe, vdW, the other thresholds) is the crystal's.
-        Used by name and _submit."""
+        Used by _submit."""
         config = replace(self.config, structure=calc.structure)
         if calc.atom is None:
             return config
@@ -382,20 +423,10 @@ class Replay:
             **{k: v for k, v in config.atom_electrons.items() if k in scf_keys}}}
         electrons = {**config.qe.get("electrons", {}),
                      **{k: v for k, v in config.atom_electrons.items() if k not in scf_keys}}
-        return replace(config, prefix=f"{config.prefix}_atom_{element}",
-                       pseudos={element: config.pseudos[element]}, spin=spin,
+        return replace(config, pseudos={element: config.pseudos[element]}, spin=spin,
                        starting_magnetization=start, magnetization_angles={},
                        thresholds=thresholds,
                        qe={**config.qe, "system": system, "electrons": electrons})
-
-    def name(self, calc):
-        """The calculation's name (qe_input.calculation_name), at its structure;
-        engine mlip: mlip.calculation_name (calc_config is pw.x's: not used)."""
-        if self.mlip:
-            config = (self.config if calc.structure is None
-                      else replace(self.config, structure=calc.structure))
-            return mlip.calculation_name(config, calc.kind, atom=calc.atom)
-        return calculation_name(self.calc_config(calc), calc.kind, calc.ecut, calc.kpoints)
 
     def output_path(self, phase, name):
         """The output file of a calculation: <name>.pwo, or <name>.mlo with engine
@@ -413,22 +444,25 @@ class Replay:
 
         For each calculation, from its files, the log and the queue:
           in the queue                 -> wait (RUNNING written once);
-          good .pwo                    -> its output (OK written once);
+          good output                  -> kept (OK written once);
           stopped by max_seconds       -> restarted (module docstring, restartable),
                                           at most max_restarts times per start;
           never submitted, or submitted
           before the last RUN START    -> (re)submitted with the others missing,
                                           at most MAX_SUBMISSIONS times in all;
-          else (ended without a good output) -> FAILED, the run stops.
+          else (ended without a good output) -> FAILED: nothing else is submitted
+                                          and the run stops, once the others of the
+                                          group have left the queue (they run anyway:
+                                          <prefix>_failed.txt has them all).
         Missing calculations are written (<name>.pwi) and submitted as one
         job array; then Wait."""
         if self.dry:
             return self._read_only(phase, calcs)
         prefix = self.config.prefix
-        outputs, missing, waiting = {}, [], False
+        outputs, missing, failures, waiting = {}, [], [], False
         restarts = set()                   # names of the calculations to restart
         for calc in calcs:
-            name = self.name(calc)
+            name = calc.name
             pwo = self.output_path(phase, name)
             submit = self.log.last_submit(prefix, phase, name)
             state = None if submit is None else slurm.task_state(self.states, submit[1], submit[2])
@@ -449,17 +483,18 @@ class Replay:
                     why = f"stopped by max_seconds after {done} restarts (max_restarts)"
                     if not (last or "").startswith("FAILED"):
                         self.log.write(self.config, phase, name, f"FAILED {why}")
-                    raise Failed(f"{phase}/{name}: {why}")
+                    failures.append(Failure(phase, name, output, why))
+                    continue
                 restarts.add(name)
                 missing.append((calc, name))
             elif submit is None or submit[0] < self.log.last_start(prefix):
                 # submitted again only up to MAX_SUBMISSIONS times (decision of
-                # 2026-12-12; the error handling, later, will retry a few
-                # times by itself before stopping the run)
+                # 2026-12-12)
                 times = self.log.submissions(prefix, phase, name)
                 if times >= MAX_SUBMISSIONS:
-                    raise Failed(f"{phase}/{name}: submitted {times} times "
-                                 f"(at most {MAX_SUBMISSIONS})")
+                    failures.append(Failure(phase, name, output, f"submitted {times} times "
+                                            f"(at most {MAX_SUBMISSIONS})"))
+                    continue
                 missing.append((calc, name))
             else:
                 why = "; ".join(output.problems) if output else \
@@ -471,21 +506,27 @@ class Replay:
                         why += f"; slurm: {said}"
                 if not (last or "").startswith("FAILED"):
                     self.log.write(self.config, phase, name, f"FAILED {why}")
-                raise Failed(f"{phase}/{name}: {why}")
+                failures.append(Failure(phase, name, output, why))
+        if failures:
+            if waiting:
+                raise Wait
+            self.outputs.update({(phase, name): o for name, o in outputs.items()})
+            others = ", ".join(f.name for f in failures[1:])
+            raise Failed(f"{phase}/{failures[0].name}: {failures[0].why}"
+                         + (f" (failed too: {others})" if others else ""), failures)
         if missing:
             self._submit(phase, missing, restarts)
             waiting = True
         if waiting:
             raise Wait
-        return self.keep(phase, calcs, [outputs[self.name(calc)] for calc in calcs])
+        return self.keep(phase, calcs, [outputs[calc.name] for calc in calcs])
 
     def _read_only(self, phase, calcs):
         """group for a dry replay: the outputs if every calculation has a good
         .pwo, otherwise Wait (self.pending says where). Nothing is written."""
         outputs = []
         for calc in calcs:
-            name = self.name(calc)
-            pwo = self.output_path(phase, name)
+            pwo = self.output_path(phase, calc.name)
             output = self.read(pwo, calc.kind) if pwo.exists() else None
             if output is not None and output.ok:
                 outputs.append(output)
@@ -495,13 +536,14 @@ class Replay:
         return self.keep(phase, calcs, outputs)
 
     def keep(self, phase, calcs, outputs):
-        """outputs as they are, after noting the magnetic state of each crystal
+        """outputs as they are, after noting them (self.outputs) and the magnetic state of each crystal
         (self.magnetic -> Result.magnetic_states -> output.order_lines): every
         energy compared or fitted in the run must come from the same state. Not
         the isolated atoms (their moment has its own check). Used by group."""
         for calc, output in zip(calcs, outputs):
+            name = calc.name
+            self.outputs[(phase, name)] = output
             if phase != "6_atoms":
-                name = self.name(calc)
                 self.magnetic[(phase, name)] = MagneticState(
                     phase, name, output.abs_magnetization, output.magnetization,
                     output.site_moments)
@@ -554,7 +596,7 @@ class Replay:
             outdir = self.outdir(phase, name)
             outdir.mkdir(parents=True, exist_ok=True)
             text = pw_input(self.calc_config(calc), calc.ecut, calc.kpoints, calc.kind,
-                            outdir=outdir, restart=restart)
+                            outdir=outdir, restart=restart, name=name)
             (folder / f"{name}.pwi").write_text(text)
             names.append(name)
         job = slurm.submit(self.folder / slurm.JOB_SCRIPT, self.folder / phase,
@@ -587,16 +629,17 @@ class Replay:
         config = self.config
         if parameter == "ecut":
             sweep = replace(config.ecutwfc, start=start)
-            calc = lambda i: Calc("scf", sweep.value(i), fixed, structure)   # noqa: E731
+            point = lambda i: (sweep.value(i), fixed)                        # noqa: E731
             value = sweep.value
         else:
             sweep = replace(config.kpoints, start=tuple(start))
-            calc = lambda i: Calc("scf", fixed, sweep.grid(i), structure)    # noqa: E731
+            point = lambda i: (fixed, sweep.grid(i))                         # noqa: E731
             value = sweep.grid
         n = sweep.nstep + 1
         extensions = 0
         while True:
-            outputs = self.group(phase, [calc(i) for i in range(n)])
+            outputs = self.group(phase, [Calc(point_name(*point(i)), "scf", *point(i), structure)
+                                         for i in range(n)])
             energies = [o.energy_per_atom * 1000 for o in outputs]           # meV/atom
             pressures = [o.pressure for o in outputs]
             index = converged_index(energies, pressures, config.energy_tol, self.pressure_tol)
@@ -620,9 +663,8 @@ class Replay:
         and (E*, Kmax); returns (cutoff lost, grid lost, their three outputs, in
         that order: the last recheck's give Result.bulk_energies / bulk_pressures).
         The pressure counts only after a fit and with volume_percent (pressure_tol)."""
-        calcs = [Calc("scf", ecut, kpoints, structure),
-                 Calc("scf", ecut_max, kpoints, structure),
-                 Calc("scf", ecut, kpoints_max, structure)]
+        calcs = [Calc(point_name(*point), "scf", *point, structure)
+                 for point in ((ecut, kpoints), (ecut_max, kpoints), (ecut, kpoints_max))]
         chosen, best_ecut, best_k = self.group(phase, calcs)
 
         def lost(a, b):
@@ -637,7 +679,7 @@ class Replay:
         if self.mlip:
             # engine mlip: nothing to converge; one scf at this structure (its
             # energy is E_bulk of the cohesive energy, Result.bulk_energies)
-            output, = self.group(phase, [Calc("scf", None, None, structure)])
+            output, = self.group(phase, [Calc("scf", "scf", None, None, structure)])
             return values, False, (output,)
         ecut, kpoints, ecut_max, kpoints_max = values
         ecut_lost, k_lost, checked = self.recheck(phase, structure, *values)
@@ -665,14 +707,25 @@ class Replay:
         scf: ({element: (eV, None)}, {element: None}) (no cutoff, no spin)."""
         config = self.config
         if self.mlip:
-            calcs = [Calc("scf", None, None, None, atom=element) for element in config.elements]
+            calcs = [Calc(element, "scf", None, None, None, atom=element) for element in config.elements]
             outputs = self.group("6_atoms", calcs)
             return ({e: (o.energy, None) for e, o in zip(config.elements, outputs)},
                     {e: None for e in config.elements})
-        calcs = [Calc("scf", e, (1, 1, 1),
+        calcs = [Calc(f"{element}_ecut_{e:g}", "scf", e, (1, 1, 1),
                       isolated_atom(element, config.atom_distance), atom=element)
                  for element in config.elements for e in (ecut, ecut_max)]
-        outputs = self.group("6_atoms", calcs)
+        try:
+            outputs = self.group("6_atoms", calcs)
+        except Failed:
+            # the atoms that are good, for <prefix>_failed.txt: None where it failed
+            good = {name: o for (phase, name), o in self.outputs.items() if phase == "6_atoms"}
+            pairs = {e: [good.get(f"{e}_ecut_{cut:g}") for cut in (ecut, ecut_max)]
+                     for e in config.elements}
+            self.crystal = replace(
+                self.crystal,
+                atom_energies={e: tuple(o and o.energy for o in pair) for e, pair in pairs.items()},
+                atom_magnetizations={e: a.magnetization for e, (a, _) in pairs.items() if a})
+            raise
         # outputs come in the order of calcs: two per element
         pairs = dict(zip(config.elements, zip(outputs[::2], outputs[1::2])))
         return ({e: (a.energy, b.energy) for e, (a, b) in pairs.items()},
@@ -686,7 +739,8 @@ class Replay:
         repeated from its own result while the final scf is above press_conv_thr
         (repeat_vc_relax). Used by walk (steps 3 and 5)."""
         for kind in kinds:
-            calc = Calc(kind, ecut, kpoints, structure)
+            calc = Calc("vc-relax-all_1" if kind == "vc-relax" else kind,
+                        kind, ecut, kpoints, structure)
             output, = self.group(phase, [calc])
             structure = relaxed_structure(structure, output.cell, output.positions)
             if kind == "vc-relax":
@@ -711,26 +765,29 @@ class Replay:
         changes it only at second order (user's decision).
 
         calc, output: the vc-relax just done and its output; structure: its result.
-        Each repetition is a new calculation in the same phase folder (its name
-        has the new cell). Fails if a repetition would have the same name as
-        the previous one (the cell did not move, to the 4 decimals of the name:
-        the residual is not due to the basis, e.g. a cutoff too low for the
-        stress) or if the pressure is still too high after MAX_VC_REPEATS."""
+        Each repetition is a new calculation in the same phase folder
+        (vc-relax-all_2, ...). Fails if the last one did not move the cell
+        (CELL_MOVED: the residual is not due to the basis, but e.g. to the noise of
+        the stress) or if the pressure is still too high after MAX_VC_REPEATS; the
+        diagnosis (diagnosis.pressure_lines) is in <prefix>_failed.txt."""
         limit = self.config.thresholds["vc_relax"]["press_conv_thr"]
+        chain = [(calc.name, output)]
         for repeat in range(MAX_VC_REPEATS + 1):
             if abs(output.pressure) <= limit:
                 return structure
-            why = (f"{phase}/{self.name(calc)}: P = {output.pressure:.2f} kbar in the final "
+            why = (f"{phase}/{calc.name}: P = {output.pressure:.2f} kbar in the final "
                    f"scf, above press_conv_thr = {limit} kbar")
             if repeat == MAX_VC_REPEATS:
-                raise Failed(f"{why} after {MAX_VC_REPEATS} repetitions of the vc-relax")
-            again = Calc("vc-relax", calc.ecut, calc.kpoints, structure)
-            if self.name(again) == self.name(calc):
+                raise Failed(f"{why} after {MAX_VC_REPEATS} repetitions of the vc-relax",
+                             chain=chain)
+            moved = build_atoms(structure).cell.array - build_atoms(calc.structure).cell.array
+            if np.abs(moved).max() < CELL_MOVED:
                 raise Failed(f"{why}, and the vc-relax did not move the cell: the residual "
                              "stress is not due to the plane waves (is the cutoff enough "
-                             "for the stress?)")
-            calc = again
+                             "for the stress?)", chain=chain)
+            calc = replace(calc, name=f"vc-relax-all_{repeat + 2}", structure=structure)
             output, = self.group(phase, [calc])
+            chain.append((calc.name, output))
             structure = relaxed_structure(structure, output.cell, output.positions)
 
     def walk(self):
@@ -769,8 +826,8 @@ class Replay:
         # 4-5. E(V) around the centre, fit, calculations and recheck at V0
         centre = structure
         for eos_passes in range(1, MAX_PASSES + 1):
-            points = [Calc(point_kind, values[0], values[1], scaled(centre, f))
-                      for f in config.volume_factors]
+            points = [Calc(f"V_{volume_of(at):.4f}", point_kind, values[0], values[1], at)
+                      for at in (scaled(centre, f) for f in config.volume_factors)]
             outputs = self.group(f"4_eos_p{eos_passes}", points)
             volumes = [o.volume for o in outputs]
             energies = [o.energy for o in outputs]
@@ -797,12 +854,10 @@ class Replay:
         else:
             raise Failed(f"convergence lost at V0 every time ({MAX_PASSES} passes)")
 
-        # 6. isolated atoms at the final values, in the bulk cell at V0 made
-        #    larger: the cohesive energy. `checked` is the last recheck, which
-        #    kept the convergence: its values are final
-        atom_energies, moments = self.isolated_atoms(at, values[0], values[2])
-
-        return Result(
+        # `checked` is the last recheck, which kept the convergence: its values are
+        # final. Kept without the atoms: if one fails, <prefix>_failed.txt still has
+        # the results of the crystal
+        self.crystal = Result(
             ecut=values[0], kpoints=None if values[1] is None else tuple(values[1]),
             ecut_max=values[2], kpoints_max=None if values[3] is None else tuple(values[3]),
             fit=fit, n_atoms=outputs[0].n_atoms,
@@ -810,11 +865,15 @@ class Replay:
             deviation=tuple(pressure_deviation(fit, volumes, pressures).tolist()),
             structure=at, relax_passes=relax_passes, eos_passes=eos_passes,
             bulk_energies=tuple(o.energy for o in checked),
-            bulk_pressures=tuple(o.pressure for o in checked), atom_energies=atom_energies,
-            atom_magnetizations=moments, crystal_magnetization=checked[0].abs_magnetization,
+            bulk_pressures=tuple(o.pressure for o in checked), atom_energies={},
+            atom_magnetizations={}, crystal_magnetization=checked[0].abs_magnetization,
             crystal_total=checked[0].magnetization, crystal_sites=checked[0].site_moments,
             eos_magnetizations=tuple(o.abs_magnetization for o in outputs),
             magnetic_states=tuple(self.magnetic.values()))
+
+        # 6. isolated atoms at the final values: the cohesive energy
+        atom_energies, moments = self.isolated_atoms(at, values[0], values[2])
+        return replace(self.crystal, atom_energies=atom_energies, atom_magnetizations=moments)
 
     def start_at_v0(self, centre, outputs, v0, point_kind):
         """The structure at V0 where the calculations at V0 start: with vc-relax
@@ -832,7 +891,7 @@ def advance(config, log, states, run=subprocess.run):
     """One beat for one run: replay its sequence and act. Returns
     ("running", None), ("failed", why) or ("done", Result); on failed / done
     the run event (FAILED <why> / DONE <results file>) is written in the log,
-    on done after the results file (output.write).
+    after <prefix>_failed.txt (output.write_failed) / the results file (output.write).
     states: slurm.queue() of this beat (one squeue for all runs).
     Used by daemon.beat."""
     replay = Replay(config, log, states, run)
@@ -841,7 +900,11 @@ def advance(config, log, states, run=subprocess.run):
     except Wait:
         return "running", None
     except Failed as failure:
-        log.run_event(config, f"FAILED {failure}")
+        try:
+            where = f"see {output.write_failed(config, replay, failure).name}"
+        except Exception as error:                   # the report never blocks FAILED
+            where = f"report not made ({type(error).__name__}: {error})"
+        log.run_event(config, f"FAILED {failure} ({where})")
         return "failed", str(failure)
     try:
         made = plots.write(config, replay.records)

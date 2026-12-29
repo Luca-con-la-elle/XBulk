@@ -51,7 +51,7 @@ LATTICE_PARAMETERS = {
 }
 
 # Parameters that are angles: they do not scale with the volume
-# (qe_input.calculation_name, eos.scaled_parameters).
+# (eos.scaled_parameters).
 ANGLES = ("alpha", "beta", "gamma")
 
 # Values of "spin" -> what qe_input._settings writes in &SYSTEM.
@@ -273,7 +273,7 @@ class Mlip:
 class Config:
     """The whole input: the result of load_config."""
     structure: Structure           # -> structure.build_atoms
-    prefix: str                    # start of every calculation name (qe_input.calculation_name)
+    prefix: str                    # name of the run: its folder and files
     pseudo_dir: Path | None        # -> qe_input._settings; None with engine mlip
     pseudos: dict                  # element -> file name; -> qe_input.pw_input
     dual: float | None             # ecutrho / ecutwfc; -> qe_input._settings; None with mlip

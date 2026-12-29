@@ -226,7 +226,7 @@ def test_order_lost_in_part_of_the_eos(make_config, cluster, tmp_path):
     dead = text.split("NOTE: moments vanished")[1].split("\n== ")[0]
     assert "4_eos_p1/" in lost and "atoms 2 against the others" in lost
     assert "4_eos_p1/" in dead and "no moment at all" in dead
-    assert "5_check" not in lost + dead and "_atom_" not in lost + dead
+    assert "5_check" not in lost + dead and "6_atoms" not in lost + dead
 
 
 def test_ferromagnet_that_loses_its_moment(make_config, cluster, tmp_path):

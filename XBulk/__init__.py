@@ -4,7 +4,7 @@ How the modules work together (PLAN.md; README.md for the user).
 
     config.py       load_config: reads the YAML -> Config (only checks that what
                     is needed is there, and the k-point grids: kpoints.check_sweep)
-    qe_input.py     pw_input: the pw.x input text (ASE), calculation_name
+    qe_input.py     pw_input: the pw.x input text (ASE)
       -> structure.py   build_atoms: cell (lattice.py) + atoms, scaled to a volume;
                         relaxed_structure: a relax / vc-relax result as new structure
       -> kpoints.py     check_grid: the grid respects the lattice symmetry
@@ -18,7 +18,8 @@ How the modules work together (PLAN.md; README.md for the user).
     workflow.py     the sequence of the calculations, replayed from the
                     files and the log at every beat of the daemon
     daemon.py       the background process: a beat every 120 s on every active run
-    output.py       the results file <run folder>/<prefix>_results.txt
+    output.py       the results file <run folder>/<prefix>_results.txt, or <prefix>_failed.txt
+    diagnosis.py    why a calculation failed: statistics of its last iterations
     cli.py          the XBulk command (run, stop, status, daemon)
 """
 

@@ -101,19 +101,20 @@ user guide in README.md.
   restarts after max_seconds are not retries: they go on from where pw.x stopped).
 - `cluster:` is the whole job script; XBulk adds 2 lines ($XBULK_NAME) and sbatch options.
   Engine mlip: `mlip.cluster` without the command; XBulk adds `<launcher> <python> -m XBulk.mlip`.
-- Only outputs: `<run>/<prefix>_results.txt`, the global log `~/.xbulk/xbulk.log`, the run's
+- Only outputs: `<run>/<prefix>_results.txt` (or `<prefix>_failed.txt`, 2026-12-29), the global log `~/.xbulk/xbulk.log`, the run's
   own log `<run>/<prefix>.log` (the same lines of that run; only the global one is read back)
   and, since 2026-12-17 (user), the plots in `<run>/plots/`.
 - SLURM states from `squeue` only (never sacct).
-- UPF files read only for the note on dual in the results file.
+- UPF files read only for the notes on dual and on spin / relativity in the results file.
 
 ## Conventions
 - Python >= 3.10; numpy, scipy, pyyaml, ase, matplotlib, pytest (pyproject.toml).
 - Internal units: Angstrom and eV; ecutwfc, ecutrho, degauss in Ry; kbar; GPa.
 - Cells: `ibrav = 0` + `CELL_PARAMETERS angstrom`; lattices by name or primitive vectors (PLAN.md 3).
 - K-points `[n1, n2, n3]`, no shift; a sweep step adds to all three.
-- Calculation names `<prefix>_ecut_<ecut>_<cell>_k_<grid>[_relax|_vc-relax|_vc-relax-shape]`
-  (engine mlip: `<prefix>_mlip_<cell>[...]`, files `.json` / `.mlo`);
+- Calculation names (`workflow.Calc`, 2026-12-29; also the pw.x prefix): `ecut_<e>_k_<grid>`,
+  `vc-relax-all_<n>`, `relax`, `V_<volume>`, `vc-relax-shape`, `<El>_ecut_<e>`
+  (engine mlip: `scf`, `<El>`; files `.json` / `.mlo`);
   files `<run>/<phase>/<name>/<name>.pwi|.pwo`; pw.x's outdir `<outdir>/<prefix>/<phase>/<name>/`
   (`outdir` required in the YAML, e.g. $SCRATCH; XBulk never removes anything there).
 - The template's `qe` and `thresholds` sections = `qe_input.DEFAULTS`, `config.THRESHOLDS`

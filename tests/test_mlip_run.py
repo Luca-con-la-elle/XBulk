@@ -70,7 +70,7 @@ def test_every_mode_reaches_done(make_mlip, cluster, mode, folders):
     assert len(phases(config)["4_eos_p1"]) == 7
     # the "recheck" at V0 is one scf: the energy of the cohesive energy
     assert len(phases(config)["5_check_p1"]) == 1 and len(result.bulk_energies) == 1
-    assert phases(config)["6_atoms"] == ["Au_atom_Au_mlip"]
+    assert phases(config)["6_atoms"] == ["Au"]
     coh, ecut_error, k_error = result.cohesive
     assert coh == pytest.approx(-3.80, abs=0.01) and (ecut_error, k_error) == (None, None)
     assert result.atom_energies == {"Au": (pytest.approx(3.80), None)}

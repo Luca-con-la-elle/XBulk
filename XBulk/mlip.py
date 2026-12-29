@@ -58,7 +58,7 @@ model, the same model and the same physics either way):
             cutoff (d3_torchsim): the same energies (to 1e-6 meV/atom). Not
             with the model emt (an ASE calculator): an error.
 
-Who uses this module: workflow.Replay (calculation_name, write_input, read_output,
+Who uses this module: workflow.Replay (write_input, read_output,
 OUTPUT), the job through "python -m XBulk.mlip" (main), output.cost_lines
 (run_interval), output.model_record (OUTPUT) and output.mlip_text (criteria).
 Tests: tests/test_mlip.py (with ASE's EMT instead of a MACE model).
@@ -80,7 +80,7 @@ from ase.units import GPa, Bohr, Ry
 
 from .config import EMT_MODEL
 from .parser import PwOutput
-from .qe_input import CALCULATIONS, DEFAULTS, cell_label
+from .qe_input import CALCULATIONS, DEFAULTS
 
 INPUT = ".json"                 # suffix of the input of a calculation
 OUTPUT = ".mlo"                 # suffix of its output ("ML output", JSON)
@@ -93,25 +93,7 @@ FORCE = Ry / Bohr               # Ry/bohr -> eV/A (25.711)
 OPTIMIZERS = ("bfgs", "fire")
 
 
-# ------------------------------------------------------------------ names, inputs
-
-def calculation_name(config, calculation, volume_factor=1.0, atom=None):
-    """Name of one calculation of the engine mlip: folder and file names, as
-    qe_input.calculation_name for pw.x, without cutoff and k-points (there are
-    none):
-      crystal:  <prefix>_mlip_<cell>[_relax|_vc-relax|_vc-relax-shape]
-                (qe_input.cell_label: the cell at this volume)
-      atom:     <prefix>_atom_<element>_mlip   (one atom, no cell)
-    The model and its settings are not in the name: they are the same for the
-    whole run (a new model needs a new prefix, as any change of qe with pw.x).
-    Used by workflow.Replay.name."""
-    if calculation not in CALCULATIONS:
-        raise ValueError(f"calculation must be one of {CALCULATIONS}, got {calculation!r}")
-    if atom is not None:
-        return f"{config.prefix}_atom_{atom}_mlip"
-    suffix = "" if calculation == "scf" else f"_{calculation}"
-    return f"{config.prefix}_mlip_{cell_label(config.structure, volume_factor)}{suffix}"
-
+# ------------------------------------------------------------------ inputs
 
 def criteria(config):
     """The convergence criteria of a relax, from the user's thresholds (the same

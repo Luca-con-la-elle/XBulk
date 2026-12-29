@@ -31,8 +31,11 @@ belongs to pw.x (pseudopotentials, cutoff, k-points, convergence of the
 parameters, magnetism), with the model (model_record: from the outputs) and the
 isolated atom as the model gives it (its reference energy E0).
 
-The UPF files are read here and only here, and only for the note on dual
-(decision of 2026-12-12): nothing of the calculation depends on them.
+A run that stops writes <prefix>_failed.txt instead (failed_text).
+
+The UPF files are read here and only here, and only for the notes on dual
+(decision of 2026-12-12) and on spin and relativity (relativity_lines): nothing
+of the calculation depends on them.
 """
 
 import json
@@ -46,7 +49,7 @@ import numpy as np
 
 from .config import ANGLES, EXTRA_POINTS, by_tag, element_of, start_moments
 from . import log as run_log
-from . import mlip
+from . import diagnosis, mlip
 from .convergence import pressure_tolerance
 from .kpoints import spacings
 from .parser import run_interval
@@ -110,6 +113,50 @@ def upf_note(path):
         ecutrho = float(rho[1].replace("D", "e"))
         note += f", ecutrho {ecutrho:g} Ry (dual {ecutrho / ecut:.1f})"
     return note
+
+
+# What a UPF file says of its relativity -> how the results file calls it
+RELATIVITY = {"no": "non-relativistic (nr)", "scalar": "scalar relativistic (sr)",
+              "full": "fully relativistic (fr)"}
+
+
+def upf_relativity(path):
+    """"no", "scalar" or "full" (spin-orbit) from a UPF file, or None if it cannot be
+    read or does not say: has_so and relativistic of PP_HEADER (UPF v2), else
+    PP_ADDINFO (UPF v1, only with spin-orbit) or the words of PP_INFO. Used by
+    relativity_lines."""
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return None
+    if re.search(r'has_so\s*=\s*"\s*\.?T', text, re.I) or "<PP_ADDINFO>" in text:
+        return "full"
+    kind = re.search(r'relativistic\s*=\s*"\s*(\w+)', text) or \
+        re.search(r"generated with an? (\w+)[- ]relativistic", text, re.I)
+    kind = kind[1].lower() if kind else None
+    return {"non": "no", "nonrelativistic": "no", "fully": "full"}.get(kind, kind) \
+        if kind in ("no", "non", "nonrelativistic", "scalar", "full", "fully") else None
+
+
+def relativity_lines(config):
+    """Do the spin of the run and its pseudopotentials go together? Always written
+    (user, 2026-12-29), and only a note: nr or sr <-> spin none or collinear, fr <->
+    spin noncollinear (XBulk's noncollinear always asks for spin-orbit, lspinorb).
+    Why: with fr pseudopotentials and spin none every scf of lim_Au_minimal crashed
+    in c_bands. Used by settings_lines."""
+    out = ["spin and pseudopotentials (the rule: nr or sr with spin none / collinear, fr with "
+           "spin noncollinear):"]
+    for element in config.elements:
+        name = config.pseudos[element]
+        kind = upf_relativity(config.pseudo_dir / name)
+        if kind is None:
+            verdict = "relativity not found in the file: check it"
+        elif (kind == "full") == (config.spin == "noncollinear"):
+            verdict = f"{RELATIVITY[kind]}, spin {config.spin}: compatible"
+        else:
+            verdict = f"NOTE: {RELATIVITY[kind]} with spin {config.spin}: NOT compatible"
+        out.append(f"  {element} {name}: {verdict}")
+    return out
 
 
 def _check(value, tolerance):
@@ -447,17 +494,24 @@ def text(config, result, plots=None):
     mlip_text. Used by write."""
     if config.engine == "mlip":
         return mlip_text(config, result, plots)
-    fit, n = result.fit, result.n_atoms
-    structure = result.structure
-    atoms = build_atoms(structure)
+    out = [f"XBulk results: {config.prefix}    ({time.strftime('%Y-%m-%d %H:%M')})",
+           f"written by: {code_version()}", f"input: {config.source}"]
+    out += settings_lines(config) + crystal_lines(config, result)
+    # the plots and the cost (both after everything else: they describe the run)
+    out += ["", plots_line(plots) if plots is not None else "plots: XBulk plot <file>.yaml"]
+    return "\n".join(out + cost_lines(config)) + "\n"
+
+
+def settings_lines(config):
+    """Mode, spin, pseudopotentials (with relativity_lines) and species of a run of
+    pw.x. Used by text and failed_text."""
     out = []
     add = out.append
-    add(f"XBulk results: {config.prefix}    ({time.strftime('%Y-%m-%d %H:%M')})")
-    add(f"written by: {code_version()}")
-    add(f"input: {config.source}")
-    add(f"mode: {config.mode}    spin: {config.spin}    atoms per cell: {n}")
+    add(f"mode: {config.mode}    spin: {config.spin}    "
+        f"atoms per cell: {len(config.structure.positions)}")
     add("pseudopotentials: " + ", ".join(f"{e} {config.pseudos[e]}" for e in config.elements)
         + f"  (folder {config.pseudo_dir})")
+    out.extend(relativity_lines(config))
     if config.species != config.elements:
         # tags (config.TAG): one pw.x species each, in this order (index i of
         # starting_magnetization(i), angle1(i), angle2(i))
@@ -471,6 +525,19 @@ def text(config, result, plots=None):
             return text + ")"
         add("species (tags): " + ", ".join(describe(i, tag) for i, tag in
                                            enumerate(config.species, start=1)))
+    return out
+
+
+def crystal_lines(config, result):
+    """Every section on the results of a run of pw.x, from the magnetization at V0
+    to the convergence parameters. An isolated atom missing from
+    result.atom_energies (failed_text: its calculation failed) is said in its place.
+    Used by text and failed_text."""
+    fit, n = result.fit, result.n_atoms
+    structure = result.structure
+    atoms = build_atoms(structure)
+    out = []
+    add = out.append
     for line in magnetization_lines(config.spin, config.starting_magnetization,
                                     result.crystal_magnetization, "the crystal at V0",
                                     result.crystal_total):
@@ -480,16 +547,28 @@ def text(config, result, plots=None):
 
     out.extend(equilibrium_lines(result))
 
-    coh, ecut_error, k_error = result.cohesive
+    # the energies of the atoms at the chosen cutoff and at the most converged one;
+    # None where the calculation failed (only in failed_text)
+    found = {e: result.atom_energies.get(e, (None, None)) for e in config.elements}
     add("\n== Cohesive energy ==")
-    add(f"E_coh = (E_bulk - sum_i n_i E_atom,i) / N = {coh:.4f} eV/atom"
-        "   (negative: the crystal is bound)")
-    add("  E_bulk: scf at the structure at V0; crystal and atoms at the chosen cutoff")
-    add(f"  cutoff error:  {ecut_error * 1000:+.2f} meV/atom   (both at {result.ecut_max:g} Ry)")
-    k_max = " ".join(str(k) for k in result.kpoints_max)
-    add(f"  k-point error: {k_error * 1000:+.2f} meV/atom   (crystal at {k_max})")
-    add(f"  with E0 of the fit instead of the scf: "
-        f"{result.cohesive_energy(fit.e0):.4f} eV/atom")
+    if any(chosen is None for chosen, _ in found.values()):
+        add("NOTE: not computed: an isolated atom failed at the chosen cutoff (see the cause above)")
+    else:
+        coh = result.cohesive_energy(result.bulk_energies[0])
+        add(f"E_coh = (E_bulk - sum_i n_i E_atom,i) / N = {coh:.4f} eV/atom"
+            "   (negative: the crystal is bound)")
+        add("  E_bulk: scf at the structure at V0; crystal and atoms at the chosen cutoff")
+        if any(best is None for _, best in found.values()):
+            add(f"  NOTE: cutoff error not computed: an isolated atom failed at "
+                f"{result.ecut_max:g} Ry (see the cause above)")
+        else:
+            error = result.cohesive_energy(result.bulk_energies[1], 1) - coh
+            add(f"  cutoff error:  {error * 1000:+.2f} meV/atom   (both at {result.ecut_max:g} Ry)")
+        k_max = " ".join(str(k) for k in result.kpoints_max)
+        k_error = (result.bulk_energies[2] - result.bulk_energies[0]) / n
+        add(f"  k-point error: {k_error * 1000:+.2f} meV/atom   (crystal at {k_max})")
+        add(f"  with E0 of the fit instead of the scf: "
+            f"{result.cohesive_energy(fit.e0):.4f} eV/atom")
     box = isolated_atom(config.elements[0], config.atom_distance)
     cell = build_atoms(box).cell
     sides = " x ".join(f"{box.parameters[k]:.2f}" for k in ("a", "b", "c"))
@@ -501,9 +580,9 @@ def text(config, result, plots=None):
     add(f"  integer occupations (occupations = 'fixed', no smearing); scf of the atoms: {scf}")
     add("  (the box is NOT converged: try a larger isolated_atoms.image_distance to check)")
     for element in config.elements:
-        e_chosen, e_max = result.atom_energies[element]
-        moment = result.atom_magnetizations[element]
-        found = "?" if moment is None else f"{moment:.2f}"
+        e_chosen, e_max = (f"{e:.6f}" if e is not None else "FAILED" for e in found[element])
+        moment = result.atom_magnetizations.get(element)
+        value = "?" if moment is None else f"{moment:.2f}"
         fixed = config.atom_moment[element]
         if config.spin == "noncollinear":
             # free moment, your value is the expected one (workflow.Replay.calc_config)
@@ -516,8 +595,8 @@ def text(config, result, plots=None):
             # differs from the fixed one, and the user must know
             if moment is not None and abs(abs(moment) - abs(fixed)) > MOMENT_TOLERANCE:
                 how += "; NOT the fixed one: pw.x did not apply tot_magnetization, check the .pwo"
-        add(f"  {element:3s} x {result.composition[element]}: E = {e_chosen:.6f} eV "
-            f"({e_max:.6f} at {result.ecut_max:g} Ry); magnetization {found} Bohr mag ({how})")
+        add(f"  {element:3s} x {result.composition[element]}: E = {e_chosen} eV "
+            f"({e_max} at {result.ecut_max:g} Ry); magnetization {value} Bohr mag ({how})")
 
     rms = fit.rms / n
     deviation = max(abs(d) for d in result.deviation)
@@ -566,11 +645,7 @@ def text(config, result, plots=None):
         add("qe settings: " + "; ".join(
             f"{namelist}: " + ", ".join(f"{k} = {v}" for k, v in values.items())
             for namelist, values in config.qe.items()))
-    # the plots and the cost (both after everything else: they describe the run)
-    add("")
-    add(plots_line(plots) if plots is not None else "plots: XBulk plot <file>.yaml")
-    out.extend(cost_lines(config))
-    return "\n".join(out) + "\n"
+    return out
 
 
 def model_record(config):
@@ -668,6 +743,91 @@ def mlip_text(config, result, plots=None):
     add(plots_line(plots) if plots is not None else "plots: XBulk plot <file>.yaml")
     out.extend(cost_lines(config))
     return "\n".join(out) + "\n"
+
+
+def progress_lines(replay):
+    """What a run that failed had found: the values chosen by each sweep and the fit
+    of each E(V) (Replay.records), then every good calculation, by phase
+    (Replay.outputs). Used by failed_text."""
+    out = ["\n== Completed before the failure =="]
+    for r in replay.records:
+        if r.kind == "eos_fit" and r.fit is not None:
+            out.append(f"{r.phase}: V0 = {r.fit.v0:.4f} A^3 per cell, B0 = {r.fit.b0:.2f} GPa, "
+                       f"B0' = {r.fit.b0_prime:.3f}, E0 = {r.fit.e0:.6f} eV per cell")
+        elif r.kind != "eos_fit":
+            show = (lambda v: f"{v:g} Ry") if r.kind == "ecut_sweep" else \
+                (lambda v: " ".join(map(str, v)))
+            what = "cutoff" if r.kind == "ecut_sweep" else "k-points"
+            chosen = "not converged" if r.chosen is None else show(r.values[r.chosen])
+            out.append(f"{r.phase}: {what} {chosen}   (computed up to {show(r.values[-1])})")
+    if not replay.outputs:
+        return out + ["no good calculation"]
+    width = max(len(name) for _, name in replay.outputs)
+    current = None
+    for (phase, name), o in replay.outputs.items():
+        if phase != current:
+            out.append(f"{phase:{width + 2}s} {'E (eV/cell)':>16s} {'P (kbar)':>10s} "
+                       f"{'V (A^3)':>12s}")
+            current = phase
+        out.append(f"  {name:{width}s} {o.energy:16.6f} "
+                   + (f"{o.pressure:10.3f}" if o.pressure is not None else f"{'-':>10s}")
+                   + (f" {o.volume:12.4f}" if o.volume is not None else f" {'-':>12s}"))
+    return out
+
+
+def failed_text(config, replay, failure):
+    """The text of <prefix>_failed.txt (user, 2026-12-29), for a run that stopped:
+    the cause, with the diagnosis of every calculation that failed (diagnosis.py);
+    the settings; the results of the crystal if V0 was done (only an isolated atom
+    failed: E_coh if its energy at the chosen cutoff is there); every calculation
+    completed; the cost. XBulk changes nothing: the choice is the user's.
+    replay: the workflow.Replay that stopped; failure: its workflow.Failed.
+    Used by write_failed."""
+    press_tol = config.thresholds["vc_relax"]["press_conv_thr"]
+    out = [f"XBulk FAILED: {config.prefix}    ({time.strftime('%Y-%m-%d %H:%M')})",
+           f"written by: {code_version()}", f"input: {config.source}",
+           "\n== Cause =="]
+    if not failure.failures:
+        out += [str(failure)]
+    for f in failure.failures:
+        out += [f"{f.phase}/{f.name}: {f.why}"]
+        out += diagnosis.lines(f.output, config.energy_tol, press_tol)
+    if failure.chain:
+        out += [""] + diagnosis.pressure_lines(failure.chain, press_tol)
+    if any(f.output is not None and not (f.output.scf_converged and f.output.relax_converged
+                                         in (None, True)) for f in failure.failures) \
+            or failure.chain:
+        out += ["", "statistics on the last quarter of the values. sigma: standard deviation; "
+                "drift: mean of the second half of that window minus mean of the first half, "
+                "i.e. whether the mean itself is still moving"]
+    out += ["\n== Settings =="]
+    if config.engine == "mlip":
+        out += [f"engine: mlip    mode: {config.mode}    model: {config.mlip.model}"]
+    else:
+        out += settings_lines(config)
+    result = replay.crystal
+    if result is not None:
+        out += ["\nThe results of the crystal are complete: only an isolated atom failed."]
+        out += equilibrium_lines(result) + eos_lines(result) if config.engine == "mlip" \
+            else crystal_lines(config, result)
+    out += progress_lines(replay)
+    out += ["", f"plots of what is complete: XBulk plot {config.run_folder}"]
+    return "\n".join(out + cost_lines(config)) + "\n"
+
+
+def failed_path(config):
+    """<run folder>/<prefix>_failed.txt. Removed by "XBulk run" (cli.cmd_run): it is
+    there only while the last start of the run is a failure."""
+    return config.run_folder / f"{config.prefix}_failed.txt"
+
+
+def write_failed(config, replay, failure):
+    """Write <prefix>_failed.txt (failed_text) and return its path. Used by
+    workflow.advance."""
+    path = failed_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(failed_text(config, replay, failure))
+    return path
 
 
 def results_path(config):

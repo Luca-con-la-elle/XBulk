@@ -185,8 +185,8 @@ spin-orbit part: for heavy elements this can fail (the Au atom with nspin = 2 st
 first diagonalization): use spin noncollinear with such pseudopotentials.
 The results file gives the errors from the cutoff and
 from the k-points, the moment pw.x found and the shortest distance to an image. The box is
-not converged: change `image_distance` and run again with the same prefix (only the atoms are
-recomputed).
+not converged: change `image_distance`, delete the `6_atoms` folder of the run and run again with the same
+prefix (only the atoms are recomputed).
 
 ## 3. The job script (`cluster`)
 
@@ -284,7 +284,9 @@ restarts after `max_seconds` do not count). A calculation that FAILED after `max
 restarts goes on from where it is at the next `XBulk run` (give more `--time` or a larger
 `max_restarts`).
 
-The FAILED line says why (2026-12-16): for an scf, which one, its best and last
+The run stops when the calculations of the same group still in the queue have ended, and
+writes **`<prefix>_failed.txt`** (section 5). XBulk changes nothing by itself: read it, change
+the input, `XBulk run` again. The FAILED line says why (2026-12-16): for an scf, which one, its best and last
 accuracy against the `conv_thr` in force (and whether the relax had lowered it: `upscale`),
 stagnating or still improving; for a relax, what stopped the bfgs (nstep, pw.x gave up, the
 scf, max_seconds) and its last energy and gradient errors; without JOB DONE or without
@@ -307,6 +309,18 @@ These things besides the folders of the calculations:
   included), *running* (time with at least one pw.x run active: parallel runs counted once)
   and *compute* (the sum of the pw.x runs: what your allocation pays, × the GPUs or cores of
   your job script), from pw.x's own start / end stamps.
+- **the failure**, if the run stops: `<run_dir>/<prefix>/<prefix>_failed.txt` instead of the results
+  (removed by the next `XBulk run`): the cause; the diagnosis of each calculation that failed;
+  everything completed. If only an isolated atom failed, all the results of the crystal are there
+  (and E_coh, if the atoms at the chosen cutoff are good). The diagnosis takes the **last quarter**
+  of the iterations of the scf (or of the bfgs steps of a relax), for the energy and for the pressure
+  of a vc-relax: the *mean*; *sigma*, the standard deviation; the *drift*, mean of the second half
+  of that window minus mean of the first half. A drift smaller than sigma: the value swings around
+  a fixed mean (a noise floor, more iterations do not help); larger: the mean itself is still
+  moving. For a vc-relax whose final scf stays above `press_conv_thr` it compares the last bfgs step
+  with the final scf (the same cell computed twice): the noise of the pressure.
+- **spin and pseudopotentials**, always, in both files: nr or sr go with spin `none` / `collinear`,
+  fr with `noncollinear`; a NOTE if yours do not (XBulk only says it).
 - **the plots**: `<run_dir>/<prefix>/plots/<prefix>_<phase>_<what>.pdf`, one per sweep and
   per quantity, named after what it shows: `dE_vs_ecut`, `dP_vs_ecut`, `dE_vs_k`, `dP_vs_k`
   (|E − E(last)| and |P − P(last)| against the parameter, as the notebooks; for the k-points N on
@@ -326,7 +340,7 @@ These things besides the folders of the calculations:
 - **the log**: `~/.xbulk/xbulk.log`, one file for all runs, one line per event:
 
   ```
-  2026-12-12 10:00:00 | Au | Au | Au.upf | 1_ecut | Au_ecut_50_a_4.0800_k_6_6_6 | SUBMIT 1000_0
+  2026-12-12 10:00:00 | Au | Au | Au.upf | 1_ecut | ecut_50_k_6_6_6 | SUBMIT 1000_0
   time                | run| elements | pseudopotentials | phase | calculation | event
   ```
 
@@ -350,7 +364,7 @@ plots/                      the plots
 6_atoms/                    the isolated atoms (cohesive energy)
 <phase>/<name>/<name>.pwi, <name>.pwo     one folder per calculation
 <phase>/slurm-<job>_<task>.out            SLURM's output of each task
-<prefix>_results.txt
+<prefix>_results.txt        or <prefix>_failed.txt
 <prefix>.log                the log of this run
 ```
 
@@ -358,8 +372,12 @@ pw.x's own files (its `outdir`) are not in the run folder but in
 `<outdir>/<prefix>/<phase>/<name>/`, one folder per calculation. XBulk never removes them:
 put `outdir` on a filesystem that cleans itself (`$SCRATCH`), or remove them yourself.
 
-The name of a calculation says what it is: `Au_ecut_70_a_4.0800_k_8_8_8_vc-relax`
-(prefix, cutoff, cell, grid, kind; nothing for scf). Use a new `prefix` for a new run.
+The name of a calculation (its folder, its files, pw.x's `prefix`) says only what tells it from the
+others of its phase: `ecut_70_k_8_8_8` (sweeps, rechecks), `vc-relax-all_1` (`_2`: repeated),
+`relax`, `V_16.9793` (E(V) point, Å³ per cell), `vc-relax-shape`, `Au_ecut_70` (isolated atom). Short
+because pw.x cuts its paths at 256 characters: keep `outdir` and `prefix` short too.
+**Use a new `prefix` for a new or changed input**: a good calculation with the same name is kept
+as it is, and XBulk does not check that its input was the same.
 
 ## 6. Engine mlip: a machine-learning potential
 
@@ -449,7 +467,7 @@ other; its output (one line per calculation) is `<phase>/slurm-<job>_0.out`. Sho
 | 5 at V₀, recheck | the mode's calculations, 3 scf | the mode's calculations, 1 scf (E_bulk) |
 | 6 isolated atoms | a box, the free atom by pw.x | ONE atom without a cell |
 | files of a calculation | `<name>.pwi`, `<name>.pwo` | `<name>.json`, `<name>.mlo` |
-| names | `Au_ecut_70_a_4.0800_k_8_8_8_vc-relax` | `Au_mlip_a_4.0800_vc-relax` |
+| names | `ecut_70_k_8_8_8`, `Au_ecut_70` | `scf`, `Au` (the others are the same) |
 
 - **Relaxes**: the same criteria as pw.x, from your `thresholds`: every force component
   below `forc_conv_thr`, the energy change of the last step below `etot_conv_thr`, and for a
