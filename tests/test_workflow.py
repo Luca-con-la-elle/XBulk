@@ -274,7 +274,8 @@ def test_log_lines(make_config, cluster):
     assert log.active_runs() == {"Au": "/x/Au.yaml"}
     advance(config, log, dict(cluster.queue), run=cluster)
     lines = log.path.read_text().splitlines()
-    fields = lines[1].split(" | ")
+    assert lines[1].split(" | ")[5] == "-" and " | SENDING ecut_50_" in lines[1]
+    fields = lines[2].split(" | ")
     assert fields[1:5] == ["Au", "Au", "Au.upf", "1_ecut"]
     assert fields[5].startswith("ecut_50_") and fields[6] == "SUBMIT 1000_0"
     assert Log().submitted_jobs("Au") == ["1000"]

@@ -97,6 +97,18 @@ responsibility of the input to the user.
   not restarted. Checked on the cluster (vdw_prove, 2026-12-16): pw.x numbers the scf iterations
   on across a restart (#489 → #979) but counts electron_maxstep and nstep per job; the user's
   decision (2026-12-17): they keep pw.x's meaning, only `max_restarts` caps a calculation.
+  Restarts without progress stop the run (user, 2026-12-30; `diagnosis.no_progress`,
+  `Replay.stalled`): no scf finished in the jobs since the last RUN START, ≥ `electron_maxstep`
+  iterations in all, stagnating (`parser.stagnating`). Not a cap on the iterations: one that
+  improves goes on. On XSurf's surf_Fe_110_soc: 2 jobs instead of 11.
+- **A node where MPI does not start** (user, 2026-12-30): only reported, with the node and
+  `--exclude` as advice (`slurm.start_failure`, `Failure.advice`); no automatic retry.
+- **No double submission** (user, 2026-12-30; XSurf's surf_Fe_001 was submitted twice when sbatch
+  took more than the 60 s timeout): `SENDING <names>` in the log before sbatch, `SUBMIT` after. A
+  SENDING without its SUBMIT (`log.Log.unconfirmed`) is resolved before anything else
+  (`Replay.recover`, `workflow.confirm`, `slurm.find`): job found by name in squeue or by its
+  slurm-*.out, with an id higher than the last one logged; else Wait, and after
+  `workflow.LOST_AFTER` = 300 s the same group again. Still no state file and no sacct.
 
 ## 2. The sequence (`workflow.py`)
 
@@ -413,8 +425,8 @@ Tests: `pytest` (a fake cluster and a fake pw.x following a Birch–Murnaghan mo
 
 ## 5. Known limits
 
-- The daemon killed between `sbatch` and the `SUBMIT` line of the log: that group is submitted
-  again at the next beat (for the error-handling phase).
+- A refusal of sbatch looks like a sbatch without an answer (its error does not prove that the job
+  was not taken): it is tried again every 5 minutes, not at every beat.
 - `relax+scf`: the E(V) points keep the relaxed crystal coordinates; if symmetry does not fix them,
   B₀ is too large (use a vc-relax mode).
 - `pseudo_dir` is written in the inputs as an absolute path of the machine that writes them: run

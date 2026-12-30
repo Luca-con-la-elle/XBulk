@@ -125,6 +125,15 @@ JOB_DONE = "JOB DONE."
 # ------------------------------------------------------------- data container
 
 @dataclass(frozen=True)
+class OpenScf:
+    """The scf that max_seconds interrupted (_open_scf): a restart goes on with it.
+    One value per iteration. Used by diagnosis.no_progress."""
+    accuracies: tuple              # Ry, "estimated scf accuracy"
+    energies: tuple                # eV
+    threshold: float | None        # Ry, the conv_thr in force
+
+
+@dataclass(frozen=True)
 class PwOutput:
     """Everything read from one pw.x output. Made by parse_text.
 
@@ -166,6 +175,7 @@ class PwOutput:
     failed_scf_energies: tuple = ()  # eV, one per iteration of the scf that did not converge
                                    # (diagnosis.scf_lines); () if every scf converged
     g_vectors: tuple = ()          # G-vectors of the density, every time pw.x builds them
+    open_scf: OpenScf | None = None  # the scf interrupted by max_seconds; None if none was
     started: datetime | None = None  # pw.x's start stamp (output.cost_lines)
     ended: datetime | None = None  # pw.x's end stamp; None if it was killed
     engine: str = "pw.x"           # who computed it: "pw.x", or "mlip" when made by
@@ -350,6 +360,34 @@ def _failed_scf(text):
     return max(text.rfind(SCF_START, 0, end), 0), end, failures[-1]
 
 
+def _threshold(text, end):
+    """The conv_thr (Ry) in force at position `end` of the text: the last one lowered by
+    the relax, else the input's; None if not printed. Used by scf_diagnosis, _open_scf."""
+    lowered = _last(NEW_THRESHOLD, text[:end])
+    return lowered if lowered is not None else _last(START_THRESHOLD, text[:end])
+
+
+def _open_scf(text):
+    """The OpenScf of a run stopped by max_seconds in the middle of an scf: the last
+    "Self-consistent Calculation", if no final energy ("!") follows it. None if the run
+    was not stopped by max_seconds, or was between two scf. Used by parse_text."""
+    begin = text.rfind(SCF_START)
+    if TIME_LIMIT not in text or begin < 0 or ENERGY.search(text, begin):
+        return None
+    return OpenScf(tuple(float(a.replace("D", "E")) for a in ACCURACY.findall(text, begin)),
+                   tuple(float(e.replace("D", "E")) * Ry
+                         for e in ITERATION_ENERGY.findall(text, begin)),
+                   _threshold(text, len(text)))
+
+
+def stagnating(accuracies):
+    """True if an scf has stopped improving: the best accuracy of the second half of its
+    iterations is no 10x better than the first half's. False with fewer than 4. Used by
+    scf_diagnosis and diagnosis.no_progress."""
+    half = len(accuracies) // 2
+    return len(accuracies) >= 4 and min(accuracies[half:]) >= 0.1 * min(accuracies[:half])
+
+
 def scf_diagnosis(text):
     """Why the last scf that did not converge failed, in one line, or None if
     every scf converged (2026-12-16: "an scf did not converge" alone did not
@@ -368,8 +406,7 @@ def scf_diagnosis(text):
     begin, end, failure = failed
     accuracies = [float(a.replace("D", "E")) for a in ACCURACY.findall(text, begin, end)]
     start = _last(START_THRESHOLD, text[:end])
-    lowered = _last(NEW_THRESHOLD, text[:end])
-    threshold = lowered if lowered is not None else start
+    threshold = _threshold(text, end)
     which = len(ENERGY.findall(text, 0, end)) + 1
     parts = [f"scf {which}, {failure[1]} iterations"]
     if accuracies:
@@ -380,11 +417,8 @@ def scf_diagnosis(text):
             note += f" (lowered by the relax from {start:.1e}: upscale)"
         parts.append(note)
     if len(accuracies) >= 4:
-        half = len(accuracies) // 2
-        if min(accuracies[half:]) >= 0.1 * min(accuracies[:half]):
-            parts.append(f"stagnating: no gain in the last {len(accuracies) - half} iterations")
-        else:
-            parts.append("still improving")
+        parts.append(f"stagnating: no gain in the last {len(accuracies) - len(accuracies) // 2} "
+                     "iterations" if stagnating(accuracies) else "still improving")
     return "; ".join(parts)
 
 
@@ -470,6 +504,7 @@ def parse_text(text, calculation="scf"):
             float(e.replace("D", "E")) * Ry
             for e in ITERATION_ENERGY.findall(text, failed[0], failed[1])),
         g_vectors=tuple(int(g) for g in G_VECTORS.findall(text)),
+        open_scf=_open_scf(text),
         started=_stamp(*start.groups()) if (start := STARTED.search(text)) else None,
         ended=_stamp(end[2], end[1]) if (end := ENDED.search(text)) else None,
     )

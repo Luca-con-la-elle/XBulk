@@ -23,6 +23,7 @@ kind "unconverged": an scf that swings for 40 iterations and stops (unconverged)
 """
 
 import re
+import subprocess
 from pathlib import Path
 
 import numpy as np
@@ -152,7 +153,8 @@ def fake_output(model, inp, reference, kind="ok"):
     """Text of a pw.x output for the input inp, following model.
     reference: the starting cell (its orientation and shape, for a vc-relax).
     kind: "ok", "error" (a pw.x error, tests/data/input_error.pwo), "timeout"
-    or "stagnating" (stopped by max_seconds, module docstring)."""
+    or "stagnating" (stopped by max_seconds, module docstring), or "stuck" (stopped by
+    max_seconds in the middle of an scf that does not improve: 300 iterations)."""
     if kind == "error":
         return (DATA / "input_error.pwo").read_text()
     if kind in ("timeout", "stagnating"):
@@ -163,6 +165,9 @@ def fake_output(model, inp, reference, kind="ok"):
         return "\n".join(lines) + "\n"
     if kind == "unconverged":
         return unconverged(len(inp["atoms"]))
+    if kind == "stuck":
+        return "\n".join(unconverged(len(inp["atoms"]), 300).splitlines()[:-2]
+                         + ["     Maximum CPU time exceeded", "   JOB DONE."]) + "\n"
     if inp["atom"]:                       # an isolated atom (step 6)
         offset = model.offset(inp["ecutwfc"], inp["kpoints"], abs(np.linalg.det(inp["cell"])))
         lines = ["     number of atoms/cell      =            1",
@@ -244,12 +249,21 @@ class FakeCluster:
         self.submitted = []                # (job name, [names])
         self.cancelled = []                # job ids given to scancel
         self.squeue_fails = False
+        self.sbatch = []                   # what the next sbatch do, one each: "ok", "slow" (the job
+                                           # is taken but sbatch does not answer in time), "lost"
+                                           # (no answer and no job), "killed" (taken, then the
+                                           # daemon is killed); empty: "ok"
+        self.names = {}                    # job -> its name, for squeue --name
         self.groups = {}                   # "<job>_0" -> (phase folder, names): engine mlip
 
     def __call__(self, command, **kwargs):
         if command[0] == "squeue":
             if self.squeue_fails:
                 return _answer(code=1, stderr="slurm_load_jobs error: Socket timed out")
+            name = next((a[len("--name="):] for a in command if a.startswith("--name=")), None)
+            if name is not None:                                      # slurm.find
+                return _answer("".join(f"{k}\n" for k in self.queue
+                                       if self.names[k.split("_")[0]] == name))
             return _answer("".join(f"{k}|{v}\n" for k, v in self.queue.items()))
         if command[0] == "scancel":
             self.cancelled += command[1:]
@@ -257,10 +271,23 @@ class FakeCluster:
                           if k.split("_")[0] not in command[1:]}
             return _answer()
         assert command[0] == "sbatch", command
+        how = self.sbatch.pop(0) if self.sbatch else "ok"
+        if how == "lost":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        answer = self.take(command)
+        if how == "slow":
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        if how == "killed":
+            raise KeyboardInterrupt
+        return answer
+
+    def take(self, command):
+        """An sbatch that SLURM accepts: the job in the queue, its id as answer."""
         options = dict(a[2:].split("=", 1) for a in command[1:-1] if "=" in a)
         names = options["export"].split("XBULK_NAMES=")[1].split(":")
         job = str(self.next_id)
         self.next_id += 1
+        self.names[job] = options["job-name"]
         folder = Path(options["chdir"])
         if (folder / names[0] / f"{names[0]}.json").exists():     # engine mlip
             assert options["array"] == "0-0"
@@ -277,8 +304,12 @@ class FakeCluster:
     def finish(self, model, reference, kind=lambda folder: "ok"):
         """Run every task in the queue: kind(folder) -> "ok" | "error" |
         "timeout" | "stagnating" (fake_output) | "lost" (no output at all, as a
-        node that died)."""
+        node that died) | "node" (MPI did not start: an empty output)."""
         for key in list(self.queue):
+            job, task = key.split("_")
+            place = self.groups[key][0] if key in self.groups else self.tasks[key].parent
+            said = place / f"slurm-{job}_{task}.out"               # SLURM's own output
+            said.write_text("")
             if key in self.groups:                 # engine mlip: the whole group
                 phase, names = self.groups[key]
                 if kind(phase / names[0]) != "lost":
@@ -287,7 +318,10 @@ class FakeCluster:
                 continue
             folder = self.tasks[key]
             what = kind(folder)
-            if what != "lost":
+            if what == "node":
+                said.write_text((DATA / "mpi_not_started.txt").read_text())
+                (folder / f"{folder.name}.pwo").write_text("")
+            elif what != "lost":
                 inp = read_input(folder / f"{folder.name}.pwi")
                 (folder / f"{folder.name}.pwo").write_text(fake_output(model, inp, reference, what))
             del self.queue[key]

@@ -14,8 +14,8 @@ import yaml
 from XBulk.config import load_config
 from XBulk.log import Log
 from XBulk.output import results_path
-from XBulk.slurm import write_job_script
-from XBulk.workflow import Replay
+from XBulk.slurm import SlurmError, write_job_script
+from XBulk.workflow import Replay, advance
 from conftest import run_to_end
 
 V0_EMT = 4.056 ** 3 / 4            # A^3/atom
@@ -137,3 +137,20 @@ def test_error_of_the_model_fails_the_run(make_mlip, cluster):
                                   "positions_crystal": [["Fe", 0, 0, 0]]})
     status, why, _ = run_to_end(config, cluster, model=None)
     assert status == "failed" and "mlip error: NotImplementedError" in why
+
+
+@pytest.mark.parametrize("ended", [False, True])
+def test_job_taken_without_an_answer(make_mlip, cluster, ended):
+    """sbatch too slow (tests/test_recover.py): the one task found is every name's."""
+    config = make_mlip()
+    cluster.sbatch = ["ok", "slow"]
+    advance(config, Log(), {}, run=cluster)
+    cluster.finish(None, None)
+    with pytest.raises(SlurmError):
+        advance(config, Log(), {}, run=cluster)
+    if ended:
+        cluster.finish(None, None)
+    assert run_to_end(config, cluster, model=None)[0] == "done"
+    submits = [e for _, ph, _, e in Log().entries if ph == "4_eos_p1" and e.startswith("SUBMIT")]
+    assert submits == ["SUBMIT 1001_0"] * 7
+    assert [job for job, _ in cluster.submitted].count("XB_Au_4_eos_p1") == 1

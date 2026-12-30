@@ -89,6 +89,10 @@ user guide in README.md.
 - 2026-12-28: all committed and pushed (bd1b47d). On leonardo: mlip_Au_emt / _minimal / _mace DONE (MACE on
   cuda); every input of TESI/prove_XBulk/limits launched (running). Status and open points: PLAN.md section 6
   and TESI/prove_XSurf/NOTES_2026-12-28.md (read it first next session).
+- 2026-12-30 (user, as XSurf, from the analysis of the limits runs): no double submission (`SENDING`
+  in the log, `Log.unconfirmed`, `slurm.find`, `Replay.recover`), a node where MPI does not start is
+  reported (`slurm.start_failure`), restarts without progress stop (`diagnosis.no_progress`,
+  `Replay.stalled`); tests/test_recover.py. Awaiting the user's commit.
 - Run on leonardo since 2026-12-14 (TESI/prove_XBulk: Au, graphite, Si DONE). Not run with a real
   pw.x yet: tags (`prove_XBulk/limits/lim_Cr_afm.yaml`), extensions of 3 points.
 - Then the error-handling phase: which errors pw.x / SLURM really give, a few automatic retries

@@ -19,6 +19,10 @@ One line per event:
 - calculation events: "SUBMIT <job>_<task>" ("SUBMIT <job>_<task> restart <k>" for
   the k-th restart of a calculation stopped by max_seconds), "RUNNING", "OK", "FAILED <why>";
   the phase is the folder of the calculation (workflow.py), the point its name;
+- "SENDING <name1>:restart <k> <name2>:..." (a phase, point "-"): the job array of these
+  calculations is about to be given to sbatch. Their SUBMIT lines follow when sbatch has
+  answered; if they do not (sbatch too slow, daemon killed), nobody knows whether SLURM took the
+  job: the workflow looks for it before anything else (Log.unconfirmed, workflow.Replay.recover);
 - "ERROR <why>": a run that cannot be advanced (e.g. its YAML cannot be read),
   written once by the daemon; the run stays active and is tried at every beat;
 - messages of the daemon itself (Log.note): prefix "-", phase "daemon".
@@ -34,12 +38,25 @@ text of an event has its "|" replaced.
 """
 
 import os
+from dataclasses import dataclass, field
 from datetime import datetime
 import time
 from pathlib import Path
 
 SEPARATOR = " | "
+STAMP = "%Y-%m-%d %H:%M:%S"     # the time of a line
 NO_POINT = "-"                  # phase and point of the run events
+
+
+@dataclass
+class Sending:
+    """A job array given to sbatch without the SUBMIT lines of all its calculations
+    (Log.unconfirmed). Used by workflow.confirm and workflow.Replay.recover."""
+    time: datetime                 # of the SENDING line
+    newest: int                    # the highest job id the run had logged before it (0: none)
+    job: str | None = None         # the job, if some of its SUBMIT lines were written
+    tasks: dict = field(default_factory=dict)    # {name: (task, " restart <k>" or "")} of the
+                                   # calculations still without SUBMIT
 
 
 class _NoRun:
@@ -91,7 +108,7 @@ def times(prefix, path=None):
         if len(fields) != 7 or fields[1] != prefix:
             continue
         try:
-            stamp = datetime.strptime(fields[0], "%Y-%m-%d %H:%M:%S")
+            stamp = datetime.strptime(fields[0], STAMP)
         except ValueError:
             continue
         if fields[6].startswith("RUN START") and start is None:
@@ -109,17 +126,19 @@ class Log:
     def __init__(self, path=None):
         self.path = Path(path) if path else default_path()
         self.entries = []                  # (prefix, phase, point, event), in order
+        self.stamps = []                   # the time of each entry, as written (unconfirmed)
         if self.path.exists():
             for line in self.path.read_text(errors="replace").splitlines():
                 fields = line.split(SEPARATOR)
                 if len(fields) == 7:
                     self.entries.append((fields[1], fields[4], fields[5], fields[6]))
+                    self.stamps.append(fields[0])
 
     def write(self, config, phase, point, event):
         """Append one line to the global log and to the run's log (run_log_path):
         config gives prefix, elements, potentials (potentials) and the run folder."""
         event = event.replace("|", "/").replace("\n", " ")
-        fields = [time.strftime("%Y-%m-%d %H:%M:%S"), config.prefix, ",".join(config.elements),
+        fields = [time.strftime(STAMP), config.prefix, ",".join(config.elements),
                   potentials(config), phase, point, event]
         line = SEPARATOR.join(fields) + "\n"
         for path in (self.path, run_log_path(config)):
@@ -128,6 +147,13 @@ class Log:
                 with path.open("a") as file:
                     file.write(line)
         self.entries.append((config.prefix, phase, point, event))
+        self.stamps.append(fields[0])
+
+    def sending(self, config, phase, notes):
+        """The line written just before sbatch (module docstring). notes: {name: " restart
+        <k>" or ""} in the order of the tasks. Used by workflow.Replay._submit."""
+        self.write(config, phase, NO_POINT, "SENDING " + ":".join(
+            f"{note.strip()} {name}".strip() for name, note in notes.items()))
 
     def note(self, text):
         """A message of the daemon itself, of no run (e.g. squeue failed):
@@ -180,6 +206,37 @@ class Log:
         return sum(1 for i, (p, ph, pt, event) in enumerate(self.entries)
                    if i > since and p == prefix and ph == phase and pt == point
                    and event.startswith("SUBMIT ") and " restart " in event)
+
+    def jobs(self, prefix, phase, point, since=-1):
+        """How many jobs of a calculation (restarts or not) were submitted after the
+        entry `since` (Log.last_start). Used by workflow.Replay.stalled."""
+        return sum(1 for i, (p, ph, pt, event) in enumerate(self.entries)
+                   if i > since and p == prefix and ph == phase and pt == point
+                   and event.startswith("SUBMIT "))
+
+    def unconfirmed(self, prefix):
+        """{phase: Sending} of the job arrays of a run whose SENDING line is not followed
+        by the SUBMIT of every calculation; {} almost always. Only the last SENDING of a
+        phase counts: a new one is written when the old job was given up for lost. Used by
+        workflow.Replay.recover and cli.cmd_stop."""
+        pending, newest = {}, 0
+        for stamp, (p, phase, point, event) in zip(self.stamps, self.entries):
+            if p != prefix:
+                continue
+            if event.startswith("SENDING "):
+                pending[phase] = Sending(datetime.strptime(stamp, STAMP), newest)
+                for task, text in enumerate(event[len("SENDING "):].split(":")):
+                    note, _, name = text.rpartition(" ")
+                    pending[phase].tasks[name] = (task, f" {note}" if note else "")
+            elif event.startswith("SUBMIT "):
+                job = event.split()[1].partition("_")[0]
+                newest = max(newest, int(job))
+                if phase in pending:
+                    pending[phase].job = job
+                    pending[phase].tasks.pop(point, None)
+                    if not pending[phase].tasks:
+                        del pending[phase]
+        return pending
 
     def active_runs(self):
         """{prefix: yaml path} of the runs whose last run event is RUN START."""

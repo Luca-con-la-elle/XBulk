@@ -792,6 +792,9 @@ def failed_text(config, replay, failure):
     for f in failure.failures:
         out += [f"{f.phase}/{f.name}: {f.why}"]
         out += diagnosis.lines(f.output, config.energy_tol, press_tol)
+    # once each: the calculations of a group often fail on the same node
+    for advice in dict.fromkeys(f.advice for f in failure.failures if f.advice):
+        out += ["  " + line for line in advice.splitlines()]
     if failure.chain:
         out += [""] + diagnosis.pressure_lines(failure.chain, press_tol)
     if any(f.output is not None and not (f.output.scf_converged and f.output.relax_converged

@@ -8,8 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from XBulk.slurm import (TASK_LINES, SlurmError, cancel, job_script, queue, submit, task_state,
-                         write_job_script)
+from XBulk.slurm import (SBATCH_TIMEOUT, TASK_LINES, TIMEOUT, SlurmError, cancel, job_script, queue,
+                         start_failure, submit, task_state, write_job_script)
+
+from conftest import DATA
 
 SCRIPT = """#!/bin/bash
 #SBATCH --account=ABC
@@ -198,3 +200,33 @@ def test_child_process_knows_the_variables_are_ours(tmp_path):
                             "capture_output=True, text=True).stdout)"],
                            env=env, capture_output=True, text=True, check=True).stdout.split()
     assert first[0] == first[1] == "OPENBLAS_NUM_THREADS,MKL_NUM_THREADS,OMP_NUM_THREADS"
+
+
+@pytest.mark.parametrize("name, node", [("mpi_not_started.txt", "lrdn2354"), ("mpi_abort.txt", None)])
+def test_start_failure(tmp_path, name, node):
+    """The real outputs of prove_XSurf/limits: MPI that could not start on a node, and a
+    pw.x that stopped by itself (MPI_ABORT), which is not a failure of the node."""
+    assert start_failure(tmp_path, 7, 0) is None                       # no file
+    (tmp_path / "slurm-7_0.out").write_text((DATA / name).read_text())
+    found = start_failure(tmp_path, 7, 0)
+    if node is None:
+        assert found is None
+        return
+    why, advice = found
+    assert why == ("pw.x never started: MPI failed to start on node lrdn2354 "
+                   "(PMIX ERROR: OUT-OF-RESOURCE)")
+    assert "#SBATCH --exclude=lrdn2354" in advice
+
+
+def test_start_failure_of_a_node_that_died(tmp_path):
+    (tmp_path / "slurm-7_0.out").write_text(
+        "slurmstepd: error: *** JOB 7 ON n12 CANCELLED AT 2026-12-29T10:00:00 DUE TO NODE FAILURE, "
+        "SEE SLURMCTLD LOG FOR DETAILS ***\n")
+    assert start_failure(tmp_path, 7, 0)[0] == \
+        "pw.x never started: the node failed on node n12 (NODE FAILURE)"
+
+
+def test_sbatch_has_more_time_than_squeue():
+    run = FakeRun("1234\n")
+    submit("job.sh", "/x", "XB_Au", ["a"], run=run)
+    assert run.kwargs["timeout"] == SBATCH_TIMEOUT > TIMEOUT

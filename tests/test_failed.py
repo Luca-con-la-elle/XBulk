@@ -142,3 +142,14 @@ def test_relativity_lines(make_config, tmp_path, spin, kind, compatible):
     text = "\n".join(relativity_lines(config))
     assert text.endswith(": compatible") == compatible
     assert ("NOTE" in text and "NOT compatible" in text) != compatible
+
+
+def test_nodes_where_mpi_does_not_start(make_config, cluster):
+    """The cause names the node, the advice is given once; nothing is submitted again."""
+    config = make_config()
+    status, why, _ = run_to_end(config, cluster, Model(), kind=lambda folder: "node")
+    assert status == "failed" and "never started: MPI failed to start on node lrdn2354" in why
+    text = failed_path(config).read_text()
+    assert text.count("(PMIX ERROR: OUT-OF-RESOURCE)") == 4
+    assert text.count("#SBATCH --exclude=lrdn2354") == 1
+    assert len(cluster.submitted) == 1

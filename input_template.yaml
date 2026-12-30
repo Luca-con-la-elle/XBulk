@@ -590,7 +590,9 @@ outdir:
 # output with "convergence NOT achieved" (it would only stagnate again: change
 # mixing or conv_thr instead). After max_restarts the run
 # stops (FAILED); a new "XBulk run" goes on restarting from where the
-# calculation is. 0: no restarts. Restarts do not count in max_extra.
+# calculation is. It also stops, before max_restarts, when the jobs since the last
+# "XBulk run" all worked on the same scf without improving it (electron_maxstep
+# iterations in all). 0: no restarts. Restarts do not count in max_extra.
 # 10 x 2-hour jobs = ~20 hours of one calculation (user, 2026-12-17).
 max_restarts: 10
 

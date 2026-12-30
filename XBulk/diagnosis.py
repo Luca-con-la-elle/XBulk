@@ -15,9 +15,11 @@ bfgs steps of a relax that did not. For this window:
 """
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
+
+from .parser import stagnating
 
 FRACTION = 0.25          # the part of the series that is looked at, from its end
 MIN_POINTS = 4           # at least this many values; a shorter series has no statistics
@@ -69,6 +71,31 @@ def _energy_lines(values, n_atoms, energy_tol, what):
             f"    sigma {sigma:.3g}, drift {drift:+.3g}, mean |step| {step:.3g}   "
             f"(energy_meV_atom {energy_tol:g}: {size})",
             f"    {verdict}"]
+
+
+def no_progress(outputs, maxstep):
+    """Is a calculation restarted after every max_seconds still going somewhere? outputs: the
+    parser.PwOutput of its jobs, in order. (why, output) if not, None if a restart
+    makes sense (user, 2026-12-30; prove_XSurf/limits/surf_Fe_110_soc: 11 jobs, ~40 GPU
+    hours, on two scf that could not converge).
+    Not going anywhere: no job finished an scf, so all of them worked on the same one; it
+    has had at least maxstep (electron_maxstep) iterations in all; and it is stagnating
+    (parser.stagnating). An scf that improves goes on for as long as it needs.
+    output: the last job as an scf that did not converge, with the energies of the
+    iterations of every job, for scf_lines. Used by workflow.Replay.stalled."""
+    parts = [o.open_scf for o in outputs]
+    if any(o.energies for o in outputs) or None in parts:
+        return None
+    accuracies = [a for part in parts for a in part.accuracies]
+    if len(accuracies) < maxstep or not stagnating(accuracies):
+        return None
+    threshold = parts[-1].threshold
+    why = (f"no progress: {len(parts)} job(s) on the same scf, {len(accuracies)} iterations "
+           f"(electron_maxstep {maxstep}), best accuracy {min(accuracies):.1e} Ry"
+           + (f", conv_thr {threshold:.1e} Ry" if threshold is not None else "")
+           + f"; no gain in the last {len(accuracies) - len(accuracies) // 2} iterations")
+    return why, replace(outputs[-1], scf_converged=False,
+                        failed_scf_energies=tuple(e for part in parts for e in part.energies))
 
 
 def scf_lines(output, energy_tol):

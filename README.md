@@ -220,6 +220,10 @@ cluster: |
   output is kept as `<name>.part<k>.pwo`. So keep jobs short (they wait less in the queue): a
   long vc-relax is simply done in pieces. An output with "convergence NOT achieved" is NOT
   restarted (it would stagnate again): the run stops and you change mixing or `conv_thr`.
+  Restarts that lead nowhere stop earlier than `max_restarts` (2026-12-30): if no job since the
+  last `XBulk run` finished an scf, that scf has had at least `electron_maxstep` iterations in
+  all, and the second half of them is no 10 times better than the first, the run ends as
+  `FAILED no progress: ...`. An scf that improves always goes on.
 - The script is written to `<run folder>/job.sh`: look at it if a job does not start.
 
 ## 4. Run
@@ -273,6 +277,13 @@ to restart it automatically, add to `crontab -e`:
 
 Ask the administrators whether a light persistent process on the login node is allowed.
 
+**Jobs sent twice, never** (2026-12-30): before `sbatch` the log gets a line `SENDING <names>`, and
+the `SUBMIT` lines when `sbatch` has answered. If it does not answer within 120 s, or the daemon is
+killed in between, SLURM may have taken the job anyway: the next beats look for it (in `squeue` by
+name, or in the new `slurm-<job>_<task>.out`) and write its `SUBMIT` lines. Only a job that nobody
+has seen for 5 minutes is sent again. `XBulk stop` cancels such a job too, or says that it could not
+find it.
+
 ### When something fails
 
 A calculation that ends without a good output (pw.x error, not converged, killed, no
@@ -291,6 +302,9 @@ accuracy against the `conv_thr` in force (and whether the relax had lowered it: 
 stagnating or still improving; for a relax, what stopped the bfgs (nstep, pw.x gave up, the
 scf, max_seconds) and its last energy and gradient errors; without JOB DONE or without
 output, the line of `slurm-<job>_<task>.out` that says why (time limit, memory, crash).
+When pw.x never started because MPI could not start on its node (2026-12-30: an empty `.pwo`),
+it says so and names the node, and `<prefix>_failed.txt` adds what you can do
+(`#SBATCH --exclude=<node>`): it is not a result of the calculation. Nothing is tried again by itself.
 
 ## 5. What you get
 

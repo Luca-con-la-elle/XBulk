@@ -55,14 +55,20 @@ def cmd_run(args, run=subprocess.run):
 
 
 def cmd_stop(args, run=subprocess.run):
-    """XBulk stop: cancel the jobs of the run that are still in the queue."""
+    """XBulk stop: cancel the jobs of the run that are still in the queue, also the ones
+    sbatch has not confirmed (log.Log.unconfirmed; workflow.confirm writes their SUBMIT)."""
     config = load_config(args.file)
     log = Log()
+    lost = [phase for phase, sending in log.unconfirmed(config.prefix).items()
+            if not workflow.confirm(config, log, phase, sending, run)]
     queued = {key.split("_")[0] for key in slurm.queue(run=run)}
     jobs = [job for job in log.submitted_jobs(config.prefix) if job in queued]
     slurm.cancel(jobs, run=run)
     log.run_event(config, "STOP")
     print(f"{config.prefix}: stopped, {len(jobs)} job(s) cancelled; XBulk run to restart it")
+    for phase in lost:
+        print(f"  the last job of {phase} was sent but never confirmed by sbatch: check with "
+              f"squeue --me --name={workflow.job_name(config, phase)}")
     return 0
 
 

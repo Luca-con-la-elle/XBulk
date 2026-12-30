@@ -26,8 +26,9 @@ its .pwo); a squeue that fails raises SlurmError, never an empty answer, so a
 running task is never taken for ended.
 
 Every function takes `run` (default subprocess.run) so the tests can play
-SLURM. Used by workflow.py (submit, task_state), daemon.beat (queue, once
-per beat for all runs) and cli.py (write_job_script, queue and cancel).
+SLURM. Used by workflow.py (submit, find, task_state, task_report, start_failure),
+daemon.beat (queue, once per beat for all runs) and cli.py (write_job_script, queue
+and cancel).
 """
 
 import getpass
@@ -45,8 +46,15 @@ JOB_SCRIPT = "job.sh"
 TASK_LINES = ('XBULK_NAME=$(echo "$XBULK_NAMES" | cut -d: -f$((SLURM_ARRAY_TASK_ID+1)))\n'
               'cd "$XBULK_NAME"\n')
 
-# Seconds a SLURM command may take before it counts as failed.
+# Seconds squeue and scancel may take before they count as failed.
 TIMEOUT = 60
+# The same for sbatch, longer: a sbatch that is only slow may have given the job to SLURM
+# (prove_XSurf/limits/surf_Fe_001, 2026-12-29: the same sweep submitted twice). What was
+# sent is in the log before sbatch is called, and find looks for the job.
+SBATCH_TIMEOUT = 120
+
+# Seconds by which the clock of the file system may be behind this machine's (find).
+CLOCK_SKEW = 60
 
 # The line of "sbatch --parsable" with the job id: "<id>" or "<id>;<cluster>".
 # re.M: ^ and $ match at every line. Used by submit.
@@ -68,17 +76,17 @@ def job_environment():
     return {k: v for k, v in os.environ.items() if k not in drop}
 
 
-def _call(command, run, env=None):
+def _call(command, run, env=None, timeout=TIMEOUT):
     """Run a SLURM command and return its standard output; SlurmError if it
-    fails or does not answer within TIMEOUT. env: the environment of the
+    fails or does not answer within `timeout` seconds. env: the environment of the
     command (None: this process's). Used by submit, queue, cancel."""
     try:
         extra = {"env": env} if env is not None else {}
-        done = run(command, capture_output=True, text=True, timeout=TIMEOUT, **extra)
+        done = run(command, capture_output=True, text=True, timeout=timeout, **extra)
     except FileNotFoundError:
         raise SlurmError(f"{command[0]} not found: is this a SLURM machine?") from None
     except subprocess.TimeoutExpired:
-        raise SlurmError(f"{command[0]} did not answer within {TIMEOUT} s") from None
+        raise SlurmError(f"{command[0]} did not answer within {timeout} s") from None
     if done.returncode != 0:
         error = (done.stderr or done.stdout or "").strip()
         raise SlurmError(f"{' '.join(command)} failed: {error}")
@@ -160,7 +168,7 @@ def submit(script, folder, job_name, names, run=subprocess.run, one_task=False):
     output = _call(["sbatch", "--parsable", f"--array=0-{last}",
                     f"--job-name={job_name}", f"--chdir={folder}",
                     f"--export=ALL,XBULK_NAMES={':'.join(names)}", str(script)], run,
-                   env=job_environment())
+                   env=job_environment(), timeout=SBATCH_TIMEOUT)
     ids = JOB_ID.findall(output)
     if not ids:
         raise SlurmError(f"sbatch gave no job id: {output.strip()!r}")
@@ -184,6 +192,27 @@ def queue(run=subprocess.run, user=None):
         for task in _expand(job):
             states[task] = state
     return states
+
+
+def find(job_name, folder, since, newest, run=subprocess.run, user=None):
+    """The id of a job array that sbatch may have submitted without telling us, or None.
+
+    job_name: its name (workflow.job_name), as squeue knows it; folder: its phase folder;
+    since: the datetime of its SENDING line; newest: the highest job id the run had logged
+    before that line (log.Sending). SLURM's ids grow, so only a higher one can be it.
+    In the queue it is found by name; already ended, by SLURM's own output in the phase
+    folder (slurm-<job>_<task>.out), written after `since` (CLOCK_SKEW apart).
+    Two candidates: the first one. A squeue that fails raises SlurmError: nobody knows.
+    Used by workflow.confirm."""
+    user = user or os.environ.get("USER") or getpass.getuser()
+    shown = _call(["squeue", "-h", "-u", user, f"--name={job_name}", "-o", "%i"], run)
+    jobs = {line.strip().partition("_")[0] for line in shown.splitlines()}
+    oldest = since.timestamp() - CLOCK_SKEW
+    for path in Path(folder).glob("slurm-*_*.out"):
+        if path.stat().st_mtime >= oldest:
+            jobs.add(path.name[len("slurm-"):].partition("_")[0])
+    new = [int(job) for job in jobs if job.isdigit() and int(job) > newest]
+    return str(min(new)) if new else None
 
 
 def _expand(job):
@@ -226,6 +255,36 @@ def task_report(folder, job, task):
     lines = [line.strip() for line in path.read_text(errors="replace").splitlines()
              if TROUBLE.search(line)]
     return lines[-1][:200] if lines else None
+
+
+# A pw.x that never started because MPI could not start (or its node died): what SLURM's
+# output of the task says. Looked for only when the .pwo is empty: pw.x's own crashes
+# (MPI_ABORT) come after its first lines, and never match.
+NOT_STARTED = re.compile(r"PMIX ERROR: [\w-]+|MPI_Init\w*|NODE[ _]FAIL\w*", re.I)
+# The node: "[lrdn2354.leonardo.local:2675723] PMIX ERROR ..." (Open MPI) or
+# "*** JOB 621896 ON lrdn2354 CANCELLED AT ..." (SLURM)
+NODE = re.compile(r"^\[([\w-]+)[\w.-]*:\d+\]|\bON ([\w-]+) CANCELLED", re.M)
+
+
+def start_failure(folder, job, task):
+    """(why, advice) if <folder>/slurm-<job>_<task>.out says that pw.x never started
+    (NOT_STARTED: a bad node, usually, not a result of the calculation), else None.
+    why goes in the log and in <prefix>_failed.txt, advice only in the latter: nothing is
+    tried again by itself (user, 2026-12-30). First seen in prove_XSurf/limits: 4 runs
+    stopped by the nodes lrdn2354 and lrdn3305. Used by workflow.Replay.group, for a
+    calculation whose .pwo is missing or empty."""
+    path = Path(folder) / f"slurm-{job}_{task}.out"
+    text = path.read_text(errors="replace") if path.exists() else ""
+    said = NOT_STARTED.search(text)
+    if said is None:
+        return None
+    where = NODE.search(text)
+    node = where and (where[1] or where[2])
+    what = "the node failed" if said[0].upper().startswith("NODE") else "MPI failed to start"
+    why = f"pw.x never started: {what}" + (f" on node {node}" if node else "") + f" ({said[0]})"
+    exclude = f"#SBATCH --exclude={node}" if node else "#SBATCH --exclude=<node>"
+    return why, (f"not a result of the calculation. If it is always this node: {exclude} and run "
+                 "again;\nif it happens on every node: look at the job script")
 
 
 def cancel(job_ids, run=subprocess.run):
